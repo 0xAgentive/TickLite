@@ -1,0 +1,893 @@
+[
+  {
+    "name": "real_6af6dc30e48e04c8ad31ba52_0",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15",
+        "current_rfc3339": "2027-01-15T10:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6b16508040ce7f4b59a95466_1",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO",
+        "current_rfc3339": "2026-12-21T12:20:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68358342a4427ddd8dfcf185_2",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29",
+        "current_rfc3339": "2026-12-28T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66bb6eff48403e10ebee7fdd_3",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;BYMONTHDAY=28",
+        "current_rfc3339": "2026-12-28T07:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6b1ba561e9adfc000000056f_4",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=FR",
+        "current_rfc3339": "2026-12-24T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6b084e4f6ea2de1d4e6eb4ec_5",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27",
+        "current_rfc3339": "2027-11-27T06:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a50b53c484031fbebfdefed_6",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;BYMONTH=8;BYMONTHDAY=6",
+        "current_rfc3339": "2027-08-05T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6982d1f6e48eb33c554b4376_7",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY",
+        "current_rfc3339": "2026-12-15T04:40:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66434b48d4a0b82d429ae794_8",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=17",
+        "current_rfc3339": "2027-05-17T06:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66c8632ca4426de86e389d50_9",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=4;BYMONTHDAY=17",
+        "current_rfc3339": "2027-04-16T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_63a6d42520128ce25538f04f_10",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=4;BYMONTHDAY=5",
+        "current_rfc3339": "2027-04-04T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6991c4fdb002737c6dab881b_11",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=2;BYMONTHDAY=16",
+        "current_rfc3339": "2027-02-16T08:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_63a6d3b520128ce25538efdc_12",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=12;BYMONTHDAY=29",
+        "current_rfc3339": "2026-12-29T12:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_655d9a162012fd8462bd527c_13",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=11;BYMONTHDAY=29",
+        "current_rfc3339": "2026-11-29T05:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_673c2afea4420e4025755fc4_14",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1",
+        "current_rfc3339": "2026-11-27T05:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67358bc7a4428b50f5d856f8_15",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=11;BYMONTHDAY=14",
+        "current_rfc3339": "2026-11-13T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a4b8bd8e9adfc0000000cd7_16",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;BYMONTHDAY=3",
+        "current_rfc3339": "2026-11-03T14:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66ca2821a4426de86e38a246_17",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=8;BYMONTHDAY=26",
+        "current_rfc3339": "2026-08-25T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66c6d64da4426de86e38935f_18",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=8;BYMONTHDAY=22",
+        "current_rfc3339": "2026-08-21T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_64c874ffd3d47e8558d869e1_19",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=5",
+        "current_rfc3339": "2027-01-05T03:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6684ee52d4a04b25c8b7dcd0_20",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=2;BYDAY=SU",
+        "current_rfc3339": "2026-12-19T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a4df6cb484031fbebfde418_21",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY",
+        "current_rfc3339": "2026-12-14T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68b04396a4428e5d11562144_22",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=12;BYMONTHDAY=15",
+        "current_rfc3339": "2027-12-14T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_655d99eb2012fd8462bd5245_23",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=12;BYMONTHDAY=3",
+        "current_rfc3339": "2027-12-03T05:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65154a6120120d628ac16af5_24",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=10;BYMONTHDAY=3",
+        "current_rfc3339": "2027-10-03T07:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65c089850774ff755049efb1_25",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=14",
+        "current_rfc3339": "2027-02-14T06:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65b7d2990774fb72426e0b67_26",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=14",
+        "current_rfc3339": "2027-01-13T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6abf4e37e6ae33413d22b76f_27",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=2",
+        "current_rfc3339": "2027-01-02T10:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_682e09f7a442548ad3d8ac40_28",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=30",
+        "current_rfc3339": "2026-12-29T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68d78ce8366e48dd33172f1d_29",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;BYMONTHDAY=30",
+        "current_rfc3339": "2026-12-29T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68d78c53366e48dd33172e7d_30",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29",
+        "current_rfc3339": "2026-12-29T09:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68835034a442b8dff0afd624_31",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=24,25,26,27",
+        "current_rfc3339": "2026-12-23T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6179ae87a1a0c61494375fef_32",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;BYMONTHDAY=21,22,23",
+        "current_rfc3339": "2026-12-21T06:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_5f63383622d4460cd54c5b85_33",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=18,19,20,21",
+        "current_rfc3339": "2026-12-18T05:19:15Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67c42e3ad4a07f9a38f7d82d_34",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=15",
+        "current_rfc3339": "2027-09-14T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67f4cf4dc9c4e3b2af68a4a0_35",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=4",
+        "current_rfc3339": "2026-12-14T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6aabec6ae9adfc000000020d_36",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=2",
+        "current_rfc3339": "2026-09-15T19:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6aabec6ae9adfc000000020a_37",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=3",
+        "current_rfc3339": "2026-09-15T17:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a94f6e09262855b3f841d5a_38",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=3",
+        "current_rfc3339": "2026-08-27T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67fcf74ca4422ab4506dbc67_39",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;BYDAY=MO",
+        "current_rfc3339": "2026-08-09T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a5f2787e9adfc00000002cb_40",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=1",
+        "current_rfc3339": "2026-07-21T19:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_69d1fdfd4840c30539cbcbb4_41",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=WE,MO,TU,TH,FR",
+        "current_rfc3339": "2026-03-17T15:59:25Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68d67d3ba4427e097013c326_42",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=1",
+        "current_rfc3339": "2025-10-21T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68f603f6d482a85eeeb98323_43",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=TU,TH,SA",
+        "current_rfc3339": "2025-10-19T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68da22b6366e48ddeea4bc04_44",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=TU,TH,SA",
+        "current_rfc3339": "2025-09-29T12:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6860fdf7926254c209e81e6b_45",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=SU",
+        "current_rfc3339": "2025-06-29T04:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6843f882584215092917d582_46",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;INTERVAL=1",
+        "current_rfc3339": "2025-06-12T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68005e3aa4422ab4506dcef9_47",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=TU",
+        "current_rfc3339": "2025-04-16T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67c36010d4a07f9a38f7d486_48",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,WE,FR",
+        "current_rfc3339": "2025-03-02T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_67c36010d4a07f9a38f7d48d_49",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2025-03-02T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65b60457d3d4fec1b63dc44b_50",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240130,20240228,20240330,20240429,20240530,20240629,20240730,20240830,20240929,20241030,20241129,20241230",
+        "current_rfc3339": "2025-01-02T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_66bf23dd6aa2091feefb8b05_51",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=1;UNTIL=20240905",
+        "current_rfc3339": "2024-08-20T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_667d0211484080c949ea8d78_52",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240629,20240702,20240705,20240708,20240711,20240714,20240717",
+        "current_rfc3339": "2024-07-25T18:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65a953e7d3d4443017d56b56_53",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;UNTIL=20240622;INTERVAL=1",
+        "current_rfc3339": "2024-07-07T10:59:19Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6636327d20a27c90e5ed0f14_54",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240510,20240511,20240512",
+        "current_rfc3339": "2024-05-19T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65fd2bd1d482837119bf107a_55",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20240421;INTERVAL=1",
+        "current_rfc3339": "2024-05-19T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_660e36c0a442d3ef2fca9ef2_56",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240407,20240410,20240414,20240417,20240421,20240424,20240427,20240430",
+        "current_rfc3339": "2024-04-30T18:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_65abe8ecd3d40037891defed_57",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240211,20240213,20240216,20240220,20240223,20240226,20240229,20240304,20240307,20240310,20240313,20240316,20240319",
+        "current_rfc3339": "2024-03-19T18:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_64f18de80774b627bf6e303b_58",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20230913;INTERVAL=1",
+        "current_rfc3339": "2023-09-12T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_646c7c2907742062734e7e42_59",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20230529;INTERVAL=1",
+        "current_rfc3339": "2023-05-28T16:30:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_63b28e9a0774f21f01d5f2ce_60",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20230122;INTERVAL=1",
+        "current_rfc3339": "2023-01-13T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_63be5d8dd3d44e79fc4b52e8_61",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20230208;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2023-02-07T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_63cd9389d3d48be24102bf50_62",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20230130;INTERVAL=1",
+        "current_rfc3339": "2023-01-28T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_62ab86310774bf43e917db72_63",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=SU;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2022-06-16T19:45:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_60f28b9e9b3272dddbe1af2b_64",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20211021;INTERVAL=1",
+        "current_rfc3339": "2021-10-24T18:30:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6102f9069b320f19f0f2c5e9_65",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;UNTIL=20210801;INTERVAL=1",
+        "current_rfc3339": "2021-07-31T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_602ad81622d4751422e79010_66",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20210408;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2021-04-08T20:35:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6011cf3122d4084ecd9c60c5_67",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;COUNT=1;INTERVAL=1",
+        "current_rfc3339": "2021-02-15T10:55:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_5f82af6dc500b5d566062449_68",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2020-10-12T12:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_5f48132022d40865826d16c0_69",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20200913;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        "current_rfc3339": "2020-09-11T04:20:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_5eed9b6722d4d1bf8ae9334c_70",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1",
+        "current_rfc3339": "2020-06-20T07:30:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68b0437ea4428e5d11562138_71",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=10;BYMONTHDAY=17",
+        "current_rfc3339": "2026-10-17T15:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_667008cd9262dba8efd24140_72",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=YEARLY;INTERVAL=1;BYMONTH=6;BYMONTHDAY=28",
+        "current_rfc3339": "2028-06-27T21:00:00Z",
+        "all_day": true,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6a50df64484031fbebfdf0e0_73",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY",
+        "current_rfc3339": "2026-09-15T15:30:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6995b058b002737c6daba7e4_74",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=DAILY;INTERVAL=4",
+        "current_rfc3339": "2026-08-09T18:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6acb5c20684cf2e8523becc8_75",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;BYDAY=MO",
+        "current_rfc3339": "2026-11-16T03:30:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_6adf67e9a442cb86372b3da1_76",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;INTERVAL=1",
+        "current_rfc3339": "2026-12-07T03:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "real_68cd2699a442bdc05ec80514_77",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=2;BYDAY=SA",
+        "current_rfc3339": "2025-11-26T15:00:00Z",
+        "all_day": false,
+        "timezone": "Europe/Moscow"
+      }
+    ]
+  },
+  {
+    "name": "edge_feb_29_nonleap",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29",
+        "current_rfc3339": "2025-01-29T10:00:00+00:00",
+        "all_day": false,
+        "timezone": "UTC"
+      }
+    ]
+  },
+  {
+    "name": "edge_feb_29_leap",
+    "args": [
+      {
+        "rule": "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29",
+        "current_rfc3339": "2024-01-29T10:00:00+00:00",
+        "all_day": false,
+        "timezone": "UTC"
+      }
+    ]
+  },
+  {
+    "name": "edge_erule_exhausted",
+    "args": [
+      {
+        "rule": "ERULE:NAME=CUSTOM;BYDATE=20240629,20240702",
+        "current_rfc3339": "2024-07-02T00:00:00+00:00",
+        "all_day": true,
+        "timezone": "UTC"
+      }
+    ]
+  }
+]

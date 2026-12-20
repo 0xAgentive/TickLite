@@ -1,0 +1,881 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { emit, listen } from "@tauri-apps/api/event";
+  import { api, isTauriRuntime, type FocusSnapshot, type SmartView, type WindowGroupDto } from "../api";
+  import { initDiagHandlers, reportUiMounted } from "../diag";
+  import { isEn } from "../i18n.svelte";
+  import { popoverScope } from "../popover.svelte";
+  import { store } from "../store.svelte";
+  import CalendarView from "./CalendarView.svelte";
+  import DetailPane from "./DetailPane.svelte";
+  import FocusSettingsModal from "./FocusSettingsModal.svelte";
+  import HabitsView from "./HabitsView.svelte";
+  import PomodoroView from "./PomodoroView.svelte";
+  import TaskList from "./TaskList.svelte";
+  import WindowControls from "./WindowControls.svelte";
+  import WindowGroupEditor from "./WindowGroupEditor.svelte";
+  import Icon from "./Icon.svelte";
+
+  interface Props {
+    route: string;
+  }
+
+  let { route }: Props = $props();
+  let alwaysOnTop = $state(false);
+  let popKind = $state<"item" | "view" | "calendar" | "pomodoro" | "habits" | "window-group-editor">("item");
+  let popId = $state<string>("");
+  let popWgId = $state<string | null>(null);
+  let syncError = $state<string | null>(null);
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let unlistenChanged: (() => void) | null = null;
+  let unlistenPomo: (() => void) | null = null;
+  let unlistenWg: (() => void) | null = null;
+  let unlistenPin: (() => void) | null = null;
+
+  // BL-013 + Full Mini-Dock Parity: Popout header Window Groups controls
+  let wgDropOpen = $state(false);
+  let wgCreateOpen = $state(false);
+  let newGroupName = $state("");
+  let currentWinLabel = $state("popout");
+  let lastSyncedRoute = "";
+  let mountedReported = false;
+  let picking = $state(false);
+  let pickerFeedback = $state<{ text: string; kind: "ok" | "cancel" } | null>(null);
+  let pickerFeedbackTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showPickerFeedback(text: string, kind: "ok" | "cancel") {
+    clearTimeout(pickerFeedbackTimer);
+    pickerFeedback = { text, kind };
+    pickerFeedbackTimer = setTimeout(() => {
+      pickerFeedback = null;
+    }, 2800);
+  }
+
+  function parseViewToken(token: string): SmartView {
+    const decoded = decodeURIComponent(token);
+    if (decoded.startsWith("list:")) return { kind: "list", uid: decoded.slice(5) };
+    if (decoded.startsWith("tag:")) return { kind: "tag", uid: decoded.slice(4) };
+    if (decoded.startsWith("filter:")) return { kind: "filter", id: decoded.slice(7) };
+    return { kind: decoded as SmartView["kind"] } as SmartView;
+  }
+
+  async function syncPopoutState(fromEvent = false) {
+    try {
+      syncError = null;
+      await Promise.all([store.refreshAppPrefs(), store.refreshSidebar(), store.refreshWindowGroups()]);
+      if (route === "#popout/calendar") {
+        popKind = "calendar";
+        popId = "calendar";
+        await store.refreshDatePresets();
+        store.invalidateCache();
+      } else if (route === "#popout/pomodoro") {
+        popKind = "pomodoro";
+        popId = "pomodoro";
+        await store.refreshFocus();
+      } else if (route === "#popout/habits") {
+        popKind = "habits";
+        popId = "habits";
+        await store.refreshHabits();
+      } else if (route.startsWith("#popout/item/")) {
+        popKind = "item";
+        const uid = decodeURIComponent(route.replace("#popout/item/", ""));
+        popId = uid;
+        await Promise.all([store.refreshDatePresets(), store.refreshFocus()]);
+        if (isTauriRuntime() && currentWinLabel && currentWinLabel !== "popout") {
+          void api.updatePopoutTarget(currentWinLabel, "item", uid).catch(() => {});
+        }
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          fromEvent &&
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.isContentEditable ||
+            Boolean(activeEl.closest(".cm-editor")))
+        ) {
+          return;
+        }
+        await store.selectItem(uid);
+      } else if (route === "#popout/window-group-editor" || route.startsWith("#popout/window-group-editor/")) {
+        popKind = "window-group-editor";
+        const raw = route.startsWith("#popout/window-group-editor/")
+          ? route.replace("#popout/window-group-editor/", "")
+          : "";
+        const decoded = raw ? decodeURIComponent(raw) : "";
+        popWgId = decoded && decoded !== "new" ? decoded : null;
+        popId = popWgId ?? "";
+      } else if (route.startsWith("#popout/view/")) {
+        popKind = "view";
+        const rawToken = decodeURIComponent(route.replace("#popout/view/", ""));
+        const view = parseViewToken(route.replace("#popout/view/", ""));
+        popId = rawToken;
+        await Promise.all([
+          store.refreshDatePresets(),
+          store.refreshFilters(),
+          store.refreshTemplates(),
+        ]);
+        await store.loadView(view, false, true);
+      }
+    } catch (err) {
+      syncError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  $effect(() => {
+    const r = route;
+    if (r && r !== lastSyncedRoute) {
+      lastSyncedRoute = r;
+      void syncPopoutState(false).then(() => {
+        if (!mountedReported) {
+          mountedReported = true;
+          reportUiMounted({ route: r, popout: true });
+        }
+      });
+    }
+  });
+
+  onMount(() => {
+    initDiagHandlers();
+    store.applyTheme();
+    if (isTauriRuntime()) {
+      try {
+        currentWinLabel = getCurrentWindow().label;
+      } catch {
+        // ignore
+      }
+    }
+    let unlistenPicker: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      let pendingPrefs = false;
+      let pendingItems = false;
+      listen<string>("items:changed", (e) => {
+        if (e.payload === "prefs") pendingPrefs = true;
+        else pendingItems = true;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(async () => {
+          const doPrefs = pendingPrefs;
+          const doItems = pendingItems;
+          pendingPrefs = false;
+          pendingItems = false;
+          if (store.isRecentLocalMutation()) return;
+          if (doPrefs) {
+            await store.refreshAppPrefs();
+          }
+          if (doItems) {
+            await syncPopoutState(true);
+          }
+        }, 150);
+      }).then((fn) => {
+        unlistenChanged = fn;
+      });
+      listen<FocusSnapshot>("pomo:tick", (e) => {
+        store.focus = e.payload;
+      }).then((fn) => {
+        unlistenPomo = fn;
+      });
+      listen("window_groups:changed", () => {
+        void store.refreshWindowGroups();
+      }).then((fn) => {
+        unlistenWg = fn;
+      });
+      listen<{ active: boolean; status?: string; title?: string }>("window_picker:state", (e) => {
+        const p = e.payload;
+        if (!p) return;
+        picking = Boolean(p.active);
+        if (!p.active) {
+          if (p.status === "added" && p.title) {
+            showPickerFeedback(isEn() ? `Window added: ${p.title}` : `Окно добавлено: ${p.title}`, "ok");
+          } else if (p.status === "cancelled") {
+            showPickerFeedback(isEn() ? "Window selection cancelled" : "Выбор окна отменён", "cancel");
+          }
+        }
+      }).then((fn) => {
+        unlistenPicker = fn;
+      });
+      listen<{ pinned: boolean; group_id?: string; group_name?: string; label?: string }>("window:pin-changed", (e) => {
+        const p = e.payload;
+        if (!p) return;
+        const lbl = currentWinLabel || getCurrentWindow().label;
+        if (p.label && p.label === lbl) {
+          alwaysOnTop = Boolean(p.pinned);
+          return;
+        }
+        if (p.group_id) {
+          const grp = store.windowGroups.find((g) => g.id === p.group_id);
+          const inGroup = grp?.windows.some(
+            (m) => m.kind === "ticklite" && ((m.target_kind === popKind && m.target_id === popId) || m.target_id === lbl),
+          );
+          if (inGroup) {
+            alwaysOnTop = Boolean(p.pinned);
+          }
+        }
+      }).then((fn) => {
+        unlistenPin = fn;
+      });
+    }
+    return () => {
+      clearTimeout(debounceTimer);
+      clearTimeout(pickerFeedbackTimer);
+      unlistenChanged?.();
+      unlistenPomo?.();
+      unlistenWg?.();
+      unlistenPin?.();
+      unlistenPicker?.();
+    };
+  });
+
+  async function togglePinTop() {
+    const nextPinned = !alwaysOnTop;
+    alwaysOnTop = nextPinned;
+    if (isTauriRuntime()) {
+      const label = currentWinLabel || getCurrentWindow().label;
+      const res = await api.toggleWindowPinSmart(label, nextPinned);
+      alwaysOnTop = res.pinned;
+      if (res.group_name) {
+        store.showToast(
+          isEn()
+            ? `${res.pinned ? "Pinned" : "Unpinned"} group "${res.group_name}" (${res.affected_count} windows)`
+            : `${res.pinned ? "Закреплена" : "Откреплена"} группа «${res.group_name}» (окон: ${res.affected_count})`,
+        );
+      }
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === "F12") {
+      e.preventDefault();
+      togglePinTop();
+    }
+  }
+
+  let windowTitle = $derived.by(() => {
+    if (popKind === "calendar") return isEn() ? "Calendar" : "Календарь";
+    if (popKind === "pomodoro") return isEn() ? "Pomodoro" : "Помодоро";
+    if (popKind === "habits") return isEn() ? "Habits" : "Привычки";
+    if (popKind === "window-group-editor") return isEn() ? "Window Group Settings" : "Настройка группы окон";
+    if (popKind === "item") return store.selectedDetail?.title?.trim() || (isEn() ? "Task" : "Задача");
+    if (popKind === "view") return store.viewTitle() || (isEn() ? "List" : "Список");
+    return isEn() ? "Window" : "Окно";
+  });
+
+  function isThisWindowInGroup(grp: WindowGroupDto): boolean {
+    const targetKind =
+      popKind === "calendar" || popKind === "pomodoro" || popKind === "habits" || popKind === "view"
+        ? popKind
+        : "item";
+    const targetId =
+      popKind === "item"
+        ? decodeURIComponent(route.replace("#popout/item/", ""))
+        : popKind === "view"
+          ? decodeURIComponent(route.replace("#popout/view/", ""))
+          : popKind;
+    return grp.windows.some(
+      (m) =>
+        m.kind === "ticklite" &&
+        m.target_kind === targetKind &&
+        m.target_id === targetId,
+    );
+  }
+
+  let memberGroup = $derived(store.windowGroups.find(isThisWindowInGroup) ?? null);
+  let activeTargetGroup = $derived(memberGroup ?? store.windowGroups[0] ?? null);
+  let groupPinned = $derived(
+    memberGroup ? memberGroup.windows.length > 0 && memberGroup.windows.every((w) => w.always_on_top) : false,
+  );
+
+  async function toggleInGroup(grp: WindowGroupDto) {
+    try {
+      await api.toggleWindowInGroup(grp.id, currentWinLabel);
+      await store.refreshWindowGroups();
+    } catch (err) {
+      store.showToast(isEn() ? `Window group error: ${err}` : `Ошибка группы окон: ${err}`);
+    }
+  }
+
+  async function triggerPickExternalWindow() {
+    if (picking) return;
+    try {
+      let gid = activeTargetGroup?.id;
+      if (!gid) {
+        const created = await api.quickCreateGroupForWindow(windowTitle, currentWinLabel);
+        await store.refreshWindowGroups();
+        gid = created.id;
+      }
+      picking = true;
+      pickerFeedback = null;
+      const added = await api.pickWindowForGroup(gid);
+      if (added) {
+        showPickerFeedback(isEn() ? `Window added: ${added.title}` : `Окно добавлено: ${added.title}`, "ok");
+        await store.refreshWindowGroups();
+      } else {
+        showPickerFeedback(isEn() ? "Window selection cancelled" : "Выбор окна отменён", "cancel");
+      }
+    } catch (err) {
+      store.showToast(isEn() ? `Window picker error: ${err}` : `Ошибка выбора окна: ${err}`);
+    } finally {
+      picking = false;
+    }
+  }
+
+  async function toggleMemberGroupVisibility(grp: WindowGroupDto) {
+    wgDropOpen = false;
+    try {
+      await api.toggleWindowGroup(grp.id, currentWinLabel);
+      await store.refreshWindowGroups();
+    } catch (err) {
+      store.showToast(isEn() ? `Group toggle error: ${err}` : `Ошибка переключения группы: ${err}`);
+    }
+  }
+
+  async function toggleMemberGroupPin(grp: WindowGroupDto) {
+    wgDropOpen = false;
+    try {
+      const nextPin = !(grp.windows.length > 0 && grp.windows.every((w) => w.always_on_top));
+      await api.pinWindowGroup(grp.id, nextPin);
+      alwaysOnTop = nextPin;
+      await store.refreshWindowGroups();
+      store.showToast(
+        isEn()
+          ? (nextPin ? `Group "${grp.name}" pinned on top` : `Group "${grp.name}" unpinned`)
+          : (nextPin ? `Группа «${grp.name}» поверх всех` : `Группа «${grp.name}» откреплена`),
+      );
+    } catch (err) {
+      store.showToast(isEn() ? `Group pin error: ${err}` : `Ошибка закрепления группы: ${err}`);
+    }
+  }
+
+  async function rememberGroupPositions(grp: WindowGroupDto) {
+    wgDropOpen = false;
+    try {
+      await api.updateWindowGroupLayout(grp.id);
+      await store.refreshWindowGroups();
+      store.showToast(isEn() ? `Positions saved for group "${grp.name}"` : `Позиции окон группы «${grp.name}» сохранены`);
+    } catch (err) {
+      store.showToast(isEn() ? `Failed to save positions: ${err}` : `Ошибка сохранения позиций: ${err}`);
+    }
+  }
+
+  async function toggleMiniDockVisibility() {
+    wgDropOpen = false;
+    try {
+      const next = !store.appPrefs.show_window_dock;
+      await store.saveAppPrefs({ show_window_dock: next });
+      await api.setWindowDockVisible(next);
+    } catch (err) {
+      store.showToast(isEn() ? `Mini-Dock error: ${err}` : `Ошибка мини-дока: ${err}`);
+    }
+  }
+
+  async function submitQuickGroup(e: Event) {
+    e.preventDefault();
+    const nm = newGroupName.trim() || windowTitle;
+    try {
+      await api.quickCreateGroupForWindow(nm, currentWinLabel);
+      newGroupName = "";
+      wgCreateOpen = false;
+      await store.refreshWindowGroups();
+      store.showToast(isEn() ? `Group "${nm}" created` : `Группа «${nm}» создана`);
+    } catch (err) {
+      store.showToast(isEn() ? `Failed to create group: ${err}` : `Ошибка создания группы: ${err}`);
+    }
+  }
+
+  $effect(() => {
+    const titleText = windowTitle;
+    if (isTauriRuntime() && titleText) {
+      void getCurrentWindow().setTitle(`${titleText} — TickLite`).catch(() => {});
+    }
+  });
+
+  $effect(() => {
+    if (store.aiPanelOpen) {
+      const ctx = store.aiContextScope;
+      store.aiPanelOpen = false;
+      void emit("main:open_panel", { panel: "ai", scope: ctx.scope, scopeId: ctx.scopeId, label: ctx.label });
+      void api.showMainWindow();
+    }
+  });
+  $effect(() => {
+    if (store.settingsModalOpen) {
+      const section = store.settingsSection;
+      store.settingsModalOpen = false;
+      void emit("main:open_panel", { panel: "settings", section });
+      void api.showMainWindow();
+    }
+  });
+  $effect(() => {
+    if (store.activeTab === "statistics") {
+      store.activeTab = "tasks";
+      void emit("main:open_panel", { panel: "statistics" });
+      void api.showMainWindow();
+    }
+  });
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+<div class="popout-shell">
+  <header class="popout-bar" class:with-wc={isTauriRuntime()} data-tauri-drag-region>
+    <span class="pop-badge" data-tauri-drag-region title={windowTitle}>
+      {windowTitle}
+    </span>
+
+    <div class="pop-right">
+      {#if popKind !== "window-group-editor"}
+      <div
+        class="wg-pop-wrap"
+        use:popoverScope={{ id: "popout-wg-drop", open: wgDropOpen, close: () => (wgDropOpen = false) }}
+      >
+        <button
+          type="button"
+          class="icon-hdr-btn tip-btn"
+          class:active={wgDropOpen || Boolean(memberGroup)}
+          class:has-cnt={Boolean(memberGroup)}
+          onclick={() => {
+            wgCreateOpen = false;
+            wgDropOpen = !wgDropOpen;
+          }}
+          data-tip={memberGroup
+            ? (isEn() ? `Group "${memberGroup.name}" (${memberGroup.windows.length})` : `Группа «${memberGroup.name}» (${memberGroup.windows.length})`)
+            : (isEn() ? "Window groups: members & actions" : "Группы окон: состав и действия")}
+          aria-label={isEn() ? "Window groups" : "Группы окон"}
+        >
+          {#if memberGroup}<span class="wg-hdr-dot"></span>{/if}
+          <Icon name="window-group" size={14} />
+          {#if memberGroup}<span class="wg-hdr-cnt tabular">{memberGroup.windows.length}</span>{/if}
+        </button>
+        {#if wgDropOpen}
+          <div class="wg-drop hairline-panel" role="menu">
+            {#if activeTargetGroup}
+              <div class="wg-drop-hd">{isEn() ? `Group: ${activeTargetGroup.name}` : `Группа: ${activeTargetGroup.name}`}</div>
+              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!)}>
+                <span class="wg-row-l"><Icon name="layers" size={12} /> {isEn() ? "Show / collapse" : "Показать / свернуть"}</span>
+              </button>
+              <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; void triggerPickExternalWindow(); }}>
+                <span class="wg-row-l"><Icon name="crosshair" size={12} /> {isEn() ? "Attach window by click" : "Прикрепить окно кликом"}</span>
+              </button>
+              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupPin(activeTargetGroup!)}>
+                <span class="wg-row-l"><Icon name="pin" size={12} /> {groupPinned ? (isEn() ? "Unpin entire group" : "Открепить всю группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу")}</span>
+              </button>
+              <button type="button" class="wg-drop-row" onclick={() => void rememberGroupPositions(activeTargetGroup!)}>
+                <span class="wg-row-l"><Icon name="refresh" size={12} /> {isEn() ? "Remember window positions" : "Запомнить позиции окон"}</span>
+              </button>
+              <button type="button" class="wg-drop-row" onclick={() => { const gid = activeTargetGroup!.id; wgDropOpen = false; void api.openWindowGroupEditor(gid); }}>
+                <span class="wg-row-l"><Icon name="sliders" size={12} /> {isEn() ? "Members & hotkey…" : "Состав и хоткей…"}</span>
+              </button>
+              <div class="wg-sep"></div>
+            {/if}
+            <div class="wg-drop-hd">{isEn() ? "This window membership" : "Участие этого окна"}</div>
+            {#if store.windowGroups.length === 0}
+              <div class="wg-empty">{isEn() ? "No groups yet" : "Пока нет групп"}</div>
+            {:else}
+              {#each store.windowGroups as grp (grp.id)}
+                {@const included = isThisWindowInGroup(grp)}
+                <button type="button" class="wg-drop-row" class:included onclick={() => void toggleInGroup(grp)}>
+                  <span class="truncate">{grp.name} ({grp.windows.length})</span>
+                  {#if included}<Icon name="check" size={12} color="var(--accent-text)" />{/if}
+                </button>
+              {/each}
+            {/if}
+            <div class="wg-sep"></div>
+            <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; newGroupName = windowTitle; wgCreateOpen = true; }}>
+              <span class="wg-row-l"><Icon name="plus" size={12} /> {isEn() ? "New group with this window" : "Новая группа с этим окном"}</span>
+            </button>
+            <button type="button" class="wg-drop-row" onclick={() => void toggleMiniDockVisibility()}>
+              <span class="wg-row-l"><Icon name="external-link" size={12} /> {store.appPrefs.show_window_dock ? (isEn() ? "Hide floating Mini-Dock" : "Скрыть плавающий Mini-Dock") : (isEn() ? "Show floating Mini-Dock" : "Показать плавающий Mini-Dock")}</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      <div
+        class="wg-pop-wrap"
+        use:popoverScope={{ id: "popout-wg-create", open: wgCreateOpen, close: () => (wgCreateOpen = false) }}
+      >
+        <button
+          type="button"
+          class="icon-hdr-btn tip-btn"
+          class:active={wgCreateOpen}
+          onclick={() => {
+            wgDropOpen = false;
+            newGroupName = windowTitle;
+            wgCreateOpen = !wgCreateOpen;
+          }}
+          data-tip={isEn() ? "Create new group with this window" : "Создать новую группу с этим окном"}
+          aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
+        >
+          <Icon name="plus" size={14} />
+        </button>
+        {#if wgCreateOpen}
+          <form class="wg-drop wg-create hairline-panel" onsubmit={submitQuickGroup}>
+            <div class="wg-drop-hd">{isEn() ? "New window group" : "Новая группа окон"}</div>
+            <input type="text" bind:value={newGroupName} placeholder={isEn() ? "Group name..." : "Название группы..."} autofocus />
+            <div class="wg-cr-acts">
+              <button type="button" class="mini-btn" onclick={() => (wgCreateOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
+              <button type="submit" class="mini-btn ok">{isEn() ? "Create" : "Создать"}</button>
+            </div>
+          </form>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="icon-hdr-btn tip-btn"
+        class:picking={picking}
+        disabled={picking}
+        onclick={() => void triggerPickExternalWindow()}
+        data-tip={picking
+          ? (isEn() ? "Click a window to attach (Esc to cancel)" : "Кликните по нужному окну (Esc — отмена)")
+          : (isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу")}
+        aria-label={isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу"}
+      >
+        <Icon name="crosshair" size={13} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-hdr-btn tip-btn"
+        onclick={() => void api.openWindowGroupEditor(activeTargetGroup?.id ?? null)}
+        data-tip={isEn() ? "Configure group members & hotkey" : "Настройка состава группы и хоткея"}
+        aria-label={isEn() ? "Configure group members" : "Настройка состава группы"}
+      >
+        <Icon name="sliders" size={13} />
+      </button>
+
+      <button
+        type="button"
+        class="pin-btn tip-btn"
+        class:active={alwaysOnTop}
+        onclick={togglePinTop}
+        data-tip={memberGroup
+          ? (isEn() ? "Pin entire group on top (F12)" : "Закрепить всю группу поверх всех (F12)")
+          : (isEn() ? "Keep on top (F12)" : "Закрепить поверх всех окон (F12)")}
+      >
+        <Icon name="pin" size={13} />
+        <span class="pin-lbl">{alwaysOnTop ? (isEn() ? "On top" : "Поверх") : (isEn() ? "Pin" : "Закрепить")}</span>
+        <span class="kbd-pill">F12</span>
+      </button>
+      {/if}
+    </div>
+  </header>
+  <WindowControls />
+
+  {#if picking}
+    <div class="picker-banner" role="status">
+      <span class="picker-dot"></span>
+      <span>{isEn() ? "Window picker mode: click any window on screen (Esc to cancel)" : "Режим выбора окна: кликните по любому окну на экране (Esc — отмена)"}</span>
+    </div>
+  {:else if pickerFeedback}
+    <div class="picker-banner" class:ok={pickerFeedback.kind === "ok"} role="status">
+      <span>{pickerFeedback.kind === "ok" ? "✓" : "×"} {pickerFeedback.text}</span>
+    </div>
+  {/if}
+
+  {#if syncError}
+    <div class="popout-error">{isEn() ? `Window error: ${syncError}` : `Ошибка окна: ${syncError}`}</div>
+  {/if}
+
+  <div class="popout-body">
+    {#if popKind === "item"}
+      <DetailPane
+        standalone={true}
+        onNavigateItem={(uid) => {
+          window.location.hash = `#popout/item/${encodeURIComponent(uid)}`;
+        }}
+      />
+    {:else if popKind === "calendar"}
+      <CalendarView standalone={true} />
+    {:else if popKind === "pomodoro"}
+      <PomodoroView />
+      <FocusSettingsModal />
+    {:else if popKind === "habits"}
+      <HabitsView />
+    {:else if popKind === "window-group-editor"}
+      <WindowGroupEditor
+        groupId={popWgId}
+        mode="popout"
+        onclose={() => {
+          if (isTauriRuntime()) {
+            void getCurrentWindow().close();
+          }
+        }}
+      />
+    {:else}
+      <TaskList />
+      <DetailPane hideWcTop={true} />
+    {/if}
+  </div>
+</div>
+
+<style>
+  .popout-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    background: var(--bg-canvas);
+  }
+  .popout-bar {
+    height: 36px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--bg-void);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .popout-bar.with-wc {
+    padding-right: 120px;
+  }
+  .pop-badge {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .pop-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .wg-pop-wrap {
+    position: relative;
+  }
+  .icon-hdr-btn {
+    min-width: 26px;
+    height: 26px;
+    padding: 0 5px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .icon-hdr-btn.has-cnt {
+    padding: 0 7px;
+  }
+  .icon-hdr-btn:hover,
+  .icon-hdr-btn.active {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .icon-hdr-btn.picking {
+    color: var(--accent-text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    animation: popPickPulse 1.05s ease-in-out infinite;
+  }
+  .wg-hdr-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .wg-hdr-cnt {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--ink-primary);
+  }
+  .tip-btn {
+    position: relative;
+  }
+  .tip-btn::after {
+    content: attr(data-tip);
+    position: absolute;
+    top: calc(100% + 7px);
+    right: 0;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--bg-overlay);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(-2px);
+    transition: opacity 0.12s ease, transform 0.12s ease;
+    z-index: 140;
+  }
+  .tip-btn:hover::after,
+  .tip-btn:focus-visible::after {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .tip-btn.active::after,
+  .tip-btn[aria-expanded="true"]::after {
+    opacity: 0 !important;
+    pointer-events: none;
+  }
+  .wg-row-l {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .wg-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 3px 2px;
+  }
+  .picker-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 28px;
+    padding: 0 12px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+    color: var(--ink-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+  .picker-banner.ok {
+    background: rgba(56, 184, 124, 0.14);
+    border-bottom-color: rgba(56, 184, 124, 0.42);
+    color: var(--ok);
+  }
+  .picker-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: popPickPulse 0.9s ease-in-out infinite;
+  }
+  @keyframes popPickPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
+  }
+  .wg-drop {
+    position: absolute;
+    top: 32px;
+    right: 0;
+    width: 256px;
+    max-height: 380px;
+    overflow-y: auto;
+    background: var(--bg-overlay);
+    border-radius: 10px;
+    padding: 6px;
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
+  }
+  .wg-drop-hd {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+    padding: 4px 6px 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wg-empty {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    padding: 6px 4px;
+  }
+  .wg-drop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    text-align: left;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .wg-drop-row .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .wg-drop-row:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .wg-drop-row.included {
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .wg-create input {
+    width: 100%;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+    color: var(--ink-primary);
+  }
+  .wg-cr-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 5px;
+  }
+  .mini-btn {
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+  }
+  .mini-btn.ok {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .pin-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    white-space: nowrap;
+  }
+  .pin-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .popout-error {
+    padding: 8px 12px;
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+    color: var(--danger);
+    font-size: 12px;
+  }
+  .popout-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+  @media (max-width: 390px) {
+    .pin-lbl {
+      display: none;
+    }
+  }
+</style>

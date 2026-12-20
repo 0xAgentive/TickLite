@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">TickLite</string>
+    <string name="main_activity_title">TickLite</string>
+    <string name="sc_quick_add">Новая задача</string>
+    <string name="sc_today">Сегодня</string>
+    <string name="sc_tomorrow">Завтра</string>
+    <string name="sc_next7">7 дней</string>
+    <string name="sc_inbox">Входящие</string>
+    <string name="sc_all">Все</string>
+    <string name="sc_focus">Фокус</string>
+    <string name="sc_search">Поиск</string>
+</resources>

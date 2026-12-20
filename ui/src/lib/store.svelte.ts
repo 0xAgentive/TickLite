@@ -1,0 +1,1049 @@
+import {
+  api,
+  defaultAppPrefs,
+  smartViewKey,
+  type AppIconId,
+  type AppPrefsDto,
+  type CustomFilterDto,
+  type DatePresetDto,
+  type FocusLogEntryDto,
+  type FocusSnapshot,
+  type HabitViewDto,
+  type ItemDetailDto,
+  type ItemSummaryDto,
+  type QuickAddOptions,
+  type SidebarCountsDto,
+  type SmartView,
+  type TaskTemplateDto,
+  type ViewPrefsDto,
+  type WindowGroupDto,
+  type WindowGroupStatusDto,
+} from "./api";
+import { localIsoDate } from "./dateFormat";
+import { platform } from "./platform.svelte";
+import { playCompletionSound } from "./sound";
+import { applyThemeVariables, normalizeThemeId } from "./theme";
+
+export type AppTab = "tasks" | "calendar" | "pomodoro" | "habits" | "statistics";
+
+export class AppStore {
+  activeTab = $state<AppTab>("tasks");
+  currentView = $state<SmartView>({ kind: "today" });
+  sidebar = $state.raw<SidebarCountsDto | null>(null);
+  items = $state.raw<ItemSummaryDto[]>([]);
+  selectedUid = $state<string | null>(null);
+  selectedDetail = $state.raw<ItemDetailDto | null>(null);
+  detailDismissed = $state(false);
+  focus = $state.raw<FocusSnapshot | null>(null);
+  focusLog = $state.raw<FocusLogEntryDto[]>([]);
+  habits = $state.raw<HabitViewDto[]>([]);
+  appPrefs = $state.raw<AppPrefsDto>(defaultAppPrefs());
+  viewPrefs = $state.raw<ViewPrefsDto>({
+    view_mode: "list",
+    group_by: "list",
+    sort_by: "default",
+    sort_dir: "asc",
+    show_completed: false,
+    show_details: true,
+    show_subtasks: true,
+    sort_subtasks: false,
+  });
+  datePresets = $state.raw<DatePresetDto[]>([]);
+  customFilters = $state.raw<CustomFilterDto[]>([]);
+  taskTemplates = $state.raw<TaskTemplateDto[]>([]);
+  windowGroups = $state.raw<WindowGroupDto[]>([]);
+  windowGroupStatuses = $state.raw<Record<string, WindowGroupStatusDto>>({});
+  loadingItems = $state(false);
+  loadError = $state<string | null>(null);
+  todayKey = $state(localIsoDate());
+  commandPaletteOpen = $state(false);
+  settingsModalOpen = $state(false);
+  settingsSection = $state<
+    | "modules"
+    | "smart_list"
+    | "notifications"
+    | "dates"
+    | "appearance"
+    | "mcp"
+    | "more"
+    | "integrations"
+    | "hotkeys"
+    | "about"
+  >("smart_list");
+  focusSettingsOpen = $state(false);
+  mobileDrawerOpen = $state(false);
+  mobileDetailOpen = $state(false);
+  mobileQuickAddOpen = $state(false);
+  mobileQuickAddPrefill = $state("");
+  toastMsg = $state<string | null>(null);
+  toastAction = $state<{ label: string; onClick: () => void } | null>(null);
+  onboardingOpen = $state(false);
+  private toastTimer: ReturnType<typeof setTimeout> | undefined;
+  hasMoreItems = $state(false);
+  dataVersion = $state(0);
+  syncTimer: ReturnType<typeof setTimeout> | undefined;
+  syncing = $state(false);
+  lastSyncAt = $state<string | null>(null);
+  lastSyncError = $state<string | null>(null);
+  pendingSyncOps = $state(0);
+  syncConfigured = $state(false);
+  syncHasEndpoint = $state(false);
+  syncHasToken = $state(false);
+  aiPanelOpen = $state(false);
+  aiOpenSeq = $state(0);
+  aiContextScope = $state<{
+    scope: string;
+    scopeId: string | null;
+    label: string;
+    initialPrompt?: string;
+  }>({ scope: "all", scopeId: null, label: "Все задачи" });
+  appLocked = $state(false);
+  hasAppLockPin = $state(false);
+  backStack: Array<() => boolean> = [];
+
+  pushBackHandler(fn: () => boolean): () => void {
+    this.backStack.push(fn);
+    return () => this.popBackHandler(fn);
+  }
+
+  popBackHandler(fn: () => boolean): void {
+    const idx = this.backStack.lastIndexOf(fn);
+    if (idx !== -1) {
+      this.backStack.splice(idx, 1);
+    }
+  }
+
+  runTopBackHandler(): boolean {
+    if (this.backStack.length === 0) return false;
+    const top = this.backStack[this.backStack.length - 1];
+    const handled = top();
+    if (handled) {
+      const idx = this.backStack.lastIndexOf(top);
+      if (idx !== -1) this.backStack.splice(idx, 1);
+    }
+    return handled;
+  }
+
+  openAiPanel(scope: string, scopeId: string | null, label: string, initialPrompt?: string) {
+    this.aiContextScope = { scope, scopeId, label, initialPrompt };
+    this.aiOpenSeq += 1;
+    this.aiPanelOpen = true;
+  }
+
+  private loadSeq = 0;
+  private prevLoadedKey = "";
+  private todayTimer: ReturnType<typeof setInterval> | null = null;
+  private todayVisListener: (() => void) | null = null;
+  private lastLocalMutationAt = 0;
+  private sidebarInflight: Promise<void> | null = null;
+  private static readonly MAX_VIEW_CACHE = 24;
+  private viewCache = new Map<
+    string,
+    {
+      items: ItemSummaryDto[];
+      prefs: ViewPrefsDto;
+      hasMore: boolean;
+      version: number;
+    }
+  >();
+
+  private setViewCache(
+    key: string,
+    entry: {
+      items: ItemSummaryDto[];
+      prefs: ViewPrefsDto;
+      hasMore: boolean;
+      version: number;
+    },
+  ) {
+    if (this.viewCache.has(key)) {
+      this.viewCache.delete(key);
+    }
+    this.viewCache.set(key, entry);
+    while (this.viewCache.size > AppStore.MAX_VIEW_CACHE) {
+      const oldestKey = this.viewCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.viewCache.delete(oldestKey);
+    }
+  }
+
+  markLocalMutation() {
+    this.lastLocalMutationAt = Date.now();
+  }
+
+  isRecentLocalMutation(windowMs = 600): boolean {
+    return Date.now() - this.lastLocalMutationAt < windowMs;
+  }
+
+  invalidateCache() {
+    this.dataVersion += 1;
+  }
+
+  contextMenu = $state<{
+    x: number;
+    y: number;
+    item: ItemSummaryDto;
+    bulkUids?: string[];
+    initialSub?: "move" | "tags" | "parent" | "focus" | "subtask" | "due" | "priority";
+  } | null>(null);
+
+  showToast(msg: string, action?: { label: string; onClick: () => void }, durationMs = 3400) {
+    clearTimeout(this.toastTimer);
+    this.toastMsg = msg;
+    this.toastAction = action ?? null;
+    this.toastTimer = setTimeout(() => {
+      if (this.toastMsg === msg) {
+        this.toastMsg = null;
+        this.toastAction = null;
+      }
+    }, action ? Math.max(durationMs, 5000) : durationMs);
+  }
+
+  applyTheme(theme: AppPrefsDto["theme"] = this.appPrefs.theme) {
+    const norm = normalizeThemeId(theme);
+    applyThemeVariables({ ...this.appPrefs, theme: norm });
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.lang = this.appPrefs.language === "en" ? "en" : "ru";
+    }
+  }
+
+  viewTitle(v: SmartView = this.currentView): string {
+    const en = this.appPrefs.language === "en";
+    switch (v.kind) {
+      case "inbox":
+        return en ? "Inbox" : "Входящие";
+      case "today":
+        return en ? "Today" : "Сегодня";
+      case "tomorrow":
+        return en ? "Tomorrow" : "Завтра";
+      case "next7_days":
+        return en ? "Next 7 Days" : "Следующие 7 дней";
+      case "all_open":
+        return en ? "All Open" : "Все открытые";
+      case "notes":
+        return en ? "Notes" : "Заметки";
+      case "completed":
+        return en ? "Completed" : "Выполнено";
+      case "cancelled":
+        return en ? "Won't Do" : "Не будет выполнено";
+      case "trash":
+        return en ? "Trash" : "Корзина";
+      case "list":
+        return this.sidebar?.lists.find((l) => l.uid === v.uid)?.name ?? (en ? "List" : "Список");
+      case "tag":
+        return this.sidebar?.tags.find((t) => t.uid === v.uid)?.label ?? v.uid;
+      case "filter":
+        return this.customFilters.find((f) => f.id === v.id)?.name ?? (en ? "Filter" : "Фильтр");
+    }
+  }
+
+  async init() {
+    await platform.init();
+    await Promise.all([
+      this.refreshAppPrefs(),
+      this.refreshSidebar(),
+      this.refreshFilters(),
+      this.refreshTemplates(),
+      this.loadView(this.currentView),
+      this.refreshFocus(),
+      this.refreshHabits(),
+      this.refreshDatePresets(),
+      platform.caps.window_groups ? this.refreshWindowGroups() : Promise.resolve(),
+      this.refreshSyncStatus(),
+      api.hasAppLockPin().then((hasPin) => {
+        this.hasAppLockPin = hasPin;
+      }),
+    ]);
+    if (this.appPrefs.app_lock_enabled && this.hasAppLockPin) {
+      this.appLocked = true;
+    } else if (!this.appPrefs.onboarding_completed) {
+      this.onboardingOpen = true;
+    }
+    // Auto-pull/push on startup if configured and not manual_only
+    if (!this.todayTimer && typeof window !== "undefined") {
+      const refreshToday = () => {
+        const next = localIsoDate();
+        if (next !== this.todayKey) {
+          this.todayKey = next;
+          this.invalidateCache();
+          const vk = this.currentView.kind;
+          const isDateView =
+            vk === "today" || vk === "tomorrow" || vk === "next7_days" || vk === "filter";
+          void Promise.all([
+            this.refreshSidebar(),
+            this.refreshHabits(),
+            isDateView ? this.loadView(this.currentView, false, true) : Promise.resolve(),
+          ]);
+        }
+      };
+      this.todayTimer = setInterval(refreshToday, 60_000);
+      this.todayVisListener = () => {
+        if (document.visibilityState === "visible") refreshToday();
+      };
+      document.addEventListener("visibilitychange", this.todayVisListener);
+    }
+    if (this.appPrefs.auto_sync && this.appPrefs.sync_interval_mode !== "manual_only") {
+      void this.runSyncNow(false);
+    }
+  }
+
+  async reloadWorkspace(): Promise<void> {
+    this.invalidateCache();
+    await Promise.all([
+      this.refreshSidebar(),
+      this.loadView(this.currentView, false, true),
+      this.refreshHabits(),
+      this.refreshFocus(),
+      this.refreshDatePresets(),
+      this.refreshAppPrefs(),
+      platform.caps.window_groups ? this.refreshWindowGroups() : Promise.resolve(),
+    ]);
+  }
+
+  async refreshAppPrefs() {
+    const loaded = await api.getAppPrefs();
+    const def = defaultAppPrefs();
+    this.appPrefs = {
+      ...def,
+      ...loaded,
+      theme: normalizeThemeId(loaded.theme),
+      notifications: {
+        ...def.notifications,
+        ...(loaded.notifications ?? {}),
+        snooze_presets:
+          Array.isArray(loaded.notifications?.snooze_presets) && loaded.notifications.snooze_presets.length > 0
+            ? loaded.notifications.snooze_presets
+            : def.notifications.snooze_presets,
+        show_description:
+          typeof loaded.notifications?.show_description === "boolean"
+            ? loaded.notifications.show_description
+            : true,
+        show_checklist:
+          typeof loaded.notifications?.show_checklist === "boolean"
+            ? loaded.notifications.show_checklist
+            : true,
+        show_subtasks:
+          typeof loaded.notifications?.show_subtasks === "boolean"
+            ? loaded.notifications.show_subtasks
+            : true,
+        quick_actions:
+          Array.isArray(loaded.notifications?.quick_actions) && loaded.notifications.quick_actions.length > 0
+            ? loaded.notifications.quick_actions
+            : def.notifications.quick_actions,
+      },
+      defaults: {
+        ...def.defaults,
+        ...(loaded.defaults ?? {}),
+        reminder_presets:
+          Array.isArray(loaded.defaults?.reminder_presets) && loaded.defaults.reminder_presets.length > 0
+            ? loaded.defaults.reminder_presets
+            : def.defaults.reminder_presets,
+      },
+      enabled_modules: { ...def.enabled_modules, ...(loaded.enabled_modules ?? {}) },
+      date_time: { ...def.date_time, ...(loaded.date_time ?? {}) },
+      smart_recognition: { ...def.smart_recognition, ...(loaded.smart_recognition ?? {}) },
+      sidebar_section_order:
+        Array.isArray(loaded.sidebar_section_order) && loaded.sidebar_section_order.length > 0
+          ? loaded.sidebar_section_order
+          : def.sidebar_section_order,
+      detail_section_order:
+        Array.isArray(loaded.detail_section_order) && loaded.detail_section_order.length > 0
+          ? loaded.detail_section_order
+          : def.detail_section_order,
+      detail_view_mode: loaded.detail_view_mode === "read" ? "read" : "edit",
+      editor_show_line_numbers:
+        typeof loaded.editor_show_line_numbers === "boolean"
+          ? loaded.editor_show_line_numbers
+          : def.editor_show_line_numbers,
+      sync_interval_mode: loaded.sync_interval_mode || def.sync_interval_mode,
+      launch_at_startup: typeof loaded.launch_at_startup === "boolean" ? loaded.launch_at_startup : def.launch_at_startup,
+      start_minimized_to_tray:
+        typeof loaded.start_minimized_to_tray === "boolean" ? loaded.start_minimized_to_tray : def.start_minimized_to_tray,
+      app_lock_enabled: typeof loaded.app_lock_enabled === "boolean" ? loaded.app_lock_enabled : def.app_lock_enabled,
+      mcp: { ...def.mcp, ...(loaded.mcp ?? {}) },
+      ai: { ...def.ai, ...(loaded.ai ?? {}) },
+      obsidian: { ...def.obsidian, ...(loaded.obsidian ?? {}) },
+      custom_accent: loaded.custom_accent ?? null,
+      custom_background: loaded.custom_background ?? null,
+      custom_foreground: loaded.custom_foreground ?? null,
+      mobile_detail_style: loaded.mobile_detail_style === "dialog" ? "dialog" : "page",
+      mobile_swipes: {
+        left:
+          Array.isArray(loaded.mobile_swipes?.left) && loaded.mobile_swipes.left.length === 3
+            ? loaded.mobile_swipes.left
+            : def.mobile_swipes!.left,
+        right:
+          Array.isArray(loaded.mobile_swipes?.right) && loaded.mobile_swipes.right.length === 2
+            ? loaded.mobile_swipes.right
+            : def.mobile_swipes!.right,
+      },
+      mobile_shortcuts:
+        Array.isArray(loaded.mobile_shortcuts) && loaded.mobile_shortcuts.length > 0
+          ? loaded.mobile_shortcuts.slice(0, 4)
+          : def.mobile_shortcuts,
+      mobile_bottom_tabs:
+        Array.isArray(loaded.mobile_bottom_tabs) && loaded.mobile_bottom_tabs.length > 0
+          ? loaded.mobile_bottom_tabs.slice(0, 5)
+          : def.mobile_bottom_tabs,
+      mobile_quick_add_bar:
+        typeof loaded.mobile_quick_add_bar === "boolean" ? loaded.mobile_quick_add_bar : true,
+      mobile_quick_ball:
+        typeof loaded.mobile_quick_ball === "boolean" ? loaded.mobile_quick_ball : false,
+      mobile_process_text:
+        typeof loaded.mobile_process_text === "boolean" ? loaded.mobile_process_text : true,
+      mobile_ongoing_notif:
+        typeof loaded.mobile_ongoing_notif === "boolean" ? loaded.mobile_ongoing_notif : false,
+      mobile_bottom_nav_labels:
+        typeof loaded.mobile_bottom_nav_labels === "boolean" ? loaded.mobile_bottom_nav_labels : true,
+      onboarding_completed:
+        typeof loaded.onboarding_completed === "boolean" ? loaded.onboarding_completed : false,
+    };
+    this.applyTheme(this.appPrefs.theme);
+  }
+
+  async saveAppPrefs(patch: Partial<AppPrefsDto>) {
+    this.markLocalMutation();
+    const next: AppPrefsDto = {
+      ...this.appPrefs,
+      ...patch,
+      theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
+    };
+    this.appPrefs = next;
+    this.applyTheme(next.theme);
+    await api.saveAppPrefs(next);
+    try {
+      const br = (window as unknown as {
+        TickLiteAndroid?: {
+          updateShortcuts?: (json: string) => void;
+          setProcessTextEnabled?: (enabled: boolean) => boolean;
+          setOngoingQuickAddNotification?: (enabled: boolean) => boolean;
+        };
+      }).TickLiteAndroid;
+      if ("mobile_shortcuts" in patch && next.mobile_shortcuts) {
+        br?.updateShortcuts?.(JSON.stringify(next.mobile_shortcuts));
+      }
+      if ("mobile_process_text" in patch) {
+        br?.setProcessTextEnabled?.(Boolean(next.mobile_process_text));
+      }
+      if ("mobile_ongoing_notif" in patch) {
+        br?.setOngoingQuickAddNotification?.(Boolean(next.mobile_ongoing_notif));
+      }
+    } catch {
+      // ignore outside Android WebView
+    }
+    this.scheduleAutoSync();
+  }
+
+  async setAppIcon(iconId: AppIconId) {
+    this.markLocalMutation();
+    this.appPrefs = { ...this.appPrefs, app_icon: iconId };
+    await api.setAppIcon(iconId);
+  }
+
+  async refreshFilters() {
+    this.customFilters = await api.listCustomFilters();
+  }
+
+  async refreshTemplates() {
+    this.taskTemplates = await api.listTaskTemplates();
+  }
+
+  async refreshWindowGroups() {
+    const [groups, statuses] = await Promise.all([
+      api.listWindowGroups(),
+      api.getWindowGroupsStatus(),
+    ]);
+    this.windowGroups = groups;
+    const map: Record<string, WindowGroupStatusDto> = {};
+    for (const s of statuses) map[s.id] = s;
+    this.windowGroupStatuses = map;
+  }
+
+  async refreshWindowGroupStatuses() {
+    const statuses = await api.getWindowGroupsStatus();
+    const map: Record<string, WindowGroupStatusDto> = {};
+    for (const s of statuses) map[s.id] = s;
+    this.windowGroupStatuses = map;
+  }
+
+  private syncInflight: Promise<boolean> | null = null;
+
+  async refreshSyncStatus() {
+    try {
+      const cfg = await api.getSyncConfig();
+      this.pendingSyncOps = cfg.pending_ops;
+      this.syncHasEndpoint = Boolean(cfg.endpoint_url?.trim());
+      this.syncHasToken = Boolean(cfg.has_token);
+      this.syncConfigured = this.syncHasEndpoint && this.syncHasToken;
+    } catch {
+      // ignore
+    }
+  }
+
+  async applyPairingUri(raw: string): Promise<{ ok: boolean; error?: string }> {
+    const en = this.appPrefs.language === "en";
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { ok: false, error: en ? "Pairing code is empty" : "Код паринга пуст" };
+    }
+    let endpoint = "";
+    let token = "";
+    try {
+      if (trimmed.toLowerCase().startsWith("ticklite://")) {
+        const u = new URL(trimmed);
+        if (u.hostname !== "pair" && u.pathname !== "//pair" && !u.pathname.includes("pair")) {
+          throw new Error("bad host");
+        }
+        endpoint = (u.searchParams.get("e") ?? u.searchParams.get("endpoint") ?? "").trim();
+        token = (u.searchParams.get("t") ?? u.searchParams.get("token") ?? "").trim();
+      } else {
+        const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+        const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+        const decoded = JSON.parse(atob(padded)) as { e?: string; t?: string; endpoint?: string; token?: string };
+        endpoint = String(decoded.e ?? decoded.endpoint ?? "").trim();
+        token = String(decoded.t ?? decoded.token ?? "").trim();
+      }
+      if (!endpoint || !token || !(endpoint.startsWith("https://") || endpoint.startsWith("http://"))) {
+        throw new Error("missing fields");
+      }
+    } catch {
+      const msg = en
+        ? "Invalid pairing code (expected ticklite://pair?e=...&t=...)"
+        : "Неверный формат кода паринга (ожидается ticklite://pair?e=...&t=...)";
+      this.showToast(msg);
+      return { ok: false, error: msg };
+    }
+    try {
+      this.syncing = true;
+      this.lastSyncError = null;
+      const cfg = await api.saveSyncConfig(endpoint, token);
+      this.syncConfigured = Boolean(cfg.endpoint_url && cfg.has_token);
+      this.syncHasEndpoint = Boolean(cfg.endpoint_url);
+      this.syncHasToken = Boolean(cfg.has_token);
+      if (cfg.last_pulled_seq === 0) {
+        await api.pullFullSnapshot().catch(() => null);
+      }
+      const rep = await api.triggerSyncNow();
+      this.lastSyncAt = new Date().toISOString();
+      this.pendingSyncOps = 0;
+      await Promise.all([
+        this.refreshAppPrefs(),
+        this.refreshSidebar(),
+        this.refreshFilters(),
+        this.refreshTemplates(),
+        this.refreshHabits(),
+        this.refreshFocus(),
+        this.loadView(this.currentView, false, true),
+        this.refreshSyncStatus(),
+      ]);
+      this.showToast(
+        en
+          ? `Paired & synced · ↑${rep.pushed_ops} ↓${rep.applied_ops}`
+          : `Устройство привязано · ↑${rep.pushed_ops} ↓${rep.applied_ops}`,
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastSyncError = msg;
+      this.showToast(en ? `Pairing sync failed: ${msg}` : `Ошибка синхронизации при привязке: ${msg}`);
+      return { ok: false, error: msg };
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  async runSyncNow(showFeedback = false): Promise<boolean> {
+    if (this.syncInflight) return this.syncInflight;
+    const en = this.appPrefs.language === "en";
+    this.syncInflight = (async () => {
+      try {
+        const cfg = await api.getSyncConfig();
+        this.pendingSyncOps = cfg.pending_ops;
+        this.syncHasEndpoint = Boolean(cfg.endpoint_url?.trim());
+        this.syncHasToken = Boolean(cfg.has_token);
+        this.syncConfigured = this.syncHasEndpoint && this.syncHasToken;
+        if (!this.syncConfigured) {
+          if (showFeedback) {
+            this.showToast(
+              !this.syncHasEndpoint
+                ? en
+                  ? "VPS Sync URL missing — open Settings → Integrations"
+                  : "Не указан VPS Sync URL — откройте Настройки → Интеграции"
+                : en
+                  ? "Device Bearer token missing — enter token or pair via QR"
+                  : "Не сохранён Bearer-токен устройства — введите токен или привяжите по QR",
+            );
+            this.settingsSection = "integrations";
+            this.settingsModalOpen = true;
+          }
+          return false;
+        }
+        this.syncing = true;
+        this.lastSyncError = null;
+        // Fresh device bootstrap: pull gzipped snapshot before delta sync even if local pref ops are pending
+        if (cfg.last_pulled_seq === 0 && (this.sidebar?.all_open ?? 0) === 0) {
+          await api.pullFullSnapshot().catch(() => null);
+        }
+        const rep = await api.triggerSyncNow();
+        this.lastSyncAt = new Date().toISOString();
+        this.pendingSyncOps = 0;
+        const changed = rep.pushed_ops > 0 || rep.applied_ops > 0;
+        if (rep.applied_ops > 0 || cfg.last_pulled_seq === 0) {
+          await Promise.all([
+            this.refreshAppPrefs(),
+            this.refreshFilters(),
+            this.refreshTemplates(),
+            this.refreshAfterMutation(undefined, false, true),
+            this.refreshHabits(),
+            this.refreshFocus(),
+          ]);
+        }
+        if (changed) {
+          try {
+            (window as unknown as { TickLiteAndroid?: { refreshNativeState?: () => void } }).TickLiteAndroid?.refreshNativeState?.();
+          } catch {
+            // ignore
+          }
+        }
+        if (showFeedback) {
+          this.showToast(
+            en
+              ? `Sync OK · ↑${rep.pushed_ops} ↓${rep.applied_ops}`
+              : `Синхронизация ОК · ↑${rep.pushed_ops} ↓${rep.applied_ops}`,
+          );
+        }
+        return changed;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastSyncError = msg;
+        if (showFeedback) {
+          this.showToast(en ? `Sync error: ${msg}` : `Ошибка синхронизации: ${msg}`);
+        }
+        return false;
+      } finally {
+        this.syncing = false;
+        this.syncInflight = null;
+        void this.refreshSyncStatus();
+      }
+    })();
+    return this.syncInflight;
+  }
+
+  scheduleAutoSync() {
+    void this.refreshSyncStatus();
+    if (!this.appPrefs.auto_sync || this.appPrefs.sync_interval_mode === "manual_only") return;
+    clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      void this.runSyncNow(false);
+    }, 1500);
+  }
+
+  async refreshSidebar() {
+    if (this.sidebarInflight) return this.sidebarInflight;
+    this.sidebarInflight = api
+      .getSidebarCounts()
+      .then((res) => {
+        this.sidebar = res;
+      })
+      .finally(() => {
+        this.sidebarInflight = null;
+      });
+    return this.sidebarInflight;
+  }
+
+  async refreshDatePresets() {
+    this.datePresets = await api.getDatePresets();
+  }
+
+  private normalizeTagGroupPrefs(view: SmartView, prefs: ViewPrefsDto): ViewPrefsDto {
+    if (view.kind === "tag" && prefs.group_by === "none") {
+      const hasKids = (this.sidebar?.tags ?? []).some((t) => t.parent_uid === view.uid);
+      if (hasKids) {
+        return { ...prefs, group_by: "tag" };
+      }
+    }
+    return prefs;
+  }
+
+  async loadView(view: SmartView, append = false, forceRefresh = false) {
+    const key = smartViewKey(view);
+    const viewChanged = key !== this.prevLoadedKey;
+    const seq = ++this.loadSeq;
+    this.currentView = view;
+    this.loadError = null;
+
+    const mapSortBy = (s: ViewPrefsDto["sort_by"]): string => {
+      if (s === "date") return "due";
+      if (s === "created_at") return "created";
+      if (s === "default") return "manual";
+      return s;
+    };
+
+    if (!append) {
+      const cached = this.viewCache.get(key);
+      if (cached) {
+        this.viewPrefs = cached.prefs;
+        this.items = cached.items;
+        this.hasMoreItems = cached.hasMore;
+        if (!forceRefresh && cached.version === this.dataVersion) {
+          this.setViewCache(key, cached);
+          this.prevLoadedKey = key;
+          this.loadingItems = false;
+          if (
+            viewChanged &&
+            !this.detailDismissed &&
+            cached.items.length > 0 &&
+            (!this.selectedUid || !cached.items.some((x) => x.uid === this.selectedUid))
+          ) {
+            void this.selectItem(cached.items[0].uid);
+          } else if (cached.items.length === 0) {
+            this.selectedUid = null;
+            this.selectedDetail = null;
+          }
+          return;
+        }
+      }
+    }
+
+    this.loadingItems = append || !this.viewCache.has(key);
+    try {
+      const limit = 200;
+      const offset = append ? this.items.length : 0;
+
+      if (append) {
+        const includeCompleted =
+          this.viewPrefs.show_completed && view.kind !== "completed" && view.kind !== "trash";
+        const batch = await api.querySmartView(view, limit, offset, {
+          includeCompleted,
+          sortBy: mapSortBy(this.viewPrefs.sort_by),
+          sortDir: this.viewPrefs.sort_dir,
+        });
+        if (seq !== this.loadSeq) return;
+        this.hasMoreItems = batch.length === limit;
+        const merged = [...this.items, ...batch];
+        this.items = merged;
+        this.setViewCache(key, {
+          items: merged,
+          prefs: this.viewPrefs,
+          hasMore: this.hasMoreItems,
+          version: this.dataVersion,
+        });
+        return;
+      }
+
+      const rawPrefs = await api.getViewPrefs(key);
+      if (seq !== this.loadSeq) return;
+      const prefs = this.normalizeTagGroupPrefs(view, rawPrefs);
+      const includeCompleted =
+        prefs.show_completed && view.kind !== "completed" && view.kind !== "trash";
+      const batch = await api.querySmartView(view, limit, 0, {
+        includeCompleted,
+        sortBy: mapSortBy(prefs.sort_by),
+        sortDir: prefs.sort_dir,
+      });
+      if (seq !== this.loadSeq) return;
+
+      const hasMore = batch.length === limit;
+      this.prevLoadedKey = key;
+      this.viewPrefs = prefs;
+      this.items = batch;
+      this.hasMoreItems = hasMore;
+      this.setViewCache(key, {
+        items: batch,
+        prefs,
+        hasMore,
+        version: this.dataVersion,
+      });
+
+      if (
+        viewChanged &&
+        !this.detailDismissed &&
+        batch.length > 0 &&
+        (!this.selectedUid || !batch.some((x) => x.uid === this.selectedUid))
+      ) {
+        void this.selectItem(batch[0].uid);
+      } else if (batch.length === 0) {
+        this.selectedUid = null;
+        this.selectedDetail = null;
+      }
+    } catch (err) {
+      if (seq === this.loadSeq) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === this.loadSeq) {
+        this.loadingItems = false;
+      }
+    }
+  }
+
+  async saveViewPrefs(patch: Partial<ViewPrefsDto>) {
+    const next = { ...this.viewPrefs, ...patch };
+    this.viewPrefs = next;
+    const key = smartViewKey(this.currentView);
+    const cached = this.viewCache.get(key);
+    if (cached) {
+      this.setViewCache(key, { ...cached, prefs: next });
+    }
+    await api.setViewPrefs(key, next);
+    if ("show_completed" in patch || "sort_by" in patch || "sort_dir" in patch) {
+      await this.loadView(this.currentView, false, true);
+    }
+  }
+
+  closeDetail() {
+    this.detailDismissed = true;
+    this.mobileDetailOpen = false;
+    this.selectedUid = null;
+    this.selectedDetail = null;
+  }
+
+  async openDetailOverlay(uid: string) {
+    this.detailDismissed = false;
+    this.selectedUid = uid;
+    this.mobileDetailOpen = true;
+    const detail = await api.getItemDetail(uid);
+    if (this.selectedUid === uid && !this.detailDismissed) {
+      this.selectedDetail = detail;
+    }
+  }
+
+  closeDetailOverlay() {
+    this.mobileDetailOpen = false;
+  }
+
+  openMobileQuickAdd(prefill = "") {
+    this.mobileQuickAddPrefill = prefill;
+    this.mobileQuickAddOpen = true;
+  }
+
+  closeMobileQuickAdd() {
+    this.mobileQuickAddOpen = false;
+    this.mobileQuickAddPrefill = "";
+  }
+
+  async selectItem(uid: string) {
+    this.detailDismissed = false;
+    this.selectedUid = uid;
+    const detail = await api.getItemDetail(uid);
+    if (this.selectedUid === uid && !this.detailDismissed) {
+      this.selectedDetail = detail;
+    }
+  }
+
+  async notifyMutated(
+    opts: {
+      sync?: boolean;
+      invalidate?: boolean;
+      sidebar?: boolean;
+      view?: boolean;
+      habits?: boolean;
+      focus?: boolean;
+      native?: boolean;
+    } = {},
+  ): Promise<void> {
+    const {
+      sync = true,
+      invalidate = true,
+      sidebar = false,
+      view = false,
+      habits = false,
+      focus = false,
+      native = false,
+    } = opts;
+    this.markLocalMutation();
+    if (invalidate) {
+      this.invalidateCache();
+    }
+    const jobs: Promise<unknown>[] = [];
+    if (sidebar) jobs.push(this.refreshSidebar());
+    if (view) jobs.push(this.loadView(this.currentView, false, true));
+    if (habits) jobs.push(this.refreshHabits());
+    if (focus) jobs.push(this.refreshFocus());
+    if (jobs.length > 0) {
+      await Promise.all(jobs);
+    }
+    if (native) {
+      try {
+        (window as unknown as { TickLiteAndroid?: { refreshNativeState?: () => void } }).TickLiteAndroid?.refreshNativeState?.();
+      } catch {
+        // ignore outside Android WebView
+      }
+    }
+    if (sync) {
+      this.scheduleAutoSync();
+    }
+  }
+
+  async refreshAfterMutation(keepSelectedUid?: string | null, triggerSync = true, skipMarkLocal = false) {
+    if (!skipMarkLocal) {
+      this.markLocalMutation();
+    }
+    this.dataVersion += 1;
+    const target = keepSelectedUid ?? this.selectedUid;
+    const currentSel = this.selectedUid;
+    await Promise.all([
+      this.refreshSidebar(),
+      this.loadView(this.currentView, false, true),
+      target
+        ? api.getItemDetail(target).then((det) => {
+            if (this.selectedUid === target) this.selectedDetail = det;
+          })
+        : Promise.resolve(),
+      currentSel && target !== currentSel
+        ? api.getItemDetail(currentSel).then((det) => {
+            if (this.selectedUid === currentSel) this.selectedDetail = det;
+          })
+        : Promise.resolve(),
+    ]);
+    if (triggerSync) {
+      this.scheduleAutoSync();
+    }
+  }
+
+  deriveQuickAddContext(v: SmartView = this.currentView): {
+    label: string | null;
+    listUid?: string;
+    kind?: "task" | "note";
+    fallbackDueAt?: string;
+    fallbackAllDay?: boolean;
+    priority?: string;
+    tags: string[];
+  } {
+    const startOfOffsetDayIso = (offsetDays: number) => {
+      const d = new Date();
+      d.setDate(d.getDate() + offsetDays);
+      d.setHours(0, 0, 0, 0);
+      return d.toISOString();
+    };
+    const en = this.appPrefs.language === "en";
+    const tags: string[] = [];
+    if (v.kind === "today") {
+      return { label: en ? "Today" : "Сегодня", fallbackDueAt: startOfOffsetDayIso(0), fallbackAllDay: true, tags };
+    }
+    if (v.kind === "tomorrow") {
+      return { label: en ? "Tomorrow" : "Завтра", fallbackDueAt: startOfOffsetDayIso(1), fallbackAllDay: true, tags };
+    }
+    if (v.kind === "next7_days") {
+      return { label: en ? "Today (7d)" : "Сегодня (7д)", fallbackDueAt: startOfOffsetDayIso(0), fallbackAllDay: true, tags };
+    }
+    if (v.kind === "notes") {
+      return { label: en ? "Note" : "Заметка", kind: "note", tags };
+    }
+    if (v.kind === "list") {
+      const lst = this.sidebar?.lists.find((l) => l.uid === v.uid);
+      return {
+        label: lst?.name ?? (en ? "List" : "Список"),
+        listUid: v.uid,
+        kind: lst?.kind === "note" ? "note" : undefined,
+        tags,
+      };
+    }
+    if (v.kind === "tag") {
+      const tg = this.sidebar?.tags.find((t) => t.uid === v.uid);
+      const lbl = tg?.label ?? v.uid;
+      return { label: `#${lbl}`, tags: [lbl] };
+    }
+    if (v.kind === "filter") {
+      const flt = this.customFilters.find((f) => f.id === v.id);
+      if (flt) {
+        const res: {
+          label: string | null;
+          listUid?: string;
+          kind?: "task" | "note";
+          fallbackDueAt?: string;
+          fallbackAllDay?: boolean;
+          priority?: string;
+          tags: string[];
+        } = { label: flt.name, tags: [] };
+        if (flt.list_uids.length === 1) res.listUid = flt.list_uids[0];
+        if (flt.tags.length === 1) res.tags = [flt.tags[0]];
+        if (flt.priorities.length === 1) res.priority = flt.priorities[0];
+        if (flt.kind === "note") res.kind = "note";
+        if (flt.date_scope === "today") {
+          res.fallbackDueAt = startOfOffsetDayIso(0);
+          res.fallbackAllDay = true;
+        }
+        return res;
+      }
+    }
+    return { label: null, tags };
+  }
+
+  async quickAdd(text: string, opts: QuickAddOptions = {}) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.markLocalMutation();
+    const ctx = opts.ignoreViewContext ? { label: null, tags: [] as string[] } : this.deriveQuickAddContext();
+    const listUid = opts.listUid ?? ctx.listUid;
+    const kind = opts.kind ?? ctx.kind;
+    const priority = opts.priority ?? ctx.priority;
+    const fallbackDueAt = opts.dueAt === undefined ? ctx.fallbackDueAt : undefined;
+    const fallbackAllDay = opts.dueAt === undefined ? ctx.fallbackAllDay : undefined;
+    const tags = opts.tags ? [...opts.tags] : [];
+    for (const ctg of ctx.tags) {
+      if (!tags.some((x) => x.toLowerCase() === ctg.toLowerCase())) {
+        tags.push(ctg);
+      }
+    }
+    const created = await api.quickAdd(trimmed, {
+      ...opts,
+      listUid,
+      kind,
+      priority,
+      fallbackDueAt: opts.fallbackDueAt !== undefined ? opts.fallbackDueAt : fallbackDueAt,
+      fallbackAllDay: opts.fallbackAllDay !== undefined ? opts.fallbackAllDay : fallbackAllDay,
+      tags: tags.length > 0 ? tags : undefined,
+    });
+    await this.refreshAfterMutation(created.uid);
+  }
+
+  async toggleComplete(uid: string) {
+    this.markLocalMutation();
+    const updated = await api.toggleComplete(uid);
+    if (updated?.status === "completed") {
+      playCompletionSound(
+        this.appPrefs.notifications.completion_sound,
+        this.appPrefs.notifications.volume,
+      );
+    }
+    await this.refreshAfterMutation(uid);
+  }
+
+  async moveToTrash(uid: string) {
+    this.markLocalMutation();
+    this.dataVersion += 1;
+    await api.moveToTrash(uid);
+    if (this.selectedUid === uid) {
+      this.selectedUid = null;
+      this.selectedDetail = null;
+    }
+    const remainSel = this.selectedUid;
+    await Promise.all([
+      this.refreshSidebar(),
+      this.loadView(this.currentView, false, true),
+      remainSel
+        ? api.getItemDetail(remainSel).then((det) => {
+            if (this.selectedUid === remainSel) this.selectedDetail = det;
+          })
+        : Promise.resolve(),
+    ]);
+    this.scheduleAutoSync();
+  }
+
+  async refreshFocus() {
+    const [snap, log] = await Promise.all([api.getFocusSnapshot(), api.listFocusLog(120)]);
+    this.focus = snap;
+    this.focusLog = log;
+  }
+
+  async refreshHabits() {
+    this.habits = await api.listHabits();
+  }
+}
+
+export const store = new AppStore();
+
+export function reloadWorkspace(): Promise<void> {
+  return store.reloadWorkspace();
+}

@@ -1,0 +1,2479 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import {
+    api,
+    isTauriRuntime,
+    type AiModelDto,
+    type AiPrefsDto,
+    type AiProposalResponseDto,
+    type AiRunRecordDto,
+    type RemoteAiWorkerStatusDto,
+  } from "../api";
+  import { isEn, t } from "../i18n.svelte";
+  import { openParsedTarget } from "../linkParser";
+  import { renderMarkdownReadHtml } from "../markdownRender";
+  import { platform } from "../platform.svelte";
+  import { store } from "../store.svelte";
+  import Icon from "./Icon.svelte";
+
+  interface Props {
+    overlayMode?: boolean;
+  }
+
+  let { overlayMode = false }: Props = $props();
+
+  let tab = $state<"assist" | "audit">("assist");
+  let promptText = $state("");
+  let selectedScope = $state("all");
+  let selectedModel = $state(store.appPrefs.ai.model_id || "gemini-4-neon-high");
+  let selectedEffort = $state<"low" | "medium" | "high" | "xhigh" | "max">(
+    store.appPrefs.ai.effort || "medium",
+  );
+  let availableModels = $state<AiModelDto[]>([]);
+  let agyDetected = $state(true);
+  let agyPath = $state<string | null>(null);
+  let claudeDetected = $state(false);
+  let claudePath = $state<string | null>(null);
+  let discoveryWarn = $state<string | null>(null);
+
+  let running = $state(false);
+  let activeRunId = $state<string | null>(null);
+  let progressLog = $state<string[]>([]);
+  let errorMsg = $state<string | null>(null);
+  let proposal = $state<AiProposalResponseDto | null>(null);
+  let lastProposalRef = $state<{ summary: string; opsSummary: string } | null>(null);
+  let refineDraft = $state("");
+  let refineOpen = $state(false);
+  let selectedOps = $state<Record<number, boolean>>({});
+  let expandedDiffDetails = $state<Record<number, boolean>>({});
+  let expandedAuditRuns = $state<Record<string, boolean>>({});
+  let applying = $state(false);
+  let runsHistory = $state<AiRunRecordDto[]>([]);
+
+  let providerLabels = $derived<Record<string, string>>({
+    agy_cli: "AGY CLI",
+    claude_code: "Claude Code",
+    desktop_relay: isEn() ? "PC Relay" : "ПК-релей",
+    openai_compat: "OpenAI",
+    anthropic: "Claude API",
+    gemini: "Gemini",
+    ollama: "Ollama",
+    custom_cli: "Custom CLI",
+  });
+
+  let remoteWorkerStatus = $state.raw<RemoteAiWorkerStatusDto | null>(null);
+  let checkingWorker = $state(false);
+
+  let effectiveProviderKind = $derived.by(() => {
+    const k = store.appPrefs.ai.provider_kind;
+    if (!platform.caps.is_desktop) {
+      if (k === "desktop_relay") return "desktop_relay";
+      if (k === "agy_cli" || k === "claude_code" || k === "custom_cli") {
+        return store.syncConfigured ? "desktop_relay" : "openai_compat";
+      }
+    }
+    return k;
+  });
+  let isRelayMode = $derived(effectiveProviderKind === "desktop_relay");
+  let mobileHttpConfigured = $derived(
+    effectiveProviderKind === "ollama" || Boolean((store.appPrefs.ai.api_key ?? "").trim()),
+  );
+  let providerReady = $derived(
+    platform.caps.is_desktop
+      ? agyDetected || effectiveProviderKind !== "agy_cli"
+      : isRelayMode
+        ? Boolean(remoteWorkerStatus?.online)
+        : mobileHttpConfigured,
+  );
+  let providerLabel = $derived(
+    isRelayMode && remoteWorkerStatus?.online
+      ? `${isEn() ? "PC" : "ПК"}: ${remoteWorkerStatus.device_name || "Desktop"}`
+      : providerLabels[effectiveProviderKind] ?? effectiveProviderKind,
+  );
+  let advisoryHtml = $derived(
+    proposal?.diff.advisory_markdown
+      ? renderMarkdownReadHtml(proposal.diff.advisory_markdown)
+      : "",
+  );
+  let hasAdvisory = $derived(
+    Boolean(
+      (proposal?.diff.advisory_markdown ?? "").trim() ||
+        (proposal?.diff.insights?.length ?? 0) > 0 ||
+        (proposal?.diff.follow_ups?.length ?? 0) > 0,
+    ),
+  );
+  let modelHasEffort = $derived(/-(none|low|medium|high|xhigh|max)$/i.test(selectedModel.trim()));
+  let hasCustomSysPrompt = $derived(Boolean((store.appPrefs.ai.custom_system_prompt ?? "").trim()));
+
+  // Live reactive scope ID — never gets stuck on a previous collapsed/switched task!
+  let effectiveScopeId = $derived.by((): string | null => {
+    if (selectedScope === "task") return store.selectedDetail?.uid ?? null;
+    if (selectedScope === "list") return store.currentView.kind === "list" ? store.currentView.uid : null;
+    if (selectedScope === "tag") return store.currentView.kind === "tag" ? store.currentView.uid : null;
+    return null;
+  });
+
+  // Compact client-side token estimate for prompt + active scope context + schema
+  let estContextTokens = $derived.by(() => {
+    const baseSchemaPrompt = 420 + Math.ceil((store.appPrefs.ai.custom_system_prompt ?? "").length / 3.2);
+    if (selectedScope === "task" && store.selectedDetail) {
+      const det = store.selectedDetail;
+      const chkLen = det.checklist.reduce((acc, c) => acc + c.title.length + 4, 0);
+      const bodyLen = (det.content?.length ?? 0) + det.title.length + chkLen;
+      return baseSchemaPrompt + Math.ceil(bodyLen / 3.2) + 90;
+    }
+    const itemCount = Math.min(store.items.length, 50);
+    return baseSchemaPrompt + itemCount * 24 + 120;
+  });
+
+  let selectedAllowedCount = $derived.by(() => {
+    if (!proposal) return 0;
+    return proposal.diff.ops.filter((op) => op.allowed && selectedOps[op.index] !== false).length;
+  });
+
+  let quickActions = $derived.by(() => {
+    const en = isEn();
+    if (selectedScope === "task" && store.selectedDetail) {
+      const det = store.selectedDetail;
+      const chkCount = det.checklist.length;
+      if (chkCount > 0) {
+        return en
+          ? [
+              {
+                icon: "layers",
+                label: `Group & clean checklist (${chkCount})`,
+                sub: "Merge duplicates and order by phases (set_checklist)",
+                prompt:
+                  "Group the current task's checklist by logical phases, remove duplicates, and return the updated list via set_checklist (checklist_mode: 'replace').",
+              },
+              {
+                icon: "subtask",
+                label: "Promote steps to subtasks",
+                sub: "Create child subtasks (create_subtask) with priorities",
+                prompt:
+                  "Convert the key stages of this task into child subtasks using create_subtask with sensible priorities and schedules.",
+              },
+              {
+                icon: "edit",
+                label: "Atomic first step + structure",
+                sub: "Clear verb title and clean notes without losing links",
+                prompt:
+                  "Rewrite the title as a concrete 15-25 minute first physical step and structure the description cleanly while preserving all URLs and paths.",
+              },
+              {
+                icon: "shield",
+                label: "Spot risks & dependencies",
+                sub: "Advisory breakdown with blockers and follow-up steps",
+                prompt:
+                  "Analyze this task for hidden risks, blockers, missing prerequisites, and estimate effort in Pomodoros. Return advisory_markdown, insights, and follow_ups.",
+              },
+            ]
+          : [
+              {
+                icon: "layers",
+                label: `Сгруппировать и почистить чек-лист (${chkCount})`,
+                sub: "Объединить дубли, упорядочить по фазам (set_checklist)",
+                prompt:
+                  "Сгруппируй пункты чек-листа текущей задачи по логическим этапам, убери дубли и верни обновлённый список через set_checklist (checklist_mode: 'replace').",
+              },
+              {
+                icon: "subtask",
+                label: "Вынести этапы в подзадачи",
+                sub: "Создать дочерние подзадачи (create_subtask) с приоритетами",
+                prompt:
+                  "Преобразуй ключевые этапы текущей задачи в отдельные дочерние подзадачи через create_subtask со сроками, длительностью и приоритетами.",
+              },
+              {
+                icon: "edit",
+                label: "Атомарный первый шаг + структура",
+                sub: "Чёткий глагол в заголовке и ясная структура заметки без потери ссылок",
+                prompt:
+                  "Сделай заголовок задачи конкретным понятным первым действием (на 15–25 минут старта) и аккуратно структурируй описание, сохранив все ссылки и пути.",
+              },
+              {
+                icon: "shield",
+                label: "Найти риски, зависимости и оценку",
+                sub: "Подробный разбор блокеров и оценка в Помодоро (advisory)",
+                prompt:
+                  "Оцени риски, скрытые зависимости, возможные блокеры и трудоёмкость текущей задачи в Помодоро. Верни подробный advisory_markdown, insights и follow_ups.",
+              },
+            ];
+      }
+      return en
+        ? [
+            {
+              icon: "check-square",
+              label: "Break down into checklist",
+              sub: "5-7 concrete verifiable steps (split_checklist)",
+              prompt:
+                "Break the current task into 5-7 concrete, verifiable checklist steps using split_checklist.",
+            },
+            {
+              icon: "file-text",
+              label: "Extract actions from notes",
+              sub: "Turn hidden obligations into subtasks or tasks",
+              prompt:
+                "Inspect the note/description of this task and extract every hidden actionable item into create_subtask or create_task ops.",
+            },
+            {
+              icon: "pomodoro",
+              label: "Prep 25-min sprint",
+              sub: "Achievable 25-min outcome + 3 starter steps",
+              prompt:
+                "Clarify the title as an achievable 25-minute Pomodoro result (update_task) and add a crisp 3-step starter checklist (set_checklist).",
+            },
+            {
+              icon: "sliders",
+              label: "Auto-tag, prioritize & schedule",
+              sub: "Assign optimal list, priority, #tags, and due window",
+              prompt:
+                "Recommend the best list, priority, #tags, and realistic start_at/due_at with reminder for this task.",
+            },
+          ]
+        : [
+            {
+              icon: "check-square",
+              label: "Разбить на атомарный чек-лист",
+              sub: "5–7 конкретных проверяемых шагов (split_checklist)",
+              prompt:
+                "Разбей текущую задачу на 5–7 максимально конкретных и проверяемых шагов чек-листа (через split_checklist).",
+            },
+            {
+              icon: "file-text",
+              label: "Вытянуть задачи из описания",
+              sub: "Превратить скрытые обязательства текста в подзадачи",
+              prompt:
+                "Изучи заметку/описание текущей задачи и выдели из текста все скрытые отдельные действия в подзадачи (create_subtask) или задачи (create_task).",
+            },
+            {
+              icon: "pomodoro",
+              label: "Подготовить спринт на 25 мин",
+              sub: "Достижимый результат Помодоро + 3 стартовых шага",
+              prompt:
+                "Уточни заголовок как достижимый 25-минутный результат Помодоро (update_task) и добавь короткий стартовый чек-лист из 3 шагов (set_checklist).",
+            },
+            {
+              icon: "sliders",
+              label: "Назначить срок, список и #метки",
+              sub: "Авторазметка приоритета, списка, длительности и напоминаний",
+              prompt:
+                "Подбери подходящий список, приоритет, #метки и реалистичный срок start_at/due_at с напоминанием для текущей задачи.",
+            },
+          ];
+    }
+
+    if (selectedScope === "today") {
+      return en
+        ? [
+            {
+              icon: "sun",
+              label: "Top-3 leverage plan + pin",
+              sub: "Pick 3 highest-impact tasks and pin them for today",
+              prompt:
+                "Analyze Today's tasks: select the 3 highest-leverage items (set_priority: high, pin_task: true) and summarize a realistic execution order in advisory_markdown.",
+            },
+            {
+              icon: "chevron-right",
+              label: "Offload overload to next days",
+              sub: "Batch-reschedule lower-priority tasks over 3-5 days",
+              prompt:
+                "Trim Today to a realistic 5-6 tasks: move secondary items to tomorrow and the next 3-5 days using batch_reschedule or set_schedule.",
+            },
+            {
+              icon: "clock",
+              label: "Time-block Today with buffers",
+              sub: "Assign start_at/due_at windows with 15-min gaps",
+              prompt:
+                "Schedule Today's key tasks into concrete time slots (set_schedule with start_at and due_at, >=15 min buffers), starting with deep work.",
+            },
+            {
+              icon: "check-circle",
+              label: "Cleanup duplicates & vague items",
+              sub: "Cancel stale noise, clarify titles via update_task",
+              prompt:
+                "Find duplicates, outdated, or vague tasks in Today: propose cancel_task for obsolete noise and crisp action verbs via update_task.",
+            },
+          ]
+        : [
+            {
+              icon: "sun",
+              label: "Фокус дня: Топ-3 рычага + закреп",
+              sub: "Выделить 3 главных приоритета дня и реалистичный порядок",
+              prompt:
+                "Проанализируй задачи на Сегодня: выбери 3 самые рычаговые (set_priority: high, pin_task: true), остальные расставь без ложной срочности и добавь план дня в advisory_markdown.",
+            },
+            {
+              icon: "chevron-right",
+              label: "Разгрузить сегодняшний завал",
+              sub: "Массово перенести второстепенное на 3–5 дней (batch_reschedule)",
+              prompt:
+                "Разгрузи сегодняшний день до реалистичного объёма (5–6 задач): второстепенные перенеси на завтра и ближайшие 3–5 дней через batch_reschedule или set_schedule.",
+            },
+            {
+              icon: "clock",
+              label: "Тайм-блокинг дня без перегруза",
+              sub: "Расставить start_at и due_at по окнам дня с буферами",
+              prompt:
+                "Распредели ключевые задачи сегодняшнего дня по времени (set_schedule с start_at и due_at, минимум 15 минут буфера между блоками), начиная со сложных задач.",
+            },
+            {
+              icon: "check-circle",
+              label: "Быстрая зачистка: дубли и хвосты",
+              sub: "Убрать балласт (cancel_task) и уточнить заголовки (update_task)",
+              prompt:
+                "Найди в сегодняшнем списке дубликаты, устаревшие или размытые задачи: неактуальные предложи отменить через cancel_task, а оставшиеся переформулируй через update_task.",
+            },
+          ];
+    }
+
+    if (selectedScope === "tomorrow") {
+      return en
+        ? [
+            {
+              icon: "sunrise",
+              label: "Balance tomorrow's workload",
+              sub: "Cap at 5 realistic tasks and move extras safely",
+              prompt:
+                "Review Tomorrow's tasks: balance them to 4-5 realistic items, move overflow with batch_reschedule, and propose morning top priorities.",
+            },
+            {
+              icon: "clock",
+              label: "Pre-plan morning deep work",
+              sub: "Block 09:00-12:00 for the hardest priority task",
+              prompt:
+                "Set concrete morning time slots (set_schedule) for Tomorrow's hardest tasks and group light errands for afternoon.",
+            },
+            {
+              icon: "check-square",
+              label: "Prep starter checklists",
+              sub: "Add 3 quick starter steps to ambiguous tasks",
+              prompt:
+                "Find vague or large tasks scheduled for Tomorrow and add 3-step starter checklists (set_checklist) so I can start instantly.",
+            },
+          ]
+        : [
+            {
+              icon: "sunrise",
+              label: "Сбалансировать нагрузку на завтра",
+              sub: "Оставить 4–5 выполнимых задач, лишнее сдвинуть (batch_reschedule)",
+              prompt:
+                "Проверь задачи на Завтра: оставь реалистичный объём (4–5 задач), лишнее перенеси через batch_reschedule на следующие дни и предложи утренний фокус.",
+            },
+            {
+              icon: "clock",
+              label: "Запланировать утренний Deep Work",
+              sub: "Поставить главную задачу на утро, рутину — на день",
+              prompt:
+                "Назначь конкретные утренние слоты (set_schedule) для самых сложных задач на Завтра, а мелкие дела перенеси на вторую половину дня.",
+            },
+            {
+              icon: "check-square",
+              label: "Подготовить стартовые чек-листы",
+              sub: "Добавить 3 лёгких шага к крупным задачам завтрашнего дня",
+              prompt:
+                "Найди крупные или размытые задачи на Завтра и добавь к ним короткий стартовый чек-лист из 3 шагов (set_checklist).",
+            },
+          ];
+    }
+
+    if (selectedScope === "overdue") {
+      return en
+        ? [
+            {
+              icon: "rotate-ccw",
+              label: "Smart overdue triage",
+              sub: "Split into Today, reschedule week, or cancel stale",
+              prompt:
+                "Triage all overdue tasks: keep max 3 urgent for Today (set_schedule), spread salvageable items across the next 5 days (batch_reschedule), and propose cancel_task for obsolete ones.",
+            },
+            {
+              icon: "check-square",
+              label: "Unstick chronically delayed tasks",
+              sub: "Rewrite into tiny 10-min entry steps (update_task)",
+              prompt:
+                "Identify why overdue items look stuck, rewrite vague titles into effortless 10-minute first actions via update_task, and explain insights in advisory_markdown.",
+            },
+            {
+              icon: "ban",
+              label: "Bankruptcy audit (cancel noise)",
+              sub: "Highlight zero-ROI tasks safe to cancel",
+              prompt:
+                "Audit overdue tasks for outdated low-value backlog noise: propose cancel_task only for clearly obsolete items and list reasoning in insights.",
+            },
+          ]
+        : [
+            {
+              icon: "rotate-ccw",
+              label: "Умный триаж просрочки",
+              sub: "До 3 срочных на Сегодня, остальное — по дням или отмена",
+              prompt:
+                "Разбери просроченные задачи: оставь до 3 действительно срочных на Сегодня, остальные распредели на ближайшие 5 дней (batch_reschedule / set_schedule), а явно устаревшее предложи отменить (cancel_task).",
+            },
+            {
+              icon: "check-square",
+              label: "Сдвинуть хронические зависания",
+              sub: "Переписать страшные формулировки в микрошаг на 10 мин",
+              prompt:
+                "Выяви задачи, которые буксуют дольше всех, перепиши их заголовки в лёгкий первый шаг на 10 минут (update_task) и опиши наблюдения в advisory_markdown.",
+            },
+            {
+              icon: "ban",
+              label: "Ревизия балласта (кандидаты в отмену)",
+              sub: "Безопасно отфильтровать неактуальный шум через cancel_task",
+              prompt:
+                "Проведи ревизию просрочки: выдели задачи с нулевой ценностью/устаревшие, предложи только cancel_task (не удаление) и обоснуй в insights.",
+            },
+          ];
+    }
+
+    if (selectedScope === "next7_days") {
+      return en
+        ? [
+            {
+              icon: "calendar-week",
+              label: "Balance 7-day load",
+              sub: "Even out daily spikes (3-5 key items/day)",
+              prompt:
+                "Analyze task distribution over the next 7 days and rebalance via set_schedule/batch_reschedule so each day holds 3-5 realistic priorities.",
+            },
+            {
+              icon: "flag",
+              label: "Spot deadline conflicts & prep",
+              sub: "Create early prep subtasks 1-2 days ahead",
+              prompt:
+                "Find the biggest deadlines this week, highlight conflict risks in insights, and create prep subtasks or earlier slots 1-2 days beforehand.",
+            },
+            {
+              icon: "tag",
+              label: "Batch by context #tags",
+              sub: "Assign consistent tags (#calls, #code, #errands)",
+              prompt:
+                "Tag the next 7 days of tasks with consistent context #tags using add_tag so similar tasks can be batched together.",
+            },
+            {
+              icon: "sliders",
+              label: "Clarify vague weekly tasks",
+              sub: "Rewrite abstract items via update_task",
+              prompt:
+                "Rewrite vague weekly tasks into clear physical actions using update_task and flag any missing due times.",
+            },
+          ]
+        : [
+            {
+              icon: "calendar-week",
+              label: "Сбалансировать нагрузку на 7 дней",
+              sub: "Выровнять число задач по дням (3–5 ключевых в день)",
+              prompt:
+                "Проанализируй распределение задач на ближайшие 7 дней и выровняй нагрузку через set_schedule / batch_reschedule, чтобы в каждом дне оставалось 3–5 ключевых задач без перегруза.",
+            },
+            {
+              icon: "flag",
+              label: "Выявить конфликты и сроки недели",
+              sub: "Создать подготовительные подзадачи за 1–2 дня до дедлайна",
+              prompt:
+                "Найди самые крупные дедлайны и конфликты недели (опиши в insights) и создай подготовительные подзадачи или ранние слоты за 1–2 дня до срока.",
+            },
+            {
+              icon: "tag",
+              label: "Сгруппировать батчи по #меткам",
+              sub: "Присвоить контекстные #метки (add_tag) для пакетной работы",
+              prompt:
+                "Разметь задачи на 7 дней едиными контекстными #метками (add_tag) и приоритетами, чтобы их можно было закрывать тематическими сериями.",
+            },
+            {
+              icon: "sliders",
+              label: "Гигиена и оценка длительности",
+              sub: "Уточнить расплывчатые названия через update_task",
+              prompt:
+                "Переформулируй расплывчатые задачи недели в чёткие физические действия (update_task) и проставь реалистичную длительность там, где время не задано.",
+            },
+          ];
+    }
+
+    if (selectedScope === "calendar") {
+      return en
+        ? [
+            {
+              icon: "calendar",
+              label: "Time-block untimed tasks",
+              sub: "Find free slots avoiding external events",
+              prompt:
+                "Find all-day tasks without specific times and propose conflict-free start_at/due_at slots avoiding external_events_14d.",
+            },
+            {
+              icon: "clock",
+              label: "Fix overlaps & add buffers",
+              sub: "Shift lower-priority blocks leaving 15-30m gaps",
+              prompt:
+                "Inspect the calendar for overlapping or back-to-back tasks: shift less critical items via set_schedule to leave 15-30 minute recovery buffers.",
+            },
+            {
+              icon: "sunrise",
+              label: "Deep Work AM, routine PM",
+              sub: "Move demanding tasks into 09:00-13:00 peak window",
+              prompt:
+                "Move complex/high-priority dated tasks into morning peak hours (09:00-13:00) and push light routine errands to the afternoon.",
+            },
+            {
+              icon: "rotate-ccw",
+              label: "Slot overdue into free windows",
+              sub: "Place stale tasks evenly across next 5 days",
+              prompt:
+                "Take overdue items and place them into open slots over the next 5 days (set_schedule); propose cancel_task only for obsolete noise.",
+            },
+          ]
+        : [
+            {
+              icon: "calendar",
+              label: "Затаймблочить задачи без времени",
+              sub: "Подобрать свободные слоты с учётом внешних событий",
+              prompt:
+                "Найди задачи с датой без конкретного времени (all_day) и предложи для ключевых из них точные временные слоты start_at/due_at без накладок на external_events_14d.",
+            },
+            {
+              icon: "clock",
+              label: "Устранить накладки и добавить буферы",
+              sub: "Разнести пересекающиеся задачи (буфер 15–30 мин)",
+              prompt:
+                "Проверь расписание в календаре на накладки по времени и тесные стыки: сдвинь менее критичные задачи через set_schedule, оставив буферы по 15–30 минут.",
+            },
+            {
+              icon: "sunrise",
+              label: "План дня: Deep Work утром, рутина днём",
+              sub: "Перенести сложные задачи в утреннее окно 09:00–13:00",
+              prompt:
+                "Проанализируй задачи с датами и перемести наиболее сложные/приоритетные на утренние часы (09:00–13:00), а мелкую рутину — во вторую половину дня.",
+            },
+            {
+              icon: "rotate-ccw",
+              label: "Встроить просрочку в свободные окна",
+              sub: "Распределить зависшие задачи на ближайшие 5 дней",
+              prompt:
+                "Возьми просроченные задачи и распредели их в свободные слоты календаря на ближайшие 5 дней (set_schedule), отменив явно устаревшее через cancel_task.",
+            },
+          ];
+    }
+
+    if (selectedScope === "pomodoro") {
+      return en
+        ? [
+            {
+              icon: "pomodoro",
+              label: "Build sprint queue (4-6 Pomo)",
+              sub: "Pick top tasks & add 25-min checklists",
+              prompt:
+                "Build a focused sprint queue: choose 3-5 highest-impact tasks (set_priority: high, pin_task: true) and add a crisp 25-min checklist (split_checklist).",
+            },
+            {
+              icon: "sliders",
+              label: "Tune focus intervals",
+              sub: "Optimize Pomodoro length, breaks & pink noise",
+              prompt:
+                "Analyze recent_focus_sessions and focus_config: recommend optimal Pomodoro/break durations and propose update_focus_config (plus reasoning in advisory_markdown).",
+            },
+            {
+              icon: "subtask",
+              label: "Slice elephants into 25m sprints",
+              sub: "Break daunting tasks into single-Pomo subtasks",
+              prompt:
+                "Find the largest stalled tasks and break them into 25-50 minute subtasks via create_subtask to eliminate startup friction.",
+            },
+            {
+              icon: "ban",
+              label: "Unstick stalled focus items",
+              sub: "Rewrite entry step via update_task or cancel",
+              prompt:
+                "Find tasks with no progress: propose a tiny first-Pomodoro title via update_task or cancel_task if obsolete.",
+            },
+          ]
+        : [
+            {
+              icon: "pomodoro",
+              label: "Собрать спринт-очередь (4–6 Помо)",
+              sub: "Отобрать главные задачи и добавить 25-мин чек-листы",
+              prompt:
+                "Сформируй оптимальную очередь фокуса: выбери 3–5 задач с максимальным эффектом (set_priority: high, pin_task: true) и добавь для каждой понятный 25-мин чек-лист (split_checklist).",
+            },
+            {
+              icon: "sliders",
+              label: "Настроить интервалы фокуса",
+              sub: "Подобрать длину Помо, перерывов и розовый шум (update_focus_config)",
+              prompt:
+                "Проанализируй recent_focus_sessions и focus_config: порекомендуй оптимальные интервалы Помо/перерывов и дневную цель через update_focus_config с обоснованием в advisory_markdown.",
+            },
+            {
+              icon: "subtask",
+              label: "Нарезать «слонов» на 25-мин спринты",
+              sub: "Разбить пугающие объёмные задачи на подзадачи (create_subtask)",
+              prompt:
+                "Найди самые крупные или давно висящие задачи и разбей их на конкретные подзадачи длительностью ровно 25–50 минут (create_subtask), чтобы снизить сопротивление старту.",
+            },
+            {
+              icon: "ban",
+              label: "Расчистить зависшие задачи без прогресса",
+              sub: "Микрошаг первого Помодоро (update_task) или отмена",
+              prompt:
+                "Найди задачи, которые давно не двигаются: предложи понятный микрошаг первого Помодоро (update_task) или отмену через cancel_task.",
+            },
+          ];
+    }
+
+    if (selectedScope === "habits") {
+      return en
+        ? [
+            {
+              icon: "bar-chart",
+              label: "Audit streaks & drop-offs",
+              sub: "Diagnose weak days and adjust goals (update_habit)",
+              prompt:
+                "Audit my habits' last_7_days and streaks: explain drop-offs in advisory_markdown, suggest smaller realistic targets via update_habit, and list insights.",
+            },
+            {
+              icon: "check-circle",
+              label: "Quick check-in completed today",
+              sub: "Log today's habit progress (checkin_habit)",
+              prompt:
+                "Review which habits are still unchecked today and propose a realistic MVP check-in plan (checkin_habit only when requested; otherwise update_habit reminders/goals).",
+            },
+            {
+              icon: "plus",
+              label: "Design a new keystone habit",
+              sub: "Create a compact high-leverage habit (create_habit)",
+              prompt:
+                "Based on my existing habits and open workload, design 1-2 simple keystone habits using create_habit with clear minimal goals and reminders.",
+            },
+            {
+              icon: "bell",
+              label: "Embed reminders & clear conflicts",
+              sub: "Update habit reminders and shift clashing tasks",
+              prompt:
+                "Optimize habit reminder_times via update_habit and move conflicting routine tasks to mid-day slots via set_schedule.",
+            },
+          ]
+        : [
+            {
+              icon: "bar-chart",
+              label: "Аудит серий и провалов",
+              sub: "Разобрать слабые привычки и скорректировать цели (update_habit)",
+              prompt:
+                "Проведи аудит привычек (last_7_days и current_streak): объясни причины провалов в advisory_markdown, предложи посильные цели и напоминания через update_habit.",
+            },
+            {
+              icon: "sun",
+              label: "MVP-поддержка на сложный день",
+              sub: "Уменьшить порог входа (update_habit) + рутинные чек-листы",
+              prompt:
+                "Для самых сложных привычек предложи минимальный 2-минутный вариант в description (update_habit) или поддерживающую задачу-рутину с чек-листом.",
+            },
+            {
+              icon: "plus",
+              label: "Создать опорную новую привычку",
+              sub: "Добавить 1–2 рычаговые привычки (create_habit)",
+              prompt:
+                "С учётом текущих привычек и загрузки предложи 1–2 простые опорные привычки через create_habit с реалистичной целью и удобным графиком.",
+            },
+            {
+              icon: "bell",
+              label: "Настроить триггеры и убрать конфликты",
+              sub: "Обновить напоминания (update_habit) и сдвинуть помехи",
+              prompt:
+                "Настрой удобные reminder_times у активных привычек (update_habit) и перенеси конфликтующие задачи с утренних/вечерних окон (set_schedule).",
+            },
+          ];
+    }
+
+    if (selectedScope === "statistics") {
+      return en
+        ? [
+            {
+              icon: "bar-chart",
+              label: "Weekly productivity review",
+              sub: "Deep analysis + bottlenecks (advisory, ops optional)",
+              prompt:
+                "Perform a deep executive review of statistics_month (completion rate, peak_hours, overdue tail, habits_rate_pct). Return a rich advisory_markdown report, 3-5 sharp insights, and actionable follow_ups (ops may be empty).",
+            },
+            {
+              icon: "rotate-ccw",
+              label: "Fix chronic overdue tail",
+              sub: "Triage longest_overdue items to unblock metrics",
+              prompt:
+                "Target longest_overdue tasks to raise completion rate: split heavy tasks (split_checklist), reschedule realistic ones (batch_reschedule), and propose cancel_task for obsolete ballast.",
+            },
+            {
+              icon: "layers",
+              label: "List audit & smart filter",
+              sub: "Find overloaded lists and create a focus filter",
+              prompt:
+                "Audit open workload across lists and #tags, align priorities, and create a useful focus filter (create_filter) with findings in advisory_markdown.",
+            },
+            {
+              icon: "sun",
+              label: "Next-week growth plan",
+              sub: "Build a focused 7-day plan anchored to peak hours",
+              prompt:
+                "Using peak_hours from statistics_month, schedule the top 5-7 high-impact tasks into my strongest hours and summarize the weekly plan in advisory_markdown.",
+            },
+          ]
+        : [
+            {
+              icon: "bar-chart",
+              label: "Недельный разбор продуктивности",
+              sub: "Глубокий аудит показателей и точек роста (advisory)",
+              prompt:
+                "Проведи подробный управленческий разбор statistics_month (выполнение, peak_hours, просрочка, habits_rate_pct). Верни содержательный advisory_markdown, 3–5 точных insights и готовые follow_ups (ops можно оставить пустым).",
+            },
+            {
+              icon: "rotate-ccw",
+              label: "Ликвидировать хроническую просрочку",
+              sub: "Разобрать самый старый хвост задач для роста метрик",
+              prompt:
+                "Помоги улучшить процент выполнения: разбери longest_overdue, разбей тяжёлые задачи (split_checklist), перенеси реальные (batch_reschedule) и предложи cancel_task для балласта.",
+            },
+            {
+              icon: "layers",
+              label: "Аудит списков и умный фильтр",
+              sub: "Навести порядок в перегрузке и создать фокус-фильтр",
+              prompt:
+                "Проанализируй открытые задачи по спискам и #меткам: выровняй приоритеты, приведи теги к единой системе и создай полезный умный фильтр (create_filter) с выводами в advisory_markdown.",
+            },
+            {
+              icon: "sun",
+              label: "План роста продуктивности на неделю",
+              sub: "Выстроить ритм под ваши пиковые часы (peak_hours)",
+              prompt:
+                "Используя peak_hours из statistics_month, распредели 5–7 главных задач недели в самые продуктивные часы и дай краткую стратегию в advisory_markdown.",
+            },
+          ];
+    }
+
+    if (selectedScope === "notes") {
+      return en
+        ? [
+            {
+              icon: "file-text",
+              label: "Executive summary of notes",
+              sub: "Synthesize themes & decisions (advisory_markdown)",
+              prompt:
+                "Summarize the key themes, decisions, and open questions across these notes in advisory_markdown with crisp insights and follow_ups.",
+            },
+            {
+              icon: "check-square",
+              label: "Extract tasks from notes",
+              sub: "Turn ideas into concrete tasks (create_task)",
+              prompt:
+                "Extract concrete actionable items from these notes into separate tasks (create_task) with appropriate lists, #tags, and priorities.",
+            },
+            {
+              icon: "edit",
+              label: "Structure & polish Markdown",
+              sub: "Clean headings and lists via update_task",
+              prompt:
+                "Improve note titles and structure their Markdown cleanly (update_task) without losing any original facts, URLs, or paths.",
+            },
+            {
+              icon: "tag",
+              label: "Catalog: lists & #tags",
+              sub: "Normalize #tags (add_tag) and organize (move_task)",
+              prompt:
+                "Apply consistent #tags (add_tag) and move notes into fitting thematic lists (move_task / create_list).",
+            },
+          ]
+        : [
+            {
+              icon: "file-text",
+              label: "Сделать выжимку заметок",
+              sub: "Ключевые темы, решения и открытые вопросы (advisory)",
+              prompt:
+                "Сделай структурированную выжимку основных тем, решений и открытых вопросов по этим заметкам в advisory_markdown с insights и follow_ups.",
+            },
+            {
+              icon: "check-square",
+              label: "Превратить заметки в задачи",
+              sub: "Вытянуть действия в отдельные задачи (create_task)",
+              prompt:
+                "Изучи заметки в области и вытяни из них конкретные действия в отдельные задачи (create_task) с подходящими списками, #метками и приоритетами.",
+            },
+            {
+              icon: "edit",
+              label: "Структурировать и оформить заметки",
+              sub: "Добавить заголовки и списки через update_task",
+              prompt:
+                "Уточни заголовки заметок и аккуратно структурируй их Markdown-описание (update_task) без потери исходных фактов, ссылок и путей.",
+            },
+            {
+              icon: "tag",
+              label: "Каталог заметок: списки и #метки",
+              sub: "Единые #метки (add_tag) и раскладка (move_task)",
+              prompt:
+                "Расставь единые #метки для заметок (add_tag) и разложи их по подходящим тематическим спискам (move_task / create_list).",
+            },
+          ];
+    }
+
+    if (selectedScope === "list" || selectedScope === "tag") {
+      return en
+        ? [
+            {
+              icon: "layers",
+              label: "Structure this project",
+              sub: "Create sections, align priorities & order tasks",
+              prompt:
+                "Organize this project/tag: propose clear sections (create_section), align priorities, and summarize bottlenecks in advisory_markdown.",
+            },
+            {
+              icon: "check-square",
+              label: "Break down big items",
+              sub: "Add checklists (split_checklist) to complex tasks",
+              prompt:
+                "Find the largest or vaguest items in this view and break them into crisp checklists (split_checklist) or subtasks (create_subtask).",
+            },
+            {
+              icon: "check-circle",
+              label: "Spot duplicates & stale items",
+              sub: "Clean up noise via cancel_task & update_task",
+              prompt:
+                "Identify duplicate or outdated items here: propose cancel_task for obsolete ones and clearer next-step titles via update_task.",
+            },
+          ]
+        : [
+            {
+              icon: "layers",
+              label: "Структурировать проект / метку",
+              sub: "Секции (create_section), приоритеты и план действий",
+              prompt:
+                "Структурируй выбранный список/метку: предложи понятные секции (create_section), выровняй приоритеты и опиши узкие места в advisory_markdown.",
+            },
+            {
+              icon: "check-square",
+              label: "Разбить крупные задачи на чек-листы",
+              sub: "Добавить конкретные шаги через split_checklist",
+              prompt:
+                "Найди самые крупные и размытые задачи в текущем списке/метке и разбей их на пошаговые чек-листы (split_checklist) или подзадачи (create_subtask).",
+            },
+            {
+              icon: "check-circle",
+              label: "Найти дубли и устаревшее",
+              sub: "Отменить лишнее (cancel_task) и уточнить заголовки (update_task)",
+              prompt:
+                "Найди дубли и устаревшие задачи в текущем проекте/метке: предложи cancel_task для неактуального и понятные первые шаги через update_task.",
+            },
+          ];
+    }
+
+    return en
+      ? [
+          {
+            icon: "inbox",
+            label: "Inbox Zero triage",
+            sub: "Assign lists, priorities, #tags, dates & cancel noise",
+            prompt:
+              "Triage tasks in the selected scope: assign appropriate lists (move_task), priorities, relevant #tags (add_tag), and realistic dates; propose cancel_task for obsolete items.",
+          },
+          {
+            icon: "clock",
+            label: "Rescue & rebalance backlog",
+            sub: "Spread stale items across 3-7 days (batch_reschedule)",
+            prompt:
+              "Rebalance overloaded tasks across the next 3-7 days using batch_reschedule/set_schedule, boost priority on critical items, and cancel clearly obsolete noise.",
+          },
+          {
+            icon: "sun",
+            label: "Focus plan (Top-3 + pin)",
+            sub: "Pick 3 highest-impact tasks and pin them",
+            prompt:
+              "Select up to 3 highest-leverage tasks in this scope (set_priority: high, pin_task: true), shift lower-value items later, and share execution order in advisory_markdown.",
+          },
+          {
+            icon: "tag",
+            label: "Hygiene: #tags, lists & titles",
+            sub: "Consistent #tags, action-verb titles & smart filters",
+            prompt:
+              "Tidy up tasks: clarify vague titles via update_task, apply consistent #tags (add_tag), and suggest missing lists or filters (create_list / create_filter).",
+          },
+        ]
+      : [
+          {
+            icon: "inbox",
+            label: "Inbox Zero: разобрать и разложить",
+            sub: "Списки (move_task), приоритеты, #метки (add_tag) и сроки",
+            prompt:
+              "Разбери задачи в выбранной области: подбери подходящие списки (move_task), приоритеты, релевантные #метки (add_tag) и реалистичные сроки. Неактуальный мусор отмечай через cancel_task.",
+          },
+          {
+            icon: "clock",
+            label: "Спасти и разгрузить завал",
+            sub: "Перепланировать просрочку на 3–7 дней (batch_reschedule)",
+            prompt:
+              "Разгрузи список: распредели просроченные и накопившиеся задачи равномерно на ближайшие 3–7 дней (batch_reschedule / set_schedule), повысь приоритет действительно критичным и предложи cancel_task для устаревших.",
+          },
+          {
+            icon: "sun",
+            label: "Фокус дня (Топ-3 + закреп)",
+            sub: "Выделить 3 главных приоритета, закрепить и дать порядок",
+            prompt:
+              "Выбери до 3 самых рычаговых задач в области (set_priority: high, pin_task: true), менее важные сдвинь на следующие дни и добавь порядок выполнения в advisory_markdown.",
+          },
+          {
+            icon: "tag",
+            label: "Гигиена: #метки, списки и формулировки",
+            sub: "Единые #теги (add_tag), понятные заголовки (update_task)",
+            prompt:
+              "Наведи порядок в задачах: приведи размытые заголовки к конкретным действиям (update_task), проставь системные #метки (add_tag) и при необходимости создай недостающие списки или фильтры.",
+          },
+        ];
+  });
+
+  let activeScreenScope = $derived.by((): string => {
+    if (store.activeTab === "statistics") return "statistics";
+    if (store.activeTab === "pomodoro") return "pomodoro";
+    if (store.activeTab === "habits") return "habits";
+    if (store.activeTab === "calendar") return "calendar";
+    if (store.selectedDetail && (!platform.caps.is_mobile || store.mobileDetailOpen)) return "task";
+    const v = store.currentView;
+    if (v.kind === "inbox") return "inbox";
+    if (v.kind === "today") return "today";
+    if (v.kind === "tomorrow") return "tomorrow";
+    if (v.kind === "next7_days") return "next7_days";
+    if (v.kind === "notes") return "notes";
+    if (v.kind === "list") return "list";
+    if (v.kind === "tag") return "tag";
+    if (v.kind === "filter" && store.customFilters.find((f) => f.id === v.id)?.date_scope === "overdue") {
+      return "overdue";
+    }
+    return "all";
+  });
+
+  let scopeOptionsOrdered = $derived.by(() => {
+    const en = isEn();
+    const list: { value: string; label: string }[] = [];
+    if (store.selectedDetail) {
+      list.push({ value: "task", label: `${en ? "Task" : "Задача"}: ${store.selectedDetail.title.slice(0, 32)}` });
+    }
+    list.push({ value: "inbox", label: en ? "Inbox" : "Входящие" });
+    list.push({ value: "today", label: en ? "Today" : "Сегодня" });
+    list.push({ value: "tomorrow", label: en ? "Tomorrow" : "Завтра" });
+    list.push({ value: "next7_days", label: en ? "Next 7 Days" : "Следующие 7 дней" });
+    list.push({ value: "overdue", label: en ? "Overdue" : "Просроченные" });
+    list.push({ value: "calendar", label: en ? "Calendar & Time Blocks" : "Календарь и тайм-блоки" });
+    list.push({ value: "pomodoro", label: en ? "Pomodoro & Focus" : "Pomodoro и фокус" });
+    list.push({ value: "habits", label: en ? "Habits & Streaks" : "Привычки и серии" });
+    list.push({ value: "statistics", label: en ? "Statistics & Analytics" : "Статистика и аналитика" });
+    list.push({ value: "notes", label: en ? "Notes" : "Заметки" });
+    if (store.currentView.kind === "list") {
+      list.push({ value: "list", label: `${en ? "List" : "Список"}: ${store.viewTitle()}` });
+    }
+    if (store.currentView.kind === "tag") {
+      list.push({ value: "tag", label: `${en ? "Tag" : "Метка"}: ${store.viewTitle()}` });
+    }
+    list.push({ value: "all", label: en ? "All Open (top-50)" : "Все открытые (топ-50)" });
+
+    const activeIdx = list.findIndex((o) => o.value === activeScreenScope);
+    if (activeIdx > 0) {
+      const [activeOpt] = list.splice(activeIdx, 1);
+      list.unshift(activeOpt);
+    }
+    return list;
+  });
+
+  // Sync initial scope when drawer is explicitly opened or re-targeted via openAiPanel
+  let lastOpenSignal = false;
+  let lastOpenSeq = -1;
+  let lastActiveTabKey = "";
+  $effect(() => {
+    const isOpen = store.aiPanelOpen;
+    const seq = store.aiOpenSeq;
+    if (isOpen && (!lastOpenSignal || seq !== lastOpenSeq)) {
+      selectedScope = store.aiContextScope.scope || activeScreenScope;
+      if (store.aiContextScope.initialPrompt) {
+        promptText = store.aiContextScope.initialPrompt;
+      }
+      selectedModel = store.appPrefs.ai.model_id || selectedModel;
+      selectedEffort = store.appPrefs.ai.effort || selectedEffort;
+      void refreshModels();
+      void loadAuditRuns();
+      if (!platform.caps.is_desktop) {
+        void checkRemoteWorker();
+      }
+      lastActiveTabKey = `${store.activeTab}:${store.currentView.kind}`;
+      lastOpenSeq = seq;
+    }
+    lastOpenSignal = isOpen;
+  });
+
+  // Automatically re-target AI context to the newly opened tab/screen whenever navigation changes
+  $effect(() => {
+    const curKey = `${store.activeTab}:${store.currentView.kind}`;
+    const targetScope = activeScreenScope;
+    if (lastActiveTabKey && curKey !== lastActiveTabKey) {
+      lastActiveTabKey = curKey;
+      selectedScope = targetScope;
+    } else if (!lastActiveTabKey) {
+      lastActiveTabKey = curKey;
+    }
+  });
+
+  // Auto-fallback away from 'task' if no task is selected anymore
+  $effect(() => {
+    if (store.aiPanelOpen && selectedScope === "task" && !store.selectedDetail) {
+      selectedScope = store.currentView.kind === "list" ? "list" : "today";
+    }
+  });
+
+  // Clear stale proposal & errors whenever active context changes (so old task plans never linger!)
+  let lastCtxSig = "";
+  $effect(() => {
+    const sig = `${selectedScope}:${effectiveScopeId ?? ""}`;
+    if (lastCtxSig && sig !== lastCtxSig && !running) {
+      proposal = null;
+      lastProposalRef = null;
+      refineOpen = false;
+      refineDraft = "";
+      errorMsg = null;
+      selectedOps = {};
+      expandedDiffDetails = {};
+    }
+    lastCtxSig = sig;
+  });
+
+  onMount(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ run_id: string; line: string; kind: string }>("ai:progress", (e) => {
+      if (!activeRunId || e.payload.run_id === activeRunId) {
+        progressLog = [...progressLog.slice(-40), e.payload.line];
+      }
+    }).then((fn) => (unlisten = fn));
+    return () => unlisten?.();
+  });
+
+  async function checkRemoteWorker() {
+    checkingWorker = true;
+    try {
+      remoteWorkerStatus = await api.aiRemoteWorkerStatus();
+    } catch {
+      remoteWorkerStatus = null;
+    } finally {
+      checkingWorker = false;
+    }
+  }
+
+  async function refreshModels() {
+    try {
+      const disc = await api.aiListModels(
+        effectiveProviderKind,
+        store.appPrefs.ai.api_base_url,
+        store.appPrefs.ai.api_key,
+      );
+      agyDetected = disc.agy_detected;
+      agyPath = disc.agy_path;
+      claudeDetected = Boolean(disc.claude_detected);
+      claudePath = disc.claude_path ?? null;
+      discoveryWarn = disc.warning;
+      availableModels = disc.models;
+      if (disc.models.length > 0 && !disc.models.some((m) => m.id === selectedModel)) {
+        selectedModel = disc.models[0].id;
+      }
+    } catch {
+      availableModels = [];
+    }
+  }
+
+  async function persistAiPatch(patch: Partial<AiPrefsDto>) {
+    await store.saveAppPrefs({
+      ai: { ...store.appPrefs.ai, ...patch },
+    });
+  }
+
+  async function loadAuditRuns() {
+    try {
+      runsHistory = await api.aiListRuns(30);
+    } catch {
+      runsHistory = [];
+    }
+  }
+
+  async function runProposal(explicitPrompt?: string, refineFromLast = false) {
+    const baseClean = (explicitPrompt ?? promptText).trim();
+    if (!baseClean || running) return;
+    if (explicitPrompt !== undefined) {
+      promptText = baseClean;
+    }
+    const effectivePrompt =
+      refineFromLast && lastProposalRef
+        ? `${isEn() ? "Refinement based on previous proposal" : "Уточнение предыдущего плана"}:\n- ${isEn() ? "Previous summary" : "Прошлое резюме"}: ${lastProposalRef.summary}\n- ${isEn() ? "Previous ops" : "Прошлые операции"}: ${lastProposalRef.opsSummary}\n\n${isEn() ? "New instruction" : "Новое указание"}: ${baseClean}`
+        : baseClean;
+    running = true;
+    errorMsg = null;
+    proposal = null;
+    refineOpen = false;
+    selectedOps = {};
+    expandedDiffDetails = {};
+    progressLog = [
+      isEn()
+        ? `Requesting ${providerLabel} (${selectedModel})...`
+        : `Запрос к ${providerLabel} (${selectedModel})...`,
+    ];
+    const runId =
+      "ai_" +
+      (typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(16).slice(2)}`);
+    activeRunId = runId;
+    try {
+      const res = await api.aiProposeChanges(
+        selectedScope,
+        effectiveScopeId,
+        effectivePrompt,
+        null,
+        selectedModel,
+        selectedEffort,
+        runId,
+      );
+      proposal = res;
+      lastProposalRef = {
+        summary: res.diff.summary || baseClean.slice(0, 120),
+        opsSummary: res.diff.ops
+          .slice(0, 8)
+          .map((o) => `${o.op}(${o.target_title})`)
+          .join(", "),
+      };
+      const initSel: Record<number, boolean> = {};
+      const initExpand: Record<number, boolean> = {};
+      for (const op of res.diff.ops) {
+        if (op.allowed) initSel[op.index] = true;
+        if ((op.detail_lines?.length ?? 0) > 0) initExpand[op.index] = true;
+      }
+      selectedOps = initSel;
+      expandedDiffDetails = initExpand;
+      activeRunId = res.run_id;
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+      await loadAuditRuns();
+    } finally {
+      running = false;
+    }
+  }
+
+  async function copyAdvisory() {
+    if (!proposal) return;
+    const parts: string[] = [];
+    if (proposal.diff.summary) parts.push(proposal.diff.summary);
+    if (proposal.diff.insights?.length) {
+      parts.push(proposal.diff.insights.map((x) => `- ${x}`).join("\n"));
+    }
+    if (proposal.diff.advisory_markdown) parts.push(proposal.diff.advisory_markdown);
+    await navigator.clipboard?.writeText(parts.join("\n\n"));
+    store.showToast(isEn() ? "AI response copied" : "Ответ ИИ скопирован");
+  }
+
+  function handleAdvisoryClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const link = target?.closest?.("a[data-link-target]") as HTMLAnchorElement | null;
+    if (!link) return;
+    e.preventDefault();
+    const rawTarget = link.getAttribute("data-link-target");
+    if (!rawTarget) return;
+    const kind = link.getAttribute("data-link-kind") === "path" ? "path" : "url";
+    void openParsedTarget(kind, rawTarget);
+  }
+
+  async function saveAdvisoryAsNote() {
+    if (!proposal) return;
+    const lines: string[] = [];
+    if (proposal.diff.insights?.length) {
+      lines.push(isEn() ? "### Key Insights" : "### Ключевые выводы");
+      for (const ins of proposal.diff.insights) lines.push(`- ${ins}`);
+      lines.push("");
+    }
+    if (proposal.diff.advisory_markdown) {
+      lines.push(proposal.diff.advisory_markdown);
+    } else if (proposal.diff.reasoning) {
+      lines.push(proposal.diff.reasoning);
+    }
+    const title = proposal.diff.summary?.trim() || (isEn() ? "AI Summary Note" : "Заметка AI-ассистента");
+    const inboxUid =
+      store.sidebar?.lists.find((l) => l.uid === "inbox" || l.uid.startsWith("inbox"))?.uid ?? "inbox";
+    try {
+      await api.upsertItem({
+        kind: "note",
+        title: title.slice(0, 140),
+        content: lines.join("\n"),
+        list_uid: inboxUid,
+        tags: ["ai"],
+      });
+      await store.refreshAfterMutation();
+      store.showToast(isEn() ? "Saved as note in Inbox" : "Сохранено как заметка во Входящие");
+    } catch (e) {
+      store.showToast(`${isEn() ? "Save failed" : "Ошибка сохранения"}: ${e}`);
+    }
+  }
+
+  async function cancelProposal() {
+    if (activeRunId) {
+      await api.aiCancelRun(activeRunId);
+    }
+    running = false;
+    progressLog = [...progressLog, isEn() ? "Cancelled by user." : "Отменено пользователем."];
+  }
+
+  async function applyDiff() {
+    if (!proposal || applying) return;
+    const chosenOps = proposal.changeset.ops.filter((_, idx) => {
+      const d = proposal?.diff.ops.find((x) => x.index === idx);
+      return Boolean(d?.allowed) && selectedOps[idx] !== false;
+    });
+    if (chosenOps.length === 0) return;
+
+    applying = true;
+    try {
+      const res = await api.aiApplyProposal(
+        proposal.run_id,
+        proposal.provider,
+        proposal.model_id,
+        proposal.session_id,
+        promptText.trim(),
+        { ...proposal.changeset, ops: chosenOps },
+      );
+      await store.refreshAfterMutation(res.affected_uids[0] ?? store.selectedUid ?? undefined);
+      await loadAuditRuns();
+      store.showToast(
+        isEn()
+          ? `Applied operations: ${res.applied_count}${res.blocked_count > 0 ? ` (blocked by shield: ${res.blocked_count})` : ""}`
+          : `Применено операций: ${res.applied_count}${res.blocked_count > 0 ? ` (отклонено щитом: ${res.blocked_count})` : ""}`,
+      );
+      proposal = null;
+      selectedOps = {};
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      applying = false;
+    }
+  }
+
+  async function rollbackRun(runId: string) {
+    try {
+      const res = await api.aiRollbackRun(runId);
+      await store.refreshAfterMutation(res.affected_uids[0] ?? store.selectedUid ?? undefined);
+      await loadAuditRuns();
+      store.showToast(
+        isEn()
+          ? `Rolled back (${res.applied_count} objects restored)`
+          : `Откат выполнен (${res.applied_count} объектов восстановлено)`,
+      );
+    } catch (e) {
+      store.showToast(`${isEn() ? "Rollback error" : "Ошибка отката"}: ${e}`);
+    }
+  }
+</script>
+
+{#if store.aiPanelOpen}
+  <aside class="ai-drawer" class:overlay={overlayMode} aria-label={t("aiAgent")}>
+    <header class="ai-head" class:with-wc={isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
+      <div class="ai-title-row" data-tauri-drag-region>
+        <span class="ai-logo-dot" class:ok={providerReady} title={platform.caps.is_desktop ? (agyPath ?? providerLabel) : providerLabel}>
+          <Icon name="sparkles" size={14} color="var(--accent)" />
+        </span>
+        <h3>{t("aiAgent")}</h3>
+        <span class="ai-prov-badge" title={platform.caps.is_desktop ? (agyPath ?? undefined) : providerLabel}>
+          <span class="status-led" class:ok={providerReady}></span>
+          {platform.caps.is_mobile
+            ? isRelayMode
+              ? checkingWorker || remoteWorkerStatus === null
+                ? isEn() ? "Checking PC..." : "Проверка ПК..."
+                : remoteWorkerStatus.online
+                  ? `${isEn() ? "PC" : "ПК"}: ${remoteWorkerStatus.device_name || "PC"}`
+                  : isEn() ? "PC offline" : "ПК оффлайн"
+              : t("httpApiBadge")
+            : providerLabel}
+        </span>
+      </div>
+      <div class="ai-head-actions">
+        <button
+          type="button"
+          class="ai-icon-btn"
+          onclick={() => {
+            store.settingsSection = "mcp";
+            store.settingsModalOpen = true;
+          }}
+          title={isEn() ? "AI settings & system prompt" : "Настройки ИИ и системного промпта"}
+        >
+          <Icon name="settings" size={14} />
+        </button>
+        <button type="button" class="ai-icon-btn" onclick={() => (store.aiPanelOpen = false)} title={isEn() ? "Close" : "Закрыть"}>
+          <Icon name="close" size={14} />
+        </button>
+      </div>
+    </header>
+
+    <div class="ai-subbar">
+      <div class="ai-seg">
+        <button type="button" class:active={tab === "assist"} onclick={() => (tab = "assist")}>{t("assistantTab")}</button>
+        <button type="button" class:active={tab === "audit"} onclick={() => { tab = "audit"; void loadAuditRuns(); }}>
+          {t("historyTab")} ({runsHistory.length})
+        </button>
+      </div>
+      <div class="ai-sub-right">
+        {#if hasCustomSysPrompt}
+          <button
+            type="button"
+            class="sys-pill"
+            onclick={() => {
+              store.settingsSection = "mcp";
+              store.settingsModalOpen = true;
+            }}
+            title={isEn() ? "Custom system prompt active (click to edit)" : "Активен ваш системный промпт (нажмите для редактирования)"}
+          >
+            {isEn() ? "Prompt" : "Промпт"}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="shield-pill"
+          class:active={store.appPrefs.ai.exclude_protected}
+          onclick={() => void persistAiPatch({ exclude_protected: !store.appPrefs.ai.exclude_protected })}
+          title={store.appPrefs.ai.exclude_protected
+            ? (isEn() ? "Shield active: protected items/lists are hidden from AI and blocked from edits" : "Щит активен: помеченные задачи/списки скрыты от ИИ и защищены от правок (нажмите, чтобы изменить)")
+            : (isEn() ? "AI may read protected items, but edits stay blocked" : "ИИ может читать помеченные задачи, но правки заблокированы")}
+        >
+          <Icon name="shield" size={12} color={store.appPrefs.ai.exclude_protected ? "var(--accent-text)" : "currentColor"} />
+          <span>{store.appPrefs.ai.exclude_protected ? t("aiShieldOn") : t("aiShieldOff")}</span>
+        </button>
+      </div>
+    </div>
+
+    {#if tab === "assist"}
+      <div class="ai-scroll">
+        <div class="scope-card">
+          <span class="scope-lbl">{t("contextLabel")}</span>
+          <select class="scope-sel" bind:value={selectedScope}>
+            {#each scopeOptionsOrdered as opt (opt.value)}
+              <option value={opt.value}>{opt.value === activeScreenScope ? `• ${opt.label}` : opt.label}</option>
+            {/each}
+          </select>
+          <span class="tok-pill tabular" title={isEn() ? "Estimated input context tokens (compact JSON)" : "Оценка объёма входного контекста в токенах (компактный JSON)"}>
+            ~{proposal?.est_input_tokens ?? estContextTokens} {isEn() ? "tok" : "т."}
+          </span>
+        </div>
+
+        {#if !platform.caps.is_desktop && isRelayMode && (checkingWorker || remoteWorkerStatus === null)}
+          <div class="ai-checking">
+            {isEn() ? "Checking PC..." : "Проверка ПК..."}
+          </div>
+        {:else if !platform.caps.is_desktop && isRelayMode && remoteWorkerStatus && !remoteWorkerStatus.online}
+          <div class="ai-warn">
+            <div>
+              {isEn()
+                ? "Your PC is currently offline. Keep TickLite Desktop running with Remote AI Relay enabled, or switch to HTTP API."
+                : "ПК сейчас оффлайн. Запустите TickLite на ПК с включённым «Удалённым AI-релеем» или переключитесь на HTTP API."}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button
+                type="button"
+                class="warn-cfg-btn"
+                disabled={checkingWorker}
+                onclick={async () => {
+                  await checkRemoteWorker();
+                  await refreshModels();
+                }}
+              >
+                {checkingWorker ? "..." : (isEn() ? "Check PC" : "Проверить ПК")}
+              </button>
+              <button
+                type="button"
+                class="warn-cfg-btn"
+                onclick={async () => {
+                  await persistAiPatch({ provider_kind: "openai_compat" });
+                  await refreshModels();
+                }}
+              >
+                {isEn() ? "Switch to HTTP API" : "Перейти на HTTP API"}
+              </button>
+            </div>
+          </div>
+        {:else if !platform.caps.is_desktop && !isRelayMode && !mobileHttpConfigured}
+          <div class="ai-warn">
+            <div>
+              {isEn()
+                ? "Add an HTTP API key (OpenAI / Anthropic / Gemini / Ollama) or select PC Relay in Settings → AI Agent."
+                : "Укажите HTTP API ключ (OpenAI / Anthropic / Gemini / Ollama) или выберите «ПК-агент через VPS-релей» в Настройках → AI-агент."}
+            </div>
+            <button
+              type="button"
+              class="warn-cfg-btn"
+              onclick={() => {
+                store.settingsSection = "mcp";
+                store.settingsModalOpen = true;
+              }}
+            >
+              {isEn() ? "Open AI settings" : "Открыть настройки AI"}
+            </button>
+          </div>
+        {:else if platform.caps.is_desktop && discoveryWarn && ((store.appPrefs.ai.provider_kind === "agy_cli" && !agyDetected) || (store.appPrefs.ai.provider_kind === "claude_code" && !claudeDetected))}
+          <div class="ai-warn">
+            <div>{discoveryWarn}</div>
+            <button
+              type="button"
+              class="warn-cfg-btn"
+              onclick={() => {
+                store.settingsSection = "mcp";
+                store.settingsModalOpen = true;
+              }}
+            >
+              {isEn() ? "Configure AI provider..." : "Настроить провайдер ИИ..."}
+            </button>
+          </div>
+        {/if}
+
+        {#if errorMsg}
+          <div class="ai-error">{errorMsg}</div>
+        {/if}
+
+        {#if progressLog.length > 0 && running}
+          <div class="ai-progress">
+            {#each progressLog as ln}
+              <div class="prog-line">{ln}</div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if proposal}
+          <div class="diff-card hairline-panel">
+            <div class="diff-head">
+              <strong>
+                {proposal.diff.ops.length > 0
+                  ? `${t("proposalPlan")} · ${proposal.diff.allowed_count}${proposal.diff.blocked_count > 0 ? ` (${t("blocked")}: ${proposal.diff.blocked_count})` : ""}`
+                  : (isEn() ? "AI Analysis & Advice" : "Разбор и рекомендации ИИ")}
+              </strong>
+              <span class="diff-model tabular">
+                {proposal.model_id}{proposal.est_input_tokens ? ` · ${proposal.est_input_tokens} ${isEn() ? "tok" : "т."}` : ""}
+              </span>
+            </div>
+            <div class="diff-summary">{proposal.diff.summary}</div>
+            {#if proposal.diff.reasoning}
+              <div class="diff-reason">{proposal.diff.reasoning}</div>
+            {/if}
+
+            {#if hasAdvisory}
+              <div class="adv-card">
+                {#if proposal.diff.insights?.length}
+                  <ul class="adv-insights">
+                    {#each proposal.diff.insights as ins}
+                      <li>{ins}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                {#if advisoryHtml}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="adv-md selectable" onclick={handleAdvisoryClick}>{@html advisoryHtml}</div>
+                {/if}
+                <div class="adv-actions">
+                  <button type="button" class="btn-tui" onclick={() => void copyAdvisory()}>
+                    <Icon name="copy" size={12} /> {isEn() ? "Copy" : "Копировать"}
+                  </button>
+                  <button type="button" class="btn-tui" onclick={() => void saveAdvisoryAsNote()}>
+                    <Icon name="note" size={12} /> {isEn() ? "Save as Note" : "Сохранить как заметку"}
+                  </button>
+                </div>
+                {#if proposal.diff.follow_ups?.length}
+                  <div class="adv-followups">
+                    {#each proposal.diff.follow_ups as fu}
+                      <button type="button" class="fu-chip" onclick={() => void runProposal(fu, true)}>
+                        <Icon name="sparkles" size={11} color="var(--accent)" />
+                        <span>{fu}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if proposal.diff.ops.length > 0}
+              <div class="diff-ops">
+                {#each proposal.diff.ops as op (op.index)}
+                  <div class="diff-op" class:blocked={!op.allowed}>
+                    <div class="op-top">
+                      {#if op.allowed}
+                        <input
+                          type="checkbox"
+                          class="op-chk"
+                          checked={selectedOps[op.index] !== false}
+                          onchange={(e) => {
+                            selectedOps = { ...selectedOps, [op.index]: (e.currentTarget as HTMLInputElement).checked };
+                          }}
+                          title={isEn() ? "Include operation" : "Включить операцию в применение"}
+                        />
+                      {/if}
+                      <span class="op-badge">{op.op}</span>
+                      <span class="op-title truncate">{op.target_title}</span>
+                      <span class="op-risk" class:danger={!op.allowed}>{op.allowed ? op.risk : "BLOCKED"}</span>
+                    </div>
+                    {#if op.allowed}
+                      <div class="op-delta">
+                        <span class="delta-before">{op.before}</span>
+                        <span class="delta-arrow">→</span>
+                        <span class="delta-after">{op.after}</span>
+                      </div>
+                      {#if (op.detail_lines?.length ?? 0) > 0}
+                        <button
+                          type="button"
+                          class="op-det-toggle"
+                          onclick={() => (expandedDiffDetails = { ...expandedDiffDetails, [op.index]: !expandedDiffDetails[op.index] })}
+                        >
+                          {expandedDiffDetails[op.index]
+                            ? (isEn() ? "Hide details" : "Скрыть детали")
+                            : (isEn() ? `Details (${op.detail_lines?.length ?? 0})` : `Детали (${op.detail_lines?.length ?? 0})`)}
+                        </button>
+                        {#if expandedDiffDetails[op.index]}
+                          <div class="op-det-lines selectable">
+                            {#each op.detail_lines ?? [] as line}
+                              <div class="op-det-line">{line}</div>
+                            {/each}
+                          </div>
+                        {/if}
+                      {/if}
+                    {:else}
+                      <div class="op-block-msg">{op.block_reason}</div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if refineOpen}
+              <div class="refine-row">
+                <input
+                  type="text"
+                  class="refine-input"
+                  bind:value={refineDraft}
+                  placeholder={isEn() ? "What should be changed?" : "Что уточнить или поправить?"}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter" && refineDraft.trim()) {
+                      void runProposal(refineDraft, true);
+                      refineDraft = "";
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  class="btn-tui"
+                  disabled={!refineDraft.trim()}
+                  onclick={() => {
+                    void runProposal(refineDraft, true);
+                    refineDraft = "";
+                  }}
+                >
+                  {isEn() ? "Send" : "Ок"}
+                </button>
+              </div>
+            {/if}
+
+            <div class="diff-actions">
+              <button type="button" class="btn-tui" onclick={() => (proposal = null)}>{t("reject")}</button>
+              <button type="button" class="btn-tui" onclick={() => (refineOpen = !refineOpen)}>
+                {isEn() ? "Refine" : "Уточнить"}
+              </button>
+              {#if proposal.diff.ops.length > 0}
+                <button
+                  type="button"
+                  class="btn-run"
+                  disabled={selectedAllowedCount === 0 || applying}
+                  onclick={() => void applyDiff()}
+                >
+                  <Icon name="check" size={14} /> {applying ? "..." : `${t("apply")} (${selectedAllowedCount}/${proposal.diff.allowed_count})`}
+                </button>
+              {/if}
+            </div>
+          </div>
+        {:else if !running}
+          <div class="qa-section">
+            <div class="qa-sec-title">{isEn() ? "Quick scenarios (tap to run)" : "Быстрые сценарии (клик — сразу запуск)"}</div>
+            <div class="qa-grid">
+              {#each quickActions as qa}
+                <div class="qa-card-wrap">
+                  <button type="button" class="qa-card" onclick={() => void runProposal(qa.prompt)}>
+                    <span class="qa-ico"><Icon name={qa.icon} size={14} color="var(--accent)" /></span>
+                    <div class="qa-txt">
+                      <span class="qa-lbl">{qa.label}</span>
+                      <span class="qa-sub">{qa.sub}</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    class="qa-edit-btn"
+                    title={isEn() ? "Insert prompt into editor" : "Подставить в поле для правки"}
+                    aria-label={isEn() ? "Insert prompt into editor" : "Подставить в поле для правки"}
+                    onclick={() => (promptText = qa.prompt)}
+                  >
+                    <Icon name="edit" size={12} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <footer class="ai-composer">
+        <div class="ai-model-row">
+          <select
+            class="model-sel"
+            bind:value={selectedModel}
+            onchange={() => void persistAiPatch({ model_id: selectedModel })}
+            title={isEn() ? "AI model" : "Модель ИИ"}
+          >
+            {#if availableModels.length === 0}
+              <option value={selectedModel}>{selectedModel}</option>
+            {:else}
+              {#each availableModels as m (m.id)}
+                <option value={m.id}>{m.label || m.id}</option>
+              {/each}
+            {/if}
+          </select>
+          {#if !modelHasEffort}
+            <select
+              class="effort-sel"
+              bind:value={selectedEffort}
+              onchange={() => void persistAiPatch({ effort: selectedEffort })}
+              title={isEn() ? "Reasoning effort" : "Глубина рассуждений (effort)"}
+            >
+              <option value="low">low</option>
+              <option value="medium">med</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          {/if}
+        </div>
+
+        <textarea
+          class="ai-prompt"
+          rows="3"
+          bind:value={promptText}
+          placeholder={platform.caps.is_desktop
+            ? (isEn() ? "Ask the assistant (Ctrl+Enter) — edits go to Diff first..." : "Поручение для ассистента (Ctrl+Enter) — изменения сначала попадут в Diff...")
+            : (isEn() ? "Ask the assistant — edits go to Diff first..." : "Поручение для ассистента — изменения сначала попадут в Diff...")}
+          onkeydown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+              e.preventDefault();
+              void runProposal();
+            }
+          }}
+        ></textarea>
+
+        <div class="ai-run-row">
+          {#if running}
+            <button type="button" class="btn-cancel" onclick={() => void cancelProposal()}>{isEn() ? "Stop generation" : "Остановить генерацию"}</button>
+          {:else}
+            <button type="button" class="btn-run" onclick={() => void runProposal()} disabled={!promptText.trim()}>
+              <Icon name="sparkles" size={14} /> {isEn() ? "Propose plan" : "Предложить план"}
+            </button>
+          {/if}
+        </div>
+      </footer>
+    {:else}
+      <div class="ai-scroll">
+        {#if runsHistory.length === 0}
+          <div class="ai-empty">{isEn() ? "No AI runs yet" : "Запусков AI-ассистента пока не было"}</div>
+        {:else}
+          <div class="audit-list">
+            {#each runsHistory as run (run.id)}
+              <div class="audit-row">
+                <div class="audit-top">
+                  <span class="audit-status st-{run.status}">{run.status}</span>
+                  <span class="audit-model">{run.model_id}</span>
+                  <span class="audit-tm tabular">{new Date(run.created_at).toLocaleString(isEn() ? "en-US" : "ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
+                </div>
+                <div class="audit-sum">{run.summary || run.prompt}</div>
+                {#if run.diff && run.diff.ops.length > 0}
+                  <button
+                    type="button"
+                    class="op-det-toggle"
+                    onclick={() => (expandedAuditRuns = { ...expandedAuditRuns, [run.id]: !expandedAuditRuns[run.id] })}
+                  >
+                    {expandedAuditRuns[run.id]
+                      ? (isEn() ? "Hide Diff" : "Скрыть Diff")
+                      : (isEn() ? `Show Diff (${run.diff.ops.length})` : `Показать Diff (${run.diff.ops.length})`)}
+                  </button>
+                  {#if expandedAuditRuns[run.id]}
+                    <div class="audit-diff-list">
+                      {#each run.diff.ops as dop (dop.index)}
+                        <div class="audit-diff-item">
+                          <div class="op-top">
+                            <span class="op-badge">{dop.op}</span>
+                            <span class="op-title truncate">{dop.target_title}</span>
+                          </div>
+                          {#if dop.before || dop.after}
+                            <div class="op-delta">
+                              <span class="delta-before">{dop.before}</span>
+                              <span class="delta-arrow">→</span>
+                              <span class="delta-after">{dop.after}</span>
+                            </div>
+                          {/if}
+                          {#if (dop.detail_lines?.length ?? 0) > 0}
+                            <div class="op-det-lines selectable">
+                              {#each dop.detail_lines ?? [] as line}
+                                <div class="op-det-line">{line}</div>
+                              {/each}
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {/if}
+                <div class="audit-foot">
+                  <span class="tabular">{isEn() ? `Applied: ${run.ops_applied}` : `Применено: ${run.ops_applied}`}{run.ops_blocked > 0 ? ` · ${isEn() ? "Blocked" : "Блок"}: ${run.ops_blocked}` : ""}</span>
+                  {#if run.can_rollback}
+                    <button type="button" class="btn-rb" onclick={() => void rollbackRun(run.id)}>
+                      <Icon name="rotate-ccw" size={12} /> {isEn() ? "Rollback" : "Откатить"}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </aside>
+{/if}
+
+<style>
+  :global(html.is-mobile-ui) .ai-drawer {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: 100% !important;
+    z-index: 80 !important;
+    border-left: none;
+    background: var(--bg-sidebar);
+    padding-top: var(--mobile-safe-top, env(safe-area-inset-top, 0px));
+    padding-bottom: var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px));
+  }
+  :global(html.is-mobile-ui) .shield-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    box-shadow: none;
+    color: var(--accent-text);
+  }
+  :global(html.is-mobile-ui) .btn-run {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    box-shadow: none;
+    color: var(--btn-primary-fg);
+  }
+  .ai-drawer {
+    width: 376px;
+    max-width: 92vw;
+    height: 100%;
+    background: var(--bg-sidebar, var(--bg-elevated));
+    border-left: 1px solid var(--border-subtle);
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    z-index: 35;
+  }
+  .ai-drawer.overlay {
+    position: fixed;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: min(376px, calc(100vw - 48px));
+    z-index: 55;
+    box-shadow: -14px 0 42px rgba(0, 0, 0, 0.65);
+  }
+  .ai-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 12px 9px;
+    border-bottom: 1px solid var(--border-subtle);
+    gap: 8px;
+  }
+  .ai-head.with-wc {
+    padding-top: 34px;
+  }
+  .ai-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .ai-logo-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .ai-title-row h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink-primary);
+    white-space: nowrap;
+  }
+  .ai-prov-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+  .status-led {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+  .status-led.ok {
+    background: var(--ok, #38b87c);
+  }
+  .ai-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .ai-icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+  }
+  .ai-icon-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .ai-subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .ai-sub-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .ai-seg {
+    display: inline-flex;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .ai-seg button {
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .ai-seg button.active {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .sys-pill {
+    font-size: 10.5px;
+    padding: 3px 7px;
+    border-radius: 99px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    color: var(--ink-secondary);
+  }
+  .sys-pill:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .shield-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 99px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .shield-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .ai-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .scope-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+  }
+  .scope-lbl {
+    font-size: 11px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+  .scope-sel {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 12px;
+    color: var(--ink-primary);
+  }
+  .scope-sel option {
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+  }
+  .tok-pill {
+    font-size: 10px;
+    color: var(--ink-muted);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 1px 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .qa-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .qa-sec-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--ink-muted);
+    padding: 2px 2px 0;
+  }
+  .qa-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .qa-card-wrap {
+    display: flex;
+    align-items: stretch;
+    gap: 5px;
+  }
+  .qa-card {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    text-align: left;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .qa-card:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
+  }
+  .qa-edit-btn {
+    width: 30px;
+    flex: 0 0 30px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-muted);
+    display: grid;
+    place-items: center;
+  }
+  .qa-edit-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+    background: var(--bg-interactive);
+  }
+  .adv-card {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .adv-insights {
+    margin: 0;
+    padding-left: 16px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .adv-md {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    line-height: 1.48;
+  }
+  .adv-md :global(h1),
+  .adv-md :global(h2),
+  .adv-md :global(h3) {
+    margin: 6px 0 3px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .adv-md :global(p) {
+    margin: 3px 0;
+  }
+  .adv-md :global(ul),
+  .adv-md :global(ol) {
+    margin: 3px 0;
+    padding-left: 16px;
+  }
+  .adv-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .adv-followups {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .fu-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
+    font-size: 11px;
+    text-align: left;
+  }
+  .refine-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .refine-input {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12px;
+    color: var(--ink-primary);
+  }
+  .qa-ico {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .qa-txt {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .qa-lbl {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .qa-sub {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  .ai-composer {
+    padding: 10px 12px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ai-model-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .model-sel,
+  .effort-sel {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+    min-width: 0;
+  }
+  .model-sel {
+    flex: 1;
+  }
+  .effort-sel {
+    flex: 0 0 72px;
+  }
+  .ai-prompt {
+    width: 100%;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    resize: none;
+    outline: none;
+  }
+  .ai-prompt:focus {
+    border-color: var(--accent);
+  }
+  .ai-run-row {
+    display: flex;
+    gap: 6px;
+  }
+  .btn-run {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .btn-run:hover:not(:disabled) {
+    background: var(--btn-primary-hover);
+  }
+  .btn-run:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-tui,
+  .btn-cancel {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+  .btn-tui:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .btn-cancel {
+    flex: 1;
+    padding: 8px 12px;
+    border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+    color: var(--danger);
+  }
+  .ai-checking,
+  .ai-warn,
+  .ai-error {
+    font-size: 11.5px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .ai-checking {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+  }
+  .ai-warn {
+    background: color-mix(in srgb, var(--warn) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+    color: var(--warn);
+  }
+  .warn-cfg-btn {
+    align-self: flex-start;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+    color: var(--ink-primary);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .ai-error {
+    background: rgba(255, 77, 109, 0.12);
+    border: 1px solid rgba(255, 77, 109, 0.4);
+    color: var(--danger);
+    word-break: break-word;
+  }
+  .ai-progress {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    max-height: 120px;
+    overflow-y: auto;
+  }
+  .diff-card {
+    background: var(--bg-elevated);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border: 1px solid var(--accent-border);
+  }
+  .diff-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    gap: 6px;
+  }
+  .diff-model {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+  }
+  .diff-summary {
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .diff-reason {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+  .diff-ops {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .diff-op {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .diff-op.blocked {
+    border-color: rgba(255, 77, 109, 0.45);
+    background: rgba(255, 77, 109, 0.08);
+  }
+  .op-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .op-chk {
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .op-badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .op-title {
+    flex: 1;
+    min-width: 0;
+    font-weight: 600;
+  }
+  .op-risk {
+    font-size: 10px;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+  }
+  .op-risk.danger {
+    color: var(--danger);
+    font-weight: 700;
+  }
+  .op-delta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    color: var(--ink-secondary);
+  }
+  .delta-before {
+    opacity: 0.7;
+  }
+  .delta-arrow {
+    color: var(--accent-text);
+  }
+  .delta-after {
+    color: var(--ink-primary);
+  }
+  .op-det-toggle {
+    align-self: flex-start;
+    font-size: 10.5px;
+    color: var(--accent-text);
+    padding: 1px 0;
+  }
+  .op-det-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    max-height: 150px;
+    overflow-y: auto;
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+  .op-block-msg {
+    color: var(--danger);
+    font-size: 11px;
+  }
+  .diff-actions {
+    display: flex;
+    gap: 6px;
+    padding-top: 4px;
+  }
+  .audit-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .audit-row {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .audit-diff-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .audit-diff-item {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 5px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .audit-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .audit-status {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    font-weight: 700;
+  }
+  .st-applied {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+  }
+  .st-rolled_back {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    color: var(--warn);
+  }
+  .st-failed {
+    background: rgba(255, 77, 109, 0.16);
+    color: var(--danger);
+  }
+  .audit-model {
+    flex: 1;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .audit-tm {
+    color: var(--ink-muted);
+    font-size: 10.5px;
+  }
+  .audit-sum {
+    color: var(--ink-primary);
+  }
+  .audit-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--ink-muted);
+  }
+  .btn-rb {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .ai-empty {
+    margin: auto;
+    color: var(--ink-muted);
+    font-size: 12.5px;
+  }
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>

@@ -1,0 +1,3036 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+use ticklite_core::{
+    Database, DesktopWindowInfoDto, NotificationPrefsDto, WindowGroupDto, WindowGroupMemberDto,
+    WindowGroupStatusDto, WindowPinResultDto,
+};
+
+use crate::diag;
+use crate::SharedState;
+
+const SHARED_BROWSER_ARGS: &str = "--js-flags=--max-old-space-size=128 --disable-features=msWebOOUI,msPdfOOUI,Translate,BackForwardCache --disable-background-networking --disable-component-update";
+const DARK_BG: tauri::window::Color = tauri::window::Color(0x07, 0x07, 0x08, 255);
+pub const APP_AUMID: &str = "app.ticklite.client";
+
+static ACTIVE_HICONS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static ACTIVE_ICON_ID: OnceLock<RwLock<String>> = OnceLock::new();
+static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static POPOUT_META: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+static GROUP_SHORTCUT_MAP: OnceLock<Mutex<HashMap<Shortcut, String>>> = OnceLock::new();
+static BUILTIN_SHORTCUTS: OnceLock<(Shortcut, Shortcut, Shortcut, Shortcut)> = OnceLock::new();
+static OBSIDIAN_SYNC_BUSY: AtomicBool = AtomicBool::new(false);
+static PENDING_TOASTS: OnceLock<Mutex<Vec<ToastOverlayPayload>>> = OnceLock::new();
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ToastOverlayPayload {
+    pub id: String,
+    pub kind: String, // "reminder" | "pomo_focus_done" | "pomo_break_done" | "pomo" | "info"
+    pub title: String,
+    pub body: String,
+    pub item_uid: Option<String>,
+    pub reminder_id: Option<i64>,
+    pub created_at: String,
+    #[serde(default)]
+    pub sound_kind: Option<String>,
+    #[serde(default)]
+    pub sound_volume: u32,
+    #[serde(default = "default_true")]
+    pub play_sound: bool,
+}
+
+const ICON_DEFAULT_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+const ICON_PLUM_GLOW: &[u8] = include_bytes!("../icons/variants/plum-glow.png");
+const ICON_COBALT_GOLD: &[u8] = include_bytes!("../icons/variants/cobalt-gold.png");
+const ICON_MINIMAL_WHITE: &[u8] = include_bytes!("../icons/variants/minimal-white.png");
+const ICON_CIRCLE_CLASSIC: &[u8] = include_bytes!("../icons/variants/circle-classic.png");
+const ICON_SOFT_GLASS: &[u8] = include_bytes!("../icons/variants/soft-glass.png");
+const ICON_MONOCHROME_INK: &[u8] = include_bytes!("../icons/variants/monochrome-ink.png");
+
+fn resolve_icon_bytes(icon_id: &str) -> &'static [u8] {
+    match icon_id {
+        "cobalt-gold" => ICON_COBALT_GOLD,
+        "minimal-white" => ICON_MINIMAL_WHITE,
+        "circle-classic" => ICON_CIRCLE_CLASSIC,
+        "soft-glass" => ICON_SOFT_GLASS,
+        "monochrome-ink" => ICON_MONOCHROME_INK,
+        _ => ICON_PLUM_GLOW,
+    }
+}
+
+/// Encodes a PNG payload into a true multi-size `.ico` container (16, 24, 32, 48, 64, 256)
+/// so Windows taskbar/Alt-Tab/Explorer always pick a crisp native-size frame.
+fn wrap_png_as_ico(png_bytes: &[u8]) -> Vec<u8> {
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::new();
+    if let Ok(decoded) = image::load_from_memory(png_bytes) {
+        let sizes = [16u32, 24, 32, 48, 64, 256];
+        for sz in sizes {
+            let resized = decoded.resize_exact(sz, sz, image::imageops::FilterType::Lanczos3);
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            if resized
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .is_ok()
+            {
+                frames.push((sz, cursor.into_inner()));
+            }
+        }
+    }
+    if frames.is_empty() {
+        let (mut w, mut h) = (128u32, 128u32);
+        if png_bytes.len() >= 24 && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &png_bytes[12..16] == b"IHDR" {
+            w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+            h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+        }
+        frames.push((w.max(h).max(1), png_bytes.to_vec()));
+    }
+
+    let count = frames.len() as u16;
+    let total_payload: usize = frames.iter().map(|(_, b)| b.len()).sum();
+    let mut out = Vec::with_capacity(6 + 16 * frames.len() + total_payload);
+    // ICONDIR (6 bytes)
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    let mut offset = (6 + 16 * frames.len()) as u32;
+    for (sz, bytes) in &frames {
+        let dim = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        out.push(dim);
+        out.push(dim);
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += bytes.len() as u32;
+    }
+    for (_, bytes) in &frames {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn resolve_ico_bytes(icon_id: &str) -> Vec<u8> {
+    if icon_id == "plum-glow" || icon_id.trim().is_empty() {
+        return ICON_DEFAULT_ICO.to_vec();
+    }
+    wrap_png_as_ico(resolve_icon_bytes(icon_id))
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Must run BEFORE `tauri::Builder::default()` creates the main window so Windows binds
+/// the process AppUserModelID cleanly on first taskbar registration.
+pub fn init_process_aumid_early() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let aumid_w = to_wide_null(APP_AUMID);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_aumid_registry(icon_path: &Path) {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+    };
+    let subkey = to_wide_null(&format!("Software\\Classes\\AppUserModelId\\{APP_AUMID}"));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey) == 0 && !hkey.is_null() {
+            let name_key = to_wide_null("DisplayName");
+            let name_val = to_wide_null("TickLite");
+            RegSetValueExW(
+                hkey,
+                name_key.as_ptr(),
+                0,
+                REG_SZ,
+                name_val.as_ptr() as *const u8,
+                (name_val.len() * 2) as u32,
+            );
+            let uri_key = to_wide_null("IconUri");
+            let uri_val = to_wide_null(&icon_path.display().to_string());
+            RegSetValueExW(
+                hkey,
+                uri_key.as_ptr(),
+                0,
+                REG_SZ,
+                uri_val.as_ptr() as *const u8,
+                (uri_val.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn notify_shell_icon_changed() {
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_ticklite_shortcut_icons_async(ico_path: PathBuf) {
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let userprof = std::env::var("USERPROFILE").unwrap_or_default();
+        let taskbar_lnk = PathBuf::from(&appdata)
+            .join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\TickLite.lnk");
+        let desktop_lnk = PathBuf::from(&userprof).join("Desktop\\ticklite.exe.lnk");
+        let ico_str = ico_path.display().to_string().replace('\'', "''");
+        let mut cmds: Vec<String> = Vec::new();
+        for lnk in [taskbar_lnk, desktop_lnk] {
+            if lnk.is_file() {
+                let p = lnk.display().to_string().replace('\'', "''");
+                cmds.push(format!(
+                    "$l=$s.CreateShortcut('{p}'); if ($l.IconLocation -ne '{ico_str},0') {{ $l.IconLocation='{ico_str},0'; $l.Save() }}"
+                ));
+            }
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        let script = format!("$s=New-Object -ComObject WScript.Shell; {}", cmds.join("; "));
+        let _ = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output();
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_start_menu_shortcut_async(ico_path: PathBuf) {
+    std::thread::spawn(move || {
+        use windows::core::{GUID, HSTRING, Interface, PROPVARIANT};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let Ok(exe) = std::env::current_exe() else { return };
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        if appdata.trim().is_empty() {
+            return;
+        }
+        let programs_dir = PathBuf::from(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs");
+        let _ = std::fs::create_dir_all(&programs_dir);
+        let lnk_path = programs_dir.join("TickLite.lnk");
+
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let res: Result<(), String> = (|| {
+                let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance ShellLink: {e}"))?;
+                let exe_h = HSTRING::from(exe.to_string_lossy().as_ref());
+                let ico_h = HSTRING::from(ico_path.to_string_lossy().as_ref());
+                sl.SetPath(&exe_h).map_err(|e| format!("SetPath: {e}"))?;
+                sl.SetIconLocation(&ico_h, 0).map_err(|e| format!("SetIconLocation: {e}"))?;
+                sl.SetDescription(&HSTRING::from("TickLite — Local-First Tasks & Focus"))
+                    .map_err(|e| format!("SetDescription: {e}"))?;
+                if let Some(dir) = exe.parent() {
+                    let _ = sl.SetWorkingDirectory(&HSTRING::from(dir.to_string_lossy().as_ref()));
+                }
+                let store: IPropertyStore = sl.cast().map_err(|e| format!("cast IPropertyStore: {e}"))?;
+                // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
+                let pkey = PROPERTYKEY {
+                    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+                    pid: 5,
+                };
+                let prop = PROPVARIANT::from(APP_AUMID);
+                store.SetValue(&pkey, &prop).map_err(|e| format!("SetValue AUMID: {e}"))?;
+                store.Commit().map_err(|e| format!("Commit IPropertyStore: {e}"))?;
+                let pf: IPersistFile = sl.cast().map_err(|e| format!("cast IPersistFile: {e}"))?;
+                let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+                pf.Save(&lnk_h, true).map_err(|e| format!("Save .lnk: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                diag::log_err("desktop.start_menu_lnk", &e);
+            }
+            if com.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+pub fn register_windows_aumid(data_dir: &Path, icon_id: &str) {
+    let _ = DATA_DIR_CACHE.set(data_dir.to_path_buf());
+    let lock = ACTIVE_ICON_ID.get_or_init(|| RwLock::new(icon_id.to_string()));
+    if let Ok(mut g) = lock.write() {
+        *g = icon_id.to_string();
+    }
+    let bytes = resolve_icon_bytes(icon_id);
+    let _ = std::fs::write(data_dir.join("active-icon.png"), bytes);
+    let ico_path = data_dir.join("active-icon.ico");
+    let _ = std::fs::write(&ico_path, resolve_ico_bytes(icon_id));
+    #[cfg(target_os = "windows")]
+    {
+        init_process_aumid_early();
+        write_aumid_registry(&ico_path);
+        ensure_start_menu_shortcut_async(ico_path);
+        notify_shell_icon_changed();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_win32_icons_for_window(win: &WebviewWindow, png_bytes: &[u8]) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, DestroyIcon, SendMessageW, SetClassLongPtrW, GCLP_HICON,
+        GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, WM_SETICON,
+    };
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return;
+    };
+    let hwnd_key = raw_hwnd.0 as usize;
+    let hwnd = raw_hwnd.0 as HWND;
+
+    let make_sized_png = |sz: u32| -> Option<Vec<u8>> {
+        let decoded = image::load_from_memory(png_bytes).ok()?;
+        let resized = decoded.resize_exact(sz, sz, image::imageops::FilterType::Lanczos3);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        resized.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+        Some(cursor.into_inner())
+    };
+    let big_bytes = make_sized_png(128);
+    let small_bytes = make_sized_png(32);
+    let big_ref = big_bytes.as_deref().unwrap_or(png_bytes);
+    let small_ref = small_bytes.as_deref().unwrap_or(png_bytes);
+
+    unsafe {
+        let hicon_big: HICON = CreateIconFromResourceEx(
+            big_ref.as_ptr(),
+            big_ref.len() as u32,
+            1,
+            0x0003_0000,
+            0,
+            0,
+            LR_DEFAULTCOLOR,
+        );
+        let hicon_small: HICON = CreateIconFromResourceEx(
+            small_ref.as_ptr(),
+            small_ref.len() as u32,
+            1,
+            0x0003_0000,
+            0,
+            0,
+            LR_DEFAULTCOLOR,
+        );
+        if hicon_big.is_null() && hicon_small.is_null() {
+            diag::log_err("desktop.create_hicon", &"CreateIconFromResourceEx returned null");
+            return;
+        }
+        let use_big = if !hicon_big.is_null() { hicon_big } else { hicon_small };
+        let use_small = if !hicon_small.is_null() { hicon_small } else { hicon_big };
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, use_big as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, use_small as isize);
+        SetClassLongPtrW(hwnd, GCLP_HICON, use_big as isize);
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, use_small as isize);
+
+        let store = ACTIVE_HICONS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut map) = store.lock() {
+            if let Some(old_big) = map.insert(hwnd_key, use_big as usize) {
+                if old_big != 0 && old_big != use_big as usize && old_big != use_small as usize {
+                    DestroyIcon(old_big as HICON);
+                }
+            }
+            let small_key = hwnd_key.wrapping_add(1usize << (usize::BITS - 1));
+            if let Some(old_sm) = map.insert(small_key, use_small as usize) {
+                if old_sm != 0 && old_sm != use_small as usize && old_sm != use_big as usize {
+                    DestroyIcon(old_sm as HICON);
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_active_icon_to_window(win: &WebviewWindow) {
+    let icon_id = ACTIVE_ICON_ID
+        .get()
+        .and_then(|l| l.read().ok().map(|s| s.clone()))
+        .unwrap_or_else(|| "plum-glow".to_string());
+    let bytes = resolve_icon_bytes(&icon_id);
+    if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+        if let Err(e) = win.set_icon(img) {
+            diag::log_err("desktop.set_win_icon", &e);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    set_win32_icons_for_window(win, bytes);
+}
+
+pub fn apply_app_icon(app: &AppHandle, icon_id: &str) -> Result<(), String> {
+    let lock = ACTIVE_ICON_ID.get_or_init(|| RwLock::new(icon_id.to_string()));
+    if let Ok(mut g) = lock.write() {
+        *g = icon_id.to_string();
+    }
+    let bytes = resolve_icon_bytes(icon_id);
+    if let Some(dir) = DATA_DIR_CACHE.get() {
+        let _ = std::fs::write(dir.join("active-icon.png"), bytes);
+        let ico_path = dir.join("active-icon.ico");
+        let _ = std::fs::write(&ico_path, resolve_ico_bytes(icon_id));
+        #[cfg(target_os = "windows")]
+        {
+            write_aumid_registry(&ico_path);
+            notify_shell_icon_changed();
+            ensure_start_menu_shortcut_async(ico_path.clone());
+            sync_ticklite_shortcut_icons_async(ico_path);
+        }
+    }
+
+    let img = tauri::image::Image::from_bytes(bytes).map_err(|e| e.to_string())?;
+    for (label, win) in app.webview_windows() {
+        if label == "window_dock" || label == "toast_overlay" {
+            continue;
+        }
+        if let Err(e) = win.set_icon(img.clone()) {
+            diag::log_err("desktop.set_win_icon", &e);
+        }
+        #[cfg(target_os = "windows")]
+        set_win32_icons_for_window(&win, bytes);
+    }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Err(e) = tray.set_icon(Some(img)) {
+            diag::log_err("desktop.set_tray_icon", &e);
+        }
+    }
+    Ok(())
+}
+
+pub fn show_or_recreate_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("TickLite")
+        .decorations(false)
+        .disable_drag_drop_handler()
+        .visible(false)
+        .inner_size(1240.0, 800.0)
+        .min_inner_size(640.0, 520.0)
+        .background_color(DARK_BG)
+        .additional_browser_args(SHARED_BROWSER_ARGS)
+        .resizable(true);
+    match builder.build() {
+        Ok(win) => {
+            apply_active_icon_to_window(&win);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        Err(e) => {
+            diag::log_err("desktop.recreate_main", &e);
+        }
+    }
+}
+
+pub fn popout_label_for(target_kind: &str, target_id: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    target_kind.hash(&mut hasher);
+    target_id.hash(&mut hasher);
+    format!("popout_{}_{:x}", target_kind, hasher.finish())
+}
+
+pub fn toggle_window_in_group_by_label(
+    app: &AppHandle,
+    state: &SharedState,
+    group_id: &str,
+    window_label: &str,
+) -> Result<Vec<WindowGroupDto>, String> {
+    let all = enumerate_desktop_windows(app);
+    let win_info = all
+        .iter()
+        .find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(window_label))
+        .ok_or_else(|| format!("Окно не найдено: {window_label}"))?;
+
+    let mut grp = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_window_group(group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Группа не найдена: {group_id}"))?
+    };
+
+    let tk = win_info.target_kind.as_deref().unwrap_or("main");
+    let tid = win_info.target_id.as_deref().unwrap_or("main");
+    let existing_idx = grp.windows.iter().position(|m| {
+        m.kind == "ticklite"
+            && m.target_kind.as_deref().unwrap_or("main") == tk
+            && m.target_id.as_deref().unwrap_or("main") == tid
+    });
+    if let Some(idx) = existing_idx {
+        grp.windows.remove(idx);
+    } else {
+        grp.windows.push(desktop_win_to_member(win_info));
+    }
+
+    let groups = {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        db.save_window_group(grp).map_err(|e| e.to_string())?;
+        db.list_window_groups().map_err(|e| e.to_string())?
+    };
+    sync_window_group_hotkeys(app, &groups);
+    let _ = app.emit("window_groups:changed", group_id);
+    Ok(groups)
+}
+
+pub fn quick_create_group_for_window_label(
+    app: &AppHandle,
+    state: &SharedState,
+    name: &str,
+    window_label: &str,
+) -> Result<WindowGroupDto, String> {
+    let all = enumerate_desktop_windows(app);
+    let win_info = all
+        .iter()
+        .find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(window_label))
+        .ok_or_else(|| format!("Окно не найдено: {window_label}"))?;
+
+    let member = desktop_win_to_member(win_info);
+    let clean_name = if name.trim().is_empty() {
+        win_info.title.trim().to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let (saved, all_groups) = {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        let saved = db
+            .save_window_group(WindowGroupDto {
+                id: String::new(),
+                name: clean_name,
+                hotkey: String::new(),
+                sort_order: 0,
+                windows: vec![member],
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+        let all = db.list_window_groups().map_err(|e| e.to_string())?;
+        (saved, all)
+    };
+    sync_window_group_hotkeys(app, &all_groups);
+    let _ = app.emit("window_groups:changed", &saved.id);
+    Ok(saved)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PopoutBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+fn clamp_bounds_to_monitors(
+    app: &AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    min_w: u32,
+    min_h: u32,
+) -> (i32, i32, u32, u32) {
+    let safe_w = w.max(min_w).min(3840);
+    let safe_h = h.max(min_h).min(2160);
+    if let Ok(monitors) = app.available_monitors() {
+        if !monitors.is_empty() {
+            let cx = x + (safe_w as i32) / 2;
+            let cy = y + (safe_h as i32) / 2;
+            let chosen = monitors
+                .iter()
+                .find(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    cx >= mp.x
+                        && cx < mp.x + ms.width as i32
+                        && cy >= mp.y
+                        && cy < mp.y + ms.height as i32
+                })
+                .or_else(|| monitors.first());
+            if let Some(m) = chosen {
+                let mp = m.position();
+                let ms = m.size();
+                let scale = m.scale_factor().max(1.0);
+                let phys_min_w = ((min_w as f64) * scale).round() as u32;
+                let phys_min_h = ((min_h as f64) * scale).round() as u32;
+                let eff_w = w.max(phys_min_w).min(3840);
+                let eff_h = h.max(phys_min_h).min(2160);
+                let clamped_w = eff_w.min(ms.width.max(phys_min_w));
+                let clamped_h = eff_h.min(ms.height.max(phys_min_h));
+                let max_x = mp.x + (ms.width as i32 - clamped_w as i32).max(0);
+                let max_y = mp.y + (ms.height as i32 - clamped_h as i32).max(0);
+                let clamped_x = x.clamp(mp.x, max_x);
+                let clamped_y = y.clamp(mp.y, max_y);
+                return (clamped_x, clamped_y, clamped_w, clamped_h);
+            }
+        }
+    }
+    (x, y, safe_w, safe_h)
+}
+
+fn apply_tauri_window_bounds(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    b: PopoutBounds,
+    min_w: u32,
+    min_h: u32,
+    always_on_top: bool,
+) {
+    let (cx, cy, cw, ch) = clamp_bounds_to_monitors(app, b.x, b.y, b.width, b.height, min_w, min_h);
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        if let Ok(raw) = win.hwnd() {
+            let hwnd = raw.0 as HWND;
+            restore_window_geometry_win32(hwnd, cx, cy, cw, ch, b.maximized, always_on_top);
+            let (ax, ay, aw, ah, amax) = capture_window_geometry(hwnd);
+            diag::log_trace(
+                "window_groups",
+                "geometry_audit",
+                "Restored TickLite window outer rect",
+                serde_json::json!({
+                    "phase": "restore",
+                    "label": win.label(),
+                    "target": [cx, cy, cw, ch, b.maximized],
+                    "actual": [ax, ay, aw, ah, amax],
+                    "dx": ax - cx,
+                    "dy": ay - cy,
+                    "dw": aw as i64 - cw as i64,
+                    "dh": ah as i64 - ch as i64,
+                }),
+            );
+            return;
+        }
+    }
+    if win.is_minimized().unwrap_or(false) {
+        let _ = win.unminimize();
+    }
+    let _ = win.set_always_on_top(always_on_top);
+    if b.maximized {
+        let _ = win.show();
+        if !win.is_maximized().unwrap_or(false) {
+            let _ = win.maximize();
+        }
+    } else {
+        if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
+        }
+        let _ = win.set_size(tauri::PhysicalSize::new(cw, ch));
+        let _ = win.set_position(tauri::PhysicalPosition::new(cx, cy));
+        let _ = win.show();
+        let _ = win.set_position(tauri::PhysicalPosition::new(cx, cy));
+    }
+}
+
+pub fn update_popout_target(label: &str, target_kind: &str, target_id: &str) {
+    let meta_store = POPOUT_META.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut m) = meta_store.lock() {
+        m.insert(label.to_string(), (target_kind.to_string(), target_id.to_string()));
+    }
+}
+
+pub fn is_window_maximized(app: &AppHandle, label: &str) -> Result<bool, String> {
+    let win = app
+        .get_webview_window(label)
+        .ok_or_else(|| format!("Окно не найдено: {label}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+        if let Ok(raw) = win.hwnd() {
+            return Ok(unsafe { IsZoomed(raw.0 as HWND) != 0 });
+        }
+    }
+    win.is_maximized().map_err(|e| e.to_string())
+}
+
+pub fn window_control_action(app: &AppHandle, label: &str, action: &str) -> Result<bool, String> {
+    let win = app
+        .get_webview_window(label)
+        .ok_or_else(|| format!("Окно не найдено: {label}"))?;
+    match action {
+        "minimize" => {
+            if let Err(e) = win.minimize() {
+                diag::log_err("window_controls.minimize", &e);
+                #[cfg(target_os = "windows")]
+                {
+                    use windows_sys::Win32::Foundation::HWND;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+                    if let Ok(raw) = win.hwnd() {
+                        unsafe {
+                            ShowWindow(raw.0 as HWND, SW_MINIMIZE);
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+        "toggle_maximize" => {
+            #[cfg(target_os = "windows")]
+            {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongW, IsZoomed, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE,
+                    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                    SW_MAXIMIZE, SW_RESTORE, WS_MAXIMIZEBOX,
+                };
+                let raw = win.hwnd().map_err(|e| e.to_string())?;
+                let hwnd = raw.0 as HWND;
+                let was_zoomed = unsafe { IsZoomed(hwnd) != 0 };
+                let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
+                if (style & WS_MAXIMIZEBOX) == 0 {
+                    unsafe {
+                        SetWindowLongW(hwnd, GWL_STYLE, (style | WS_MAXIMIZEBOX) as i32);
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+                let cmd = if was_zoomed { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = unsafe { ShowWindow(hwnd, cmd) };
+                let now_zoomed = unsafe { IsZoomed(hwnd) != 0 };
+                diag::log_trace(
+                    "window_controls",
+                    "toggle_maximize",
+                    "Executed native maximize toggle",
+                    serde_json::json!({
+                        "label": label,
+                        "was_zoomed": was_zoomed,
+                        "now_zoomed": now_zoomed,
+                    }),
+                );
+                return Ok(now_zoomed);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let was_max = win.is_maximized().unwrap_or(false);
+                if was_max {
+                    win.unmaximize().map_err(|e| e.to_string())?;
+                } else {
+                    win.maximize().map_err(|e| e.to_string())?;
+                }
+                Ok(win.is_maximized().unwrap_or(!was_max))
+            }
+        }
+        "close" => {
+            win.close().map_err(|e| e.to_string())?;
+            Ok(false)
+        }
+        "focus" => {
+            let _ = win.unminimize();
+            let _ = win.show();
+            #[cfg(target_os = "windows")]
+            {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+                    GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
+                    ASFW_ANY, SW_RESTORE,
+                };
+                if let Ok(raw) = win.hwnd() {
+                    let hwnd = raw.0 as HWND;
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        if IsIconic(hwnd) != 0 {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let fg = GetForegroundWindow();
+                        let cur_tid = GetCurrentThreadId();
+                        let fg_tid = if !fg.is_null() {
+                            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                        } else {
+                            0
+                        };
+                        let attached = fg_tid != 0 && fg_tid != cur_tid
+                            && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                        let _ = BringWindowToTop(hwnd);
+                        let _ = SetForegroundWindow(hwnd);
+                        if attached {
+                            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                        }
+                    }
+                }
+            }
+            let _ = win.set_focus();
+            Ok(true)
+        }
+        other => Err(format!("Неизвестное действие управления окном: {other}")),
+    }
+}
+
+pub fn open_popout_window(
+    app: &AppHandle,
+    target_kind: &str,
+    target_id: &str,
+    title: &str,
+    always_on_top: bool,
+) -> Result<String, String> {
+    open_popout_window_with_bounds(app, target_kind, target_id, title, always_on_top, None)
+}
+
+pub fn open_popout_window_with_bounds(
+    app: &AppHandle,
+    target_kind: &str,
+    target_id: &str,
+    title: &str,
+    always_on_top: bool,
+    bounds: Option<PopoutBounds>,
+) -> Result<String, String> {
+    let label = popout_label_for(target_kind, target_id);
+    if let Some(win) = app.get_webview_window(&label) {
+        if let Some(b) = bounds {
+            apply_tauri_window_bounds(app, &win, b, 360, 380, always_on_top);
+        } else {
+            let _ = win.unminimize();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(label);
+    }
+
+    let encoded_id = url_hash_encode(target_id);
+    let route = match target_kind {
+        "pomo-mini" => "index.html#popout/pomo-mini".to_string(),
+        "calendar" => "index.html#popout/calendar".to_string(),
+        "pomodoro" => "index.html#popout/pomodoro".to_string(),
+        "habits" => "index.html#popout/habits".to_string(),
+        "window-group-editor" => format!("index.html#popout/window-group-editor/{encoded_id}"),
+        "view" => format!("index.html#popout/view/{encoded_id}"),
+        _ => format!("index.html#popout/item/{encoded_id}"),
+    };
+
+    let (w, h, min_w, min_h) = match target_kind {
+        "pomo-mini" => (280.0, 108.0, 240.0, 92.0),
+        "calendar" => (1120.0, 760.0, 720.0, 500.0),
+        "pomodoro" => (680.0, 640.0, 420.0, 460.0),
+        "habits" => (840.0, 660.0, 520.0, 460.0),
+        "window-group-editor" => (600.0, 620.0, 440.0, 420.0),
+        "view" => (860.0, 700.0, 520.0, 440.0),
+        _ => (540.0, 680.0, 360.0, 380.0),
+    };
+    let scale_hint = bounds
+        .and_then(|b| {
+            let cx = b.x + (b.width as i32) / 2;
+            let cy = b.y + (b.height as i32) / 2;
+            app.available_monitors().ok().and_then(|mons| {
+                mons.into_iter()
+                    .find(|m| {
+                        let mp = m.position();
+                        let ms = m.size();
+                        cx >= mp.x && cx < mp.x + ms.width as i32 && cy >= mp.y && cy < mp.y + ms.height as i32
+                    })
+                    .map(|m| m.scale_factor())
+            })
+        })
+        .or_else(|| app.primary_monitor().ok().flatten().map(|m| m.scale_factor()))
+        .unwrap_or(1.0)
+        .max(1.0);
+    let (init_w, init_h) = if let Some(b) = bounds {
+        let lw = ((b.width as f64) / scale_hint).max(min_w).min(3840.0);
+        let lh = ((b.height as f64) / scale_hint).max(min_h).min(2160.0);
+        (lw, lh)
+    } else {
+        (w, h)
+    };
+
+    let meta_store = POPOUT_META.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut m) = meta_store.lock() {
+        m.insert(
+            label.clone(),
+            (target_kind.to_string(), target_id.to_string()),
+        );
+    }
+
+    let display_title = if title.trim().is_empty() {
+        "TickLite".to_string()
+    } else if title.contains("TickLite") {
+        title.to_string()
+    } else {
+        format!("{title} — TickLite")
+    };
+
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(route.into()))
+        .title(&display_title)
+        .decorations(false)
+        .disable_drag_drop_handler()
+        .visible(false)
+        .inner_size(init_w, init_h)
+        .min_inner_size(min_w, min_h)
+        .always_on_top(always_on_top)
+        .background_color(DARK_BG)
+        .additional_browser_args(SHARED_BROWSER_ARGS)
+        .resizable(true)
+        .build()
+        .map_err(|e| {
+            if let Ok(mut m) = meta_store.lock() {
+                m.remove(&label);
+            }
+            diag::log_err("desktop.open_popout_window", &e);
+            e.to_string()
+        })?;
+    {
+        let destroyed_label = label.clone();
+        win.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(store) = POPOUT_META.get() {
+                    if let Ok(mut m) = store.lock() {
+                        m.remove(&destroyed_label);
+                    }
+                }
+            }
+        });
+    }
+    if let Some(b) = bounds {
+        apply_tauri_window_bounds(app, &win, b, min_w as u32, min_h as u32, always_on_top);
+        apply_active_icon_to_window(&win);
+        let _ = win.set_focus();
+    } else {
+        apply_active_icon_to_window(&win);
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(label)
+}
+
+pub fn toggle_window_pin(app: &AppHandle, label: &str, pinned: bool) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(label) {
+        win.set_always_on_top(pinned).map_err(|e| e.to_string())?;
+        return Ok(pinned);
+    }
+    Err(format!("window not found: {label}"))
+}
+
+#[cfg(target_os = "windows")]
+fn apply_pin_to_hwnd(hwnd: isize, pinned: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(
+            hwnd as HWND,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn pin_window_group(
+    app: &AppHandle,
+    state: &SharedState,
+    group_id: &str,
+    pinned: bool,
+) -> Result<WindowPinResultDto, String> {
+    let mut grp = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_window_group(group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Группа не найдена: {group_id}"))?
+    };
+
+    let mut affected = 0usize;
+    let ext_wins = enumerate_desktop_windows(app);
+    for m in &mut grp.windows {
+        m.always_on_top = pinned;
+        if m.kind == "ticklite" {
+            let label = match (m.target_kind.as_deref(), m.target_id.as_deref()) {
+                (Some("main"), _) | (None, None) | (Some(_), None) => "main".to_string(),
+                (Some(tk), Some(tid)) => popout_label_for(tk, tid),
+                (None, Some(tid)) => tid.to_string(),
+            };
+            if let Some(w) = app.get_webview_window(&label) {
+                if w.set_always_on_top(pinned).is_ok() {
+                    affected += 1;
+                }
+            }
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+                apply_pin_to_hwnd(h, pinned);
+                affected += 1;
+            }
+        }
+    }
+    let gname = grp.name.clone();
+    if let Ok(mut db) = state.db.lock() {
+        let _ = db.save_window_group(grp);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(dock) = app.get_webview_window("window_dock") {
+        apply_dock_noactivate_style(&dock, false);
+    }
+    let _ = app.emit("window_groups:changed", group_id);
+    let _ = app.emit(
+        "window:pin-changed",
+        serde_json::json!({
+            "pinned": pinned,
+            "group_id": group_id,
+            "group_name": gname,
+            "affected_count": affected
+        }),
+    );
+    Ok(WindowPinResultDto {
+        pinned,
+        group_name: Some(gname),
+        affected_count: affected,
+    })
+}
+
+pub fn toggle_window_pin_smart(
+    app: &AppHandle,
+    state: &SharedState,
+    label: &str,
+    pinned: bool,
+) -> Result<WindowPinResultDto, String> {
+    let (target_kind, target_id) = if label == "main" {
+        ("main".to_string(), "main".to_string())
+    } else {
+        let meta = POPOUT_META.get_or_init(|| Mutex::new(HashMap::new()));
+        meta.lock()
+            .ok()
+            .and_then(|m| m.get(label).cloned())
+            .unwrap_or_else(|| ("main".to_string(), label.to_string()))
+    };
+
+    let matching_group_id: Option<String> = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let groups = db.list_window_groups().unwrap_or_default();
+        groups
+            .into_iter()
+            .find(|g| {
+                g.windows.iter().any(|m| {
+                    m.kind == "ticklite"
+                        && m.target_kind.as_deref().unwrap_or("main") == target_kind
+                        && m.target_id.as_deref().unwrap_or("main") == target_id
+                })
+            })
+            .map(|g| g.id)
+    };
+
+    if let Some(gid) = matching_group_id {
+        return pin_window_group(app, state, &gid, pinned);
+    }
+
+    toggle_window_pin(app, label, pinned)?;
+    let _ = app.emit(
+        "window:pin-changed",
+        serde_json::json!({
+            "pinned": pinned,
+            "label": label,
+            "affected_count": 1
+        }),
+    );
+    Ok(WindowPinResultDto {
+        pinned,
+        group_name: None,
+        affected_count: 1,
+    })
+}
+
+fn url_hash_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Floating Window Groups Mini-Dock (`window_dock`)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+fn apply_dock_noactivate_style(win: &WebviewWindow, show_noactivate: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = raw.0 as HWND;
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let next = (ex as u32) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            if show_noactivate {
+                flags |= SWP_SHOWWINDOW;
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Option<(i32, i32)>) {
+    if !visible {
+        if let Some(dock) = app.get_webview_window("window_dock") {
+            let _ = dock.close();
+        }
+        return;
+    }
+
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let dock_w_phys = (280.0 * scale).round() as u32;
+    let dock_h_phys = (36.0 * scale).round() as u32;
+
+    let (def_x, def_y) = {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SPI_GETWORKAREA,
+            };
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0) };
+            let (base_x, base_y) = if ok != 0 && rc.right > rc.left {
+                let center_x = rc.left + ((rc.right - rc.left) - dock_w_phys as i32) / 2;
+                (center_x, rc.top + (10.0 * scale).round() as i32)
+            } else {
+                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                ((sw / 2).saturating_sub(dock_w_phys as i32 / 2), 10)
+            };
+            let (raw_x, raw_y) = saved_pos.unwrap_or((base_x, base_y));
+            let (cx, cy, _, _) = clamp_to_virtual_screen(raw_x, raw_y, dock_w_phys, dock_h_phys);
+            (cx, cy)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            saved_pos.unwrap_or((480, 10))
+        }
+    };
+
+    if let Some(dock) = app.get_webview_window("window_dock") {
+        if saved_pos.is_some() {
+            let _ = dock.set_position(tauri::PhysicalPosition::new(def_x, def_y));
+        }
+        #[cfg(target_os = "windows")]
+        apply_dock_noactivate_style(&dock, true);
+        #[cfg(not(target_os = "windows"))]
+        let _ = dock.show();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "window_dock", WebviewUrl::App("index.html#popout/window-dock".into()))
+        .title("TickLite Dock")
+        .decorations(false)
+        .visible(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .inner_size(280.0, 34.0)
+        .min_inner_size(140.0, 30.0)
+        .background_color(DARK_BG)
+        .additional_browser_args(SHARED_BROWSER_ARGS);
+
+    match builder.build() {
+        Ok(dock) => {
+            let _ = dock.set_position(tauri::PhysicalPosition::new(def_x, def_y));
+            #[cfg(target_os = "windows")]
+            apply_dock_noactivate_style(&dock, true);
+            #[cfg(not(target_os = "windows"))]
+            let _ = dock.show();
+        }
+        Err(e) => {
+            diag::log_err("desktop.open_window_dock", &e);
+        }
+    }
+}
+
+pub fn resize_window_dock(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
+    if let Some(dock) = app.get_webview_window("window_dock") {
+        let w = width.clamp(140.0, 1240.0);
+        let h = height.clamp(30.0, 360.0);
+        dock.set_size(tauri::LogicalSize::new(w, h))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn show_and_recenter_window_dock(app: &AppHandle, state: &SharedState) -> Result<(), String> {
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let (cx, cy) = {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SPI_GETWORKAREA,
+            };
+            let w_phys = (280.0 * scale).round() as i32;
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0) };
+            if ok != 0 && rc.right > rc.left {
+                (rc.left + ((rc.right - rc.left) - w_phys) / 2, rc.top + (12.0 * scale).round() as i32)
+            } else {
+                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                ((sw / 2).saturating_sub(w_phys / 2), 12)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (480, 12)
+        }
+    };
+
+    {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        let mut prefs = db.get_app_prefs().unwrap_or_default();
+        prefs.show_window_dock = true;
+        db.save_app_prefs(&prefs).map_err(|e| e.to_string())?;
+        db.set_setting("window_dock_pos", &format!("{cx},{cy}"))
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(dock) = app.get_webview_window("window_dock") {
+        let _ = dock.set_position(tauri::PhysicalPosition::new(cx, cy));
+        #[cfg(target_os = "windows")]
+        apply_dock_noactivate_style(&dock, true);
+        #[cfg(not(target_os = "windows"))]
+        let _ = dock.show();
+    } else {
+        sync_window_dock_visibility(app, true, Some((cx, cy)));
+    }
+    let _ = app.emit("items:changed", "prefs");
+    Ok(())
+}
+
+// ============================================================================
+// Branded Always-On-Top Toast Overlay & Unified Notification Dispatcher
+// ============================================================================
+
+const TOAST_W_LOGICAL: f64 = 360.0;
+const TOAST_H_LOGICAL: f64 = 156.0;
+
+pub fn take_pending_toasts() -> Vec<ToastOverlayPayload> {
+    let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+pub fn hide_toast_overlay(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("toast_overlay") {
+        let _ = win.close();
+    }
+}
+
+fn toast_overlay_physical_position(scale: f64) -> (i32, i32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+        };
+        let s = if scale.is_finite() && scale > 0.5 { scale } else { 1.0 };
+        let w_phys = (TOAST_W_LOGICAL * s).round() as i32;
+        let h_phys = (TOAST_H_LOGICAL * s).round() as i32;
+        let margin = (16.0 * s).round() as i32;
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0) };
+        if ok != 0 && rc.right > rc.left + 100 && rc.bottom > rc.top + 100 {
+            let max_x = (rc.right - w_phys).max(rc.left);
+            let max_y = (rc.bottom - h_phys).max(rc.top);
+            let phys_x = (rc.right - w_phys - margin).clamp(rc.left, max_x);
+            let phys_y = (rc.bottom - h_phys - margin).clamp(rc.top, max_y);
+            return (phys_x, phys_y);
+        }
+        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        return ((sw - w_phys - margin).max(16), (sh - h_phys - margin - 48).max(16));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = scale;
+        (900, 560)
+    }
+}
+
+pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
+    let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut q) = lock.lock() {
+        q.push(payload.clone());
+        if q.len() > 4 {
+            let drain = q.len() - 4;
+            q.drain(..drain);
+        }
+    }
+
+    let primary_scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+
+    if let Some(win) = app.get_webview_window("toast_overlay") {
+        let scale = win.scale_factor().unwrap_or(primary_scale);
+        let (phys_x, phys_y) = toast_overlay_physical_position(scale);
+        let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, TOAST_H_LOGICAL));
+        let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+        let _ = app.emit("toast_overlay:push", &payload);
+        #[cfg(target_os = "windows")]
+        apply_dock_noactivate_style(&win, true);
+        #[cfg(not(target_os = "windows"))]
+        let _ = win.show();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "toast_overlay",
+        WebviewUrl::App("index.html#popout/toast-overlay".into()),
+    )
+    .title("TickLite Уведомление")
+    .decorations(false)
+    .visible(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .inner_size(TOAST_W_LOGICAL, TOAST_H_LOGICAL)
+    .min_inner_size(320.0, 110.0)
+    .background_color(DARK_BG)
+    .additional_browser_args(SHARED_BROWSER_ARGS);
+
+    match builder.build() {
+        Ok(win) => {
+            let scale = win.scale_factor().unwrap_or(primary_scale);
+            let (phys_x, phys_y) = toast_overlay_physical_position(scale);
+            let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, TOAST_H_LOGICAL));
+            let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+            #[cfg(target_os = "windows")]
+            apply_dock_noactivate_style(&win, true);
+            #[cfg(not(target_os = "windows"))]
+            let _ = win.show();
+        }
+        Err(e) => {
+            diag::log_err("desktop.open_toast_overlay", &e);
+        }
+    }
+}
+
+pub fn dispatch_desktop_notification(
+    app: &AppHandle,
+    notif_prefs: &NotificationPrefsDto,
+    title: &str,
+    body: &str,
+    item_uid: Option<String>,
+    reminder_id: Option<i64>,
+    kind: &str,
+    sound_override: Option<&str>,
+) -> bool {
+    let main_focused = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false);
+
+    let (show_overlay, show_system) = match notif_prefs.mode.as_str() {
+        "in_app" => (!main_focused, false),
+        "system" => (false, true),
+        "both" => (true, true),
+        "off" => (false, false),
+        _ /* "auto" | "smart" */ => (!main_focused, false),
+    };
+
+    let sound_kind = sound_override
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| notif_prefs.ringtone.clone());
+    // Single-source sound ownership: ToastOverlay plays the custom ringtone if shown;
+    // system notification avoids duplicating audio when overlay is visible.
+    let overlay_plays_sound = show_overlay && sound_kind != "mute";
+
+    if show_overlay {
+        push_toast_overlay(
+            app,
+            ToastOverlayPayload {
+                id: format!("toast_{}", uuid::Uuid::now_v7().simple()),
+                kind: kind.to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                item_uid,
+                reminder_id,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                sound_kind: Some(sound_kind),
+                sound_volume: notif_prefs.volume,
+                play_sound: overlay_plays_sound,
+            },
+        );
+    }
+    if show_system {
+        if let Err(e) = app.notification().builder().title(title).body(body).show() {
+            diag::log_err("desktop.system_notification", &e);
+        }
+    }
+    overlay_plays_sound || show_system
+}
+
+// ============================================================================
+// Window Groups Engine (TickLite + External OS Windows, Z-order & Geometry)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+fn win32_window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, u32, u32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        if GetWindowRect(hwnd, &mut rc) != 0 {
+            let w = (rc.right - rc.left).max(120) as u32;
+            let h = (rc.bottom - rc.top).max(40) as u32;
+            return (rc.left, rc.top, w, h);
+        }
+    }
+    (80, 80, 900, 680)
+}
+
+#[cfg(target_os = "windows")]
+fn win32_exe_info(hwnd: windows_sys::Win32::Foundation::HWND) -> (String, String) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return (String::new(), String::new());
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return (String::new(), String::new());
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(hproc);
+        if ok == 0 || size == 0 {
+            return (String::new(), String::new());
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let name = Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        (name, full)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_class_and_title(hwnd: windows_sys::Win32::Foundation::HWND) -> (String, String) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
+    unsafe {
+        let mut cbuf = [0u16; 256];
+        let clen = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let mut tbuf = [0u16; 512];
+        let tlen = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&tbuf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        (cls, title)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_window_geometry(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, u32, u32, bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED,
+    };
+    unsafe {
+        let iconic = IsIconic(hwnd) != 0;
+        let zoomed = IsZoomed(hwnd) != 0;
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let has_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
+        let maximized = zoomed
+            || (has_wp && (wp.showCmd == SW_SHOWMAXIMIZED as u32 || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0));
+        if !iconic && !zoomed {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let w = (rc.right - rc.left).max(120) as u32;
+                let h = (rc.bottom - rc.top).max(50) as u32;
+                return (rc.left, rc.top, w, h, false);
+            }
+        }
+        if has_wp {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let (mut dx, mut dy) = (0i32, 0i32);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    dx = mi.rcWork.left - mi.rcMonitor.left;
+                    dy = mi.rcWork.top - mi.rcMonitor.top;
+                }
+            }
+            let n = wp.rcNormalPosition;
+            let w = (n.right - n.left).max(120) as u32;
+            let h = (n.bottom - n.top).max(50) as u32;
+            return (n.left + dx, n.top + dy, w, h, maximized);
+        }
+        let (x, y, w, h) = win32_window_rect(hwnd);
+        (x, y, w, h, maximized)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn restore_window_geometry_win32(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    always_on_top: bool,
+) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SetWindowPlacement, SetWindowPos,
+        ShowWindow, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    };
+    let (cx, cy, cw, ch) = clamp_to_virtual_screen(x, y, width, height);
+    unsafe {
+        if !maximized {
+            if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_TOP };
+            SetWindowPos(hwnd, insert_after, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if !always_on_top {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOP, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            let mut actual = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut actual) != 0 {
+                let aw = actual.right - actual.left;
+                let ah = actual.bottom - actual.top;
+                if (actual.left - cx).abs() > 2
+                    || (actual.top - cy).abs() > 2
+                    || (aw - cw).abs() > 2
+                    || (ah - ch).abs() > 2
+                {
+                    SetWindowPos(hwnd, insert_after, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            }
+        } else {
+            let target_rc = RECT {
+                left: cx,
+                top: cy,
+                right: cx + cw,
+                bottom: cy + ch,
+            };
+            let hmon = MonitorFromRect(&target_rc, MONITOR_DEFAULTTONEAREST);
+            let (mut dx, mut dy) = (0i32, 0i32);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    dx = mi.rcWork.left - mi.rcMonitor.left;
+                    dy = mi.rcWork.top - mi.rcMonitor.top;
+                }
+            }
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let _ = GetWindowPlacement(hwnd, &mut wp);
+            wp.flags = 0;
+            wp.showCmd = SW_SHOWMAXIMIZED as u32;
+            wp.rcNormalPosition = RECT {
+                left: cx - dx,
+                top: cy - dy,
+                right: cx + cw - dx,
+                bottom: cy + ch - dy,
+            };
+            SetWindowPlacement(hwnd, &wp);
+            let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn promote_window_group_win32(items: &[(windows_sys::Win32::Foundation::HWND, i32, i32, u32, u32, bool, bool, String)]) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowPlacement,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, SetForegroundWindow,
+        SetWindowPlacement, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED,
+        WINDOWPLACEMENT,
+    };
+    if items.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let cur_tid = GetCurrentThreadId();
+        let fg_hwnd = GetForegroundWindow();
+        let mut fg_pid: u32 = 0;
+        let fg_tid = if !fg_hwnd.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, &mut fg_pid)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+
+        // Pass 1: unminimize & apply exact saved physical bounds strictly on top of external apps
+        for &(hwnd, x, y, width, height, maximized, _aot, _) in items.iter().rev() {
+            let (cx, cy, cw, ch) = clamp_to_virtual_screen(x, y, width, height);
+            if !maximized {
+                if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                let mut actual = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut actual) != 0 {
+                    let aw = actual.right - actual.left;
+                    let ah = actual.bottom - actual.top;
+                    if (actual.left - cx).abs() > 2
+                        || (actual.top - cy).abs() > 2
+                        || (aw - cw).abs() > 2
+                        || (ah - ch).abs() > 2
+                    {
+                        SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                }
+            } else {
+                let target_rc = RECT { left: cx, top: cy, right: cx + cw, bottom: cy + ch };
+                let hmon = MonitorFromRect(&target_rc, MONITOR_DEFAULTTONEAREST);
+                let (mut dx, mut dy) = (0i32, 0i32);
+                if !hmon.is_null() {
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        dx = mi.rcWork.left - mi.rcMonitor.left;
+                        dy = mi.rcWork.top - mi.rcMonitor.top;
+                    }
+                }
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let _ = GetWindowPlacement(hwnd, &mut wp);
+                wp.flags = 0;
+                wp.showCmd = SW_SHOWMAXIMIZED as u32;
+                wp.rcNormalPosition = RECT {
+                    left: cx - dx,
+                    top: cy - dy,
+                    right: cx + cw - dx,
+                    bottom: cy + ch - dy,
+                };
+                SetWindowPlacement(hwnd, &wp);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+
+        // Pass 2: drop temporary topmost for non-pinned members while preserving group stacking above external apps
+        for &(hwnd, x, y, width, height, maximized, always_on_top, ref label) in items.iter().rev() {
+            if !always_on_top {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            let (ax, ay, aw, ah, amax) = capture_window_geometry(hwnd);
+            let (cx, cy, cw, ch) = clamp_to_virtual_screen(x, y, width, height);
+            diag::log_trace(
+                "window_groups",
+                "geometry_audit",
+                "Promoted group member window",
+                serde_json::json!({
+                    "phase": "group_promote",
+                    "label": label,
+                    "target": [cx, cy, cw, ch, maximized],
+                    "actual": [ax, ay, aw, ah, amax],
+                    "dx": ax - cx,
+                    "dy": ay - cy,
+                    "dw": aw as i64 - cw as i64,
+                    "dh": ah as i64 - ch as i64,
+                }),
+            );
+        }
+
+        // Pass 3: bring & focus member[0] only once so all group windows stay promoted
+        let top_h = items[0].0;
+        let _ = BringWindowToTop(top_h);
+        let _ = SetForegroundWindow(top_h);
+
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_is_real_visible_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_NOACTIVATE) != 0 {
+            return false;
+        }
+        if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return false;
+        }
+        let (cls, title) = win32_class_and_title(hwnd);
+        if title.trim().is_empty() {
+            return false;
+        }
+        if matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+        let (_x, _y, w, h, _max) = capture_window_geometry(hwnd);
+        w >= 80 && h >= 50
+    }
+}
+
+pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
+    let mut out = Vec::new();
+    let meta_store = POPOUT_META.get_or_init(|| Mutex::new(HashMap::new()));
+    let meta_snap = meta_store.lock().map(|m| m.clone()).unwrap_or_default();
+
+    for (label, win) in app.webview_windows() {
+        if label == "window_dock" || label == "toast_overlay" || label.starts_with("popout_window-group-editor_") {
+            continue;
+        }
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if !visible && !minimized {
+            continue;
+        }
+        let (target_kind, target_id) = if label == "main" {
+            (Some("main".to_string()), Some("main".to_string()))
+        } else if let Some((tk, tid)) = meta_snap.get(&label) {
+            (Some(tk.clone()), Some(tid.clone()))
+        } else {
+            (Some("main".to_string()), Some(label.clone()))
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, IsIconic, GWL_EXSTYLE, WS_EX_TOPMOST,
+            };
+            if let Ok(raw) = win.hwnd() {
+                let hwnd = raw.0 as HWND;
+                let (x, y, width, height, maximized) = capture_window_geometry(hwnd);
+                let (exe_name, exe_path) = win32_exe_info(hwnd);
+                let (class_name, win32_title) = win32_class_and_title(hwnd);
+                let title = win.title().ok().filter(|t| !t.is_empty()).unwrap_or(win32_title);
+                let is_min = minimized || unsafe { IsIconic(hwnd) != 0 };
+                let topmost = unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0 };
+                out.push(DesktopWindowInfoDto {
+                    kind: "ticklite".into(),
+                    label: Some(label),
+                    target_kind,
+                    target_id,
+                    hwnd: hwnd as isize,
+                    exe_name,
+                    exe_path,
+                    class_name,
+                    title,
+                    x,
+                    y,
+                    width,
+                    height,
+                    maximized,
+                    is_minimized: is_min,
+                    always_on_top: topmost,
+                });
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = win;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic, GWL_EXSTYLE, WS_EX_TOPMOST,
+        };
+
+        struct EnumCtx {
+            own_pid: u32,
+            items: Vec<DesktopWindowInfoDto>,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let ctx = &mut *(lparam as *mut EnumCtx);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.own_pid {
+                return 1;
+            }
+            if !win32_is_real_visible_window(hwnd) {
+                return 1;
+            }
+            let (class_name, title) = win32_class_and_title(hwnd);
+            let (exe_name, exe_path) = win32_exe_info(hwnd);
+            let (x, y, width, height, maximized) = capture_window_geometry(hwnd);
+            let is_min = IsIconic(hwnd) != 0;
+            let topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+            ctx.items.push(DesktopWindowInfoDto {
+                kind: "external".into(),
+                label: None,
+                target_kind: None,
+                target_id: None,
+                hwnd: hwnd as isize,
+                exe_name,
+                exe_path,
+                class_name,
+                title,
+                x,
+                y,
+                width,
+                height,
+                maximized,
+                is_minimized: is_min,
+                always_on_top: topmost,
+            });
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            own_pid: std::process::id(),
+            items: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as LPARAM);
+        }
+        out.extend(ctx.items);
+    }
+
+    out
+}
+
+fn desktop_win_to_member(w: &DesktopWindowInfoDto) -> WindowGroupMemberDto {
+    WindowGroupMemberDto {
+        kind: w.kind.clone(),
+        target_kind: w.target_kind.clone(),
+        target_id: w.target_id.clone(),
+        title: w.title.clone(),
+        hwnd: Some(w.hwnd),
+        exe_name: if w.exe_name.is_empty() { None } else { Some(w.exe_name.clone()) },
+        exe_path: if w.exe_path.is_empty() { None } else { Some(w.exe_path.clone()) },
+        class_name: if w.class_name.is_empty() { None } else { Some(w.class_name.clone()) },
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        maximized: w.maximized,
+        always_on_top: w.always_on_top,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_ticklite_window_for_member(app: &AppHandle, m: &WindowGroupMemberDto) -> Option<WebviewWindow> {
+    let tk = m.target_kind.as_deref().unwrap_or("main");
+    let tid = m.target_id.as_deref().unwrap_or("main");
+    if tk == "main" {
+        return app.get_webview_window("main");
+    }
+    let expected_label = popout_label_for(tk, tid);
+    if let Some(w) = app.get_webview_window(&expected_label) {
+        return Some(w);
+    }
+    // Fallback: locate a popout window that navigated to this target_kind/target_id
+    let meta_snap = POPOUT_META
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map(|map| map.clone())
+        .unwrap_or_default();
+    for (lbl, (mk, mid)) in meta_snap {
+        if mk == tk && mid == tid {
+            if let Some(w) = app.get_webview_window(&lbl) {
+                return Some(w);
+            }
+        }
+    }
+    app.get_webview_window(tid)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[DesktopWindowInfoDto]) -> Option<isize> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    if m.kind == "ticklite" {
+        let win = resolve_ticklite_window_for_member(app, m)?;
+        let vis = win.is_visible().unwrap_or(false);
+        let min = win.is_minimized().unwrap_or(false);
+        if !vis && !min {
+            return None;
+        }
+        return win.hwnd().ok().map(|h| h.0 as isize);
+    }
+    if let Some(h) = m.hwnd {
+        if h != 0 && unsafe { IsWindow(h as HWND) != 0 } {
+            let (exe_n, _) = win32_exe_info(h as HWND);
+            let want_exe = m.exe_name.as_deref().unwrap_or("");
+            if want_exe.is_empty() || exe_n.eq_ignore_ascii_case(want_exe) {
+                return Some(h);
+            }
+        }
+    }
+    // Fallback match by exe_name + class_name / title snippet among currently open external windows
+    if let Some(want_exe) = m.exe_name.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(found) = ext_wins.iter().find(|w| {
+            w.kind == "external"
+                && w.exe_name.eq_ignore_ascii_case(want_exe)
+                && (m.title.is_empty()
+                    || w.title == m.title
+                    || w.title.contains(&m.title)
+                    || m.title.contains(&w.title))
+        }) {
+            return Some(found.hwnd);
+        }
+        if let Some(found) = ext_wins.iter().find(|w| {
+            w.kind == "external"
+                && w.exe_name.eq_ignore_ascii_case(want_exe)
+                && m.class_name.as_deref().map(|c| c == w.class_name).unwrap_or(true)
+        }) {
+            return Some(found.hwnd);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_group_fully_on_top(app: &AppHandle, live_hwnds: &[isize], ignore_main: bool) -> bool {
+    use std::collections::HashSet;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetTopWindow, GetWindow, GetWindowRect, IsIconic, GW_HWNDNEXT,
+    };
+
+    if live_hwnds.is_empty() {
+        return false;
+    }
+    let dock_hwnd: isize = app
+        .get_webview_window("window_dock")
+        .and_then(|w| w.hwnd().ok().map(|h| h.0 as isize))
+        .unwrap_or(0);
+    let toast_hwnd: isize = app
+        .get_webview_window("toast_overlay")
+        .and_then(|w| w.hwnd().ok().map(|h| h.0 as isize))
+        .unwrap_or(0);
+    let main_hwnd: isize = if ignore_main {
+        app.get_webview_window("main")
+            .and_then(|w| w.hwnd().ok().map(|h| h.0 as isize))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut group_set: HashSet<isize> = HashSet::new();
+    let mut group_rects: Vec<RECT> = Vec::new();
+    unsafe {
+        for &h in live_hwnds {
+            if IsIconic(h as HWND) != 0 {
+                return false;
+            }
+            group_set.insert(h);
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(h as HWND, &mut rc) != 0 {
+                group_rects.push(rc);
+            }
+        }
+        let mut seen = 0usize;
+        let mut cur = GetTopWindow(std::ptr::null_mut());
+        while !cur.is_null() {
+            let cur_id = cur as isize;
+            if cur_id != dock_hwnd && cur_id != toast_hwnd && (main_hwnd == 0 || cur_id != main_hwnd) {
+                if group_set.contains(&cur_id) {
+                    seen += 1;
+                    if seen >= live_hwnds.len() {
+                        return true;
+                    }
+                } else if IsIconic(cur) == 0 && win32_is_real_visible_window(cur) {
+                    let (_, title) = win32_class_and_title(cur);
+                    if !title.contains("-siw") && !title.trim().is_empty() {
+                        let mut orc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        if GetWindowRect(cur, &mut orc) != 0 {
+                            let overlaps = group_rects.iter().any(|gr| {
+                                orc.left < gr.right
+                                    && orc.right > gr.left
+                                    && orc.top < gr.bottom
+                                    && orc.bottom > gr.top
+                            });
+                            if overlaps {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn clamp_to_virtual_screen(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+        let cw = (w as i32).clamp(240, vw);
+        let ch = (h as i32).clamp(90, vh);
+        let cx = x.clamp(vx, vx + vw - 120);
+        let cy = y.clamp(vy, vy + vh - 80);
+        (cx, cy, cw, ch)
+    }
+}
+
+pub fn compute_window_groups_status(app: &AppHandle, groups: &[WindowGroupDto]) -> Vec<WindowGroupStatusDto> {
+    let ext_wins = enumerate_desktop_windows(app);
+    groups
+        .iter()
+        .map(|g| {
+            let total = g.windows.len();
+            if total == 0 {
+                return WindowGroupStatusDto {
+                    id: g.id.clone(),
+                    state: "empty".into(),
+                    open_count: 0,
+                    total_count: 0,
+                };
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let mut live = Vec::new();
+                for m in &g.windows {
+                    if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+                        live.push(h);
+                    }
+                }
+                let group_includes_main = g.windows.iter().any(|m| {
+                    m.kind == "ticklite" && m.target_kind.as_deref().unwrap_or("main") == "main"
+                });
+                let state = if live.is_empty() {
+                    "closed"
+                } else if is_group_fully_on_top(app, &live, !group_includes_main) {
+                    "active"
+                } else {
+                    "hidden"
+                };
+                WindowGroupStatusDto {
+                    id: g.id.clone(),
+                    state: state.into(),
+                    open_count: live.len(),
+                    total_count: total,
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = &ext_wins;
+                WindowGroupStatusDto {
+                    id: g.id.clone(),
+                    state: "closed".into(),
+                    open_count: 0,
+                    total_count: total,
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn capture_window_group_from_desktop(
+    app: &AppHandle,
+    name: String,
+    include_external: bool,
+    include_hwnds: Option<Vec<isize>>,
+    hotkey: Option<String>,
+    existing: Option<WindowGroupDto>,
+) -> WindowGroupDto {
+    let all = enumerate_desktop_windows(app);
+    let mut members: Vec<WindowGroupMemberDto> = Vec::new();
+    for w in &all {
+        let take = if let Some(ref allow) = include_hwnds {
+            allow.contains(&w.hwnd)
+        } else if include_external {
+            true
+        } else {
+            w.kind == "ticklite"
+        };
+        if take {
+            members.push(desktop_win_to_member(w));
+        }
+    }
+    let mut dto = existing.unwrap_or_default();
+    if !name.trim().is_empty() {
+        dto.name = name.trim().to_string();
+    } else if dto.name.trim().is_empty() {
+        dto.name = "Группа окон".into();
+    }
+    if let Some(hk) = hotkey {
+        dto.hotkey = hk.trim().to_string();
+    }
+    dto.windows = members;
+    dto
+}
+
+pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDto) -> WindowGroupDto {
+    let all = enumerate_desktop_windows(app);
+    for m in &mut grp.windows {
+        if m.kind == "ticklite" {
+            let label = match (m.target_kind.as_deref(), m.target_id.as_deref()) {
+                (Some("main"), _) | (None, None) | (Some(_), None) => "main".to_string(),
+                (Some(tk), Some(tid)) => popout_label_for(tk, tid),
+                (None, Some(tid)) => tid.to_string(),
+            };
+            if let Some(live) = all.iter().find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(label.as_str())) {
+                *m = desktop_win_to_member(live);
+            }
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some(h) = resolve_member_hwnd(app, m, &all) {
+                if let Some(live) = all.iter().find(|w| w.hwnd == h) {
+                    *m = desktop_win_to_member(live);
+                }
+            }
+        }
+    }
+    grp
+}
+
+pub fn toggle_window_group_by_id(
+    app: &AppHandle,
+    state: &SharedState,
+    id: &str,
+    caller_label: Option<&str>,
+    force_action: Option<&str>,
+) -> Result<WindowGroupStatusDto, String> {
+    let mut grp = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_window_group(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Группа окон не найдена: {id}"))?
+    };
+
+    if grp.windows.is_empty() {
+        return Ok(WindowGroupStatusDto {
+            id: grp.id,
+            state: "empty".into(),
+            open_count: 0,
+            total_count: 0,
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
+
+        let ext_wins = enumerate_desktop_windows(app);
+        let group_includes_main = grp.windows.iter().any(|m| {
+            m.kind == "ticklite" && m.target_kind.as_deref().unwrap_or("main") == "main"
+        });
+        let ignore_main = !group_includes_main && caller_label == Some("main");
+
+        let mut existing_pairs: Vec<(usize, isize)> = Vec::new();
+        let mut missing_ticklite_indices: Vec<usize> = Vec::new();
+        for (idx, m) in grp.windows.iter().enumerate() {
+            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+                existing_pairs.push((idx, h));
+            } else if m.kind == "ticklite" {
+                missing_ticklite_indices.push(idx);
+            }
+        }
+        let existing_hwnds: Vec<isize> = existing_pairs.iter().map(|(_, h)| *h).collect();
+        let any_minimized = existing_pairs
+            .iter()
+            .any(|&(_, h)| unsafe { IsIconic(h as HWND) != 0 });
+        let on_top_now = !existing_hwnds.is_empty()
+            && !any_minimized
+            && is_group_fully_on_top(app, &existing_hwnds, ignore_main);
+
+        let should_hide = match force_action {
+            Some("hide") => true,
+            Some("show") => false,
+            _ => missing_ticklite_indices.is_empty() && on_top_now,
+        };
+
+        diag::log_trace(
+            "window_groups",
+            "toggle_decision",
+            "Window group toggle evaluated",
+            serde_json::json!({
+                "group_id": grp.id,
+                "name": grp.name,
+                "caller_label": caller_label,
+                "force_action": force_action,
+                "total": grp.windows.len(),
+                "existing_open": existing_pairs.len(),
+                "missing_ticklite": missing_ticklite_indices.len(),
+                "any_minimized": any_minimized,
+                "on_top_now": on_top_now,
+                "ignore_main": ignore_main,
+                "branch": if should_hide { "hide" } else { "show" },
+            }),
+        );
+
+        if should_hide {
+            let mut snapshot_updated = false;
+            for &(idx, h) in &existing_pairs {
+                if unsafe { IsIconic(h as HWND) == 0 } {
+                    let (gx, gy, gw, gh, gmax) = capture_window_geometry(h as HWND);
+                    let m = &mut grp.windows[idx];
+                    diag::log_trace(
+                        "window_groups",
+                        "geometry_audit",
+                        "Captured window outer rect before hide",
+                        serde_json::json!({
+                            "phase": "hide_capture",
+                            "group_id": grp.id,
+                            "title": m.title,
+                            "kind": m.kind,
+                            "rect": [gx, gy, gw, gh, gmax],
+                        }),
+                    );
+                    m.hwnd = Some(h);
+                    m.x = gx;
+                    m.y = gy;
+                    m.width = gw;
+                    m.height = gh;
+                    m.maximized = gmax;
+                    snapshot_updated = true;
+                }
+            }
+            if snapshot_updated {
+                if let Ok(mut db) = state.db.lock() {
+                    if let Err(e) = db.save_window_group(grp.clone()) {
+                        diag::log_err("window_groups.save_before_hide", &e);
+                    }
+                }
+            }
+            for &(idx, h) in &existing_pairs {
+                let m = &grp.windows[idx];
+                if m.kind == "ticklite" {
+                    if let Some(w) = resolve_ticklite_window_for_member(app, m) {
+                        if let Err(e) = w.minimize() {
+                            diag::log_err("window_groups.minimize_ticklite", &e);
+                            unsafe {
+                                ShowWindow(h as HWND, SW_MINIMIZE);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                unsafe {
+                    if IsIconic(h as HWND) == 0 {
+                        ShowWindow(h as HWND, SW_MINIMIZE);
+                    }
+                }
+            }
+        } else {
+            let mut live_pairs: Vec<(usize, isize)> = existing_pairs;
+            let mut db_hwnds_dirty = false;
+            for idx in missing_ticklite_indices {
+                let m = &mut grp.windows[idx];
+                let tk = m.target_kind.as_deref().unwrap_or("main");
+                let tid = m.target_id.as_deref().unwrap_or("main");
+                if tk == "main" {
+                    show_or_recreate_main(app);
+                    if let Some(w) = app.get_webview_window("main") {
+                        if let Ok(raw) = w.hwnd() {
+                            let h = raw.0 as isize;
+                            m.hwnd = Some(h);
+                            db_hwnds_dirty = true;
+                            live_pairs.push((idx, h));
+                        }
+                    }
+                } else {
+                    match open_popout_window_with_bounds(
+                        app,
+                        tk,
+                        tid,
+                        &m.title,
+                        m.always_on_top,
+                        Some(PopoutBounds {
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                            maximized: m.maximized,
+                        }),
+                    ) {
+                        Ok(label) => {
+                            if let Some(w) = app.get_webview_window(&label) {
+                                if let Ok(raw) = w.hwnd() {
+                                    let h = raw.0 as isize;
+                                    m.hwnd = Some(h);
+                                    db_hwnds_dirty = true;
+                                    live_pairs.push((idx, h));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            diag::log_err("window_groups.open_popout", &e);
+                        }
+                    }
+                }
+            }
+
+            if live_pairs.is_empty() {
+                let _ = app.emit("window_groups:changed", &grp.id);
+                return Ok(WindowGroupStatusDto {
+                    id: grp.id,
+                    state: "closed".into(),
+                    open_count: 0,
+                    total_count: grp.windows.len(),
+                });
+            }
+
+            // Promote ALL group windows atomically above external apps in one pass so 1st click opens every window without geometry shift
+            #[cfg(target_os = "windows")]
+            {
+                let mut plan = Vec::with_capacity(live_pairs.len());
+                for &(idx, h) in &live_pairs {
+                    let m = &grp.windows[idx];
+                    let (min_w, min_h) = if m.kind == "ticklite" {
+                        if m.target_kind.as_deref().unwrap_or("main") == "main" {
+                            (640u32, 520u32)
+                        } else {
+                            (360u32, 380u32)
+                        }
+                    } else {
+                        (120u32, 50u32)
+                    };
+                    let (cx, cy, cw, ch) = clamp_bounds_to_monitors(app, m.x, m.y, m.width, m.height, min_w, min_h);
+                    let lbl = m.target_id.clone().unwrap_or_else(|| m.title.clone());
+                    plan.push((h as HWND, cx, cy, cw, ch, m.maximized, m.always_on_top, lbl));
+                }
+                promote_window_group_win32(&plan);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                for &(idx, h) in live_pairs.iter().rev() {
+                    let m = &grp.windows[idx];
+                    if m.kind == "ticklite" {
+                        if let Some(w) = resolve_ticklite_window_for_member(app, m) {
+                            let (min_w, min_h) = if m.target_kind.as_deref().unwrap_or("main") == "main" {
+                                (640, 520)
+                            } else {
+                                (360, 380)
+                            };
+                            apply_tauri_window_bounds(
+                                app,
+                                &w,
+                                PopoutBounds {
+                                    x: m.x,
+                                    y: m.y,
+                                    width: m.width,
+                                    height: m.height,
+                                    maximized: m.maximized,
+                                },
+                                min_w,
+                                min_h,
+                                m.always_on_top,
+                            );
+                        }
+                    }
+                    let _ = h;
+                }
+            }
+            if db_hwnds_dirty {
+                if let Ok(mut db) = state.db.lock() {
+                    let _ = db.save_window_group(grp.clone());
+                }
+            }
+            if let Some(dock) = app.get_webview_window("window_dock") {
+                apply_dock_noactivate_style(&dock, false);
+            }
+        }
+    }
+
+    let _ = app.emit("window_groups:changed", &grp.id);
+    let statuses = compute_window_groups_status(app, &[grp]);
+    let final_st = statuses.into_iter().next().unwrap_or(WindowGroupStatusDto {
+        id: id.into(),
+        state: "closed".into(),
+        open_count: 0,
+        total_count: 0,
+    });
+    diag::log_trace(
+        "window_groups",
+        "toggle_done",
+        "Window group toggle finished",
+        serde_json::json!({
+            "group_id": final_st.id,
+            "state": final_st.state,
+            "open_count": final_st.open_count,
+            "total_count": final_st.total_count,
+        }),
+    );
+    Ok(final_st)
+}
+
+pub fn pick_window_for_group_blocking(
+    app: &AppHandle,
+    state: &SharedState,
+    group_id: &str,
+) -> Result<Option<WindowGroupMemberDto>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        };
+
+        let dock_hwnd: isize = app
+            .get_webview_window("window_dock")
+            .and_then(|w| w.hwnd().ok().map(|h| h.0 as isize))
+            .unwrap_or(0);
+        let toast_hwnd: isize = app
+            .get_webview_window("toast_overlay")
+            .and_then(|w| w.hwnd().ok().map(|h| h.0 as isize))
+            .unwrap_or(0);
+
+        // Notify dock & popouts that picker mode started
+        let _ = app.emit(
+            "window_picker:state",
+            serde_json::json!({
+                "active": true,
+                "status": "picking",
+                "group_id": group_id,
+            }),
+        );
+
+        // Wait until triggering click is released (up to 1.5s)
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < release_deadline {
+            let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16) & 0x8000 != 0 };
+            if !down {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let pick_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut prev_down = false;
+        let mut picked_hwnd: Option<HWND> = None;
+
+        while std::time::Instant::now() < pick_deadline {
+            let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16) & 0x8000 != 0 };
+            if esc_down {
+                let _ = app.emit(
+                    "window_picker:state",
+                    serde_json::json!({
+                        "active": false,
+                        "status": "cancelled",
+                        "group_id": group_id,
+                    }),
+                );
+                return Ok(None);
+            }
+            let l_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16) & 0x8000 != 0 };
+            if l_down && !prev_down {
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    let raw = unsafe { WindowFromPoint(pt) };
+                    if !raw.is_null() {
+                        let root = unsafe { GetAncestor(raw, GA_ROOT) };
+                        let cand = if root.is_null() { raw } else { root };
+                        let cand_id = cand as isize;
+                        if cand_id != dock_hwnd && cand_id != toast_hwnd {
+                            let (cls, title) = win32_class_and_title(cand);
+                            if !title.trim().is_empty()
+                                && !matches!(
+                                    cls.as_str(),
+                                    "Shell_TrayWnd"
+                                        | "Shell_SecondaryTrayWnd"
+                                        | "Progman"
+                                        | "WorkerW"
+                                        | "Windows.UI.Core.CoreWindow"
+                                )
+                            {
+                                picked_hwnd = Some(cand);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            prev_down = l_down;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let Some(hwnd) = picked_hwnd else {
+            let _ = app.emit(
+                "window_picker:state",
+                serde_json::json!({
+                    "active": false,
+                    "status": "cancelled",
+                    "group_id": group_id,
+                }),
+            );
+            return Ok(None);
+        };
+        let hwnd_id = hwnd as isize;
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let own_pid = std::process::id();
+
+        let all = enumerate_desktop_windows(app);
+        let member = if let Some(found) = all.iter().find(|w| w.hwnd == hwnd_id) {
+            desktop_win_to_member(found)
+        } else if pid == own_pid {
+            // Try matching TickLite webview windows directly
+            let meta_snap = POPOUT_META
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let mut resolved_tl: Option<WindowGroupMemberDto> = None;
+            let (gx, gy, gw, gh, gmax) = capture_window_geometry(hwnd);
+            let (exe_n, exe_p) = win32_exe_info(hwnd);
+            let (cls_n, title_n) = win32_class_and_title(hwnd);
+            for (label, win) in app.webview_windows() {
+                if let Ok(wh) = win.hwnd() {
+                    if wh.0 as isize == hwnd_id {
+                        let (tk, tid) = if label == "main" {
+                            (Some("main".into()), Some("main".into()))
+                        } else if let Some((k, i)) = meta_snap.get(&label) {
+                            (Some(k.clone()), Some(i.clone()))
+                        } else {
+                            (Some("main".into()), Some(label.clone()))
+                        };
+                        resolved_tl = Some(WindowGroupMemberDto {
+                            kind: "ticklite".into(),
+                            target_kind: tk,
+                            target_id: tid,
+                            title: win.title().ok().filter(|t| !t.is_empty()).unwrap_or(title_n.clone()),
+                            hwnd: Some(hwnd_id),
+                            exe_name: Some(exe_n.clone()),
+                            exe_path: Some(exe_p.clone()),
+                            class_name: Some(cls_n.clone()),
+                            x: gx,
+                            y: gy,
+                            width: gw,
+                            height: gh,
+                            maximized: gmax,
+                            always_on_top: false,
+                        });
+                        break;
+                    }
+                }
+            }
+            let Some(m) = resolved_tl else {
+                return Ok(None);
+            };
+            m
+        } else {
+            let (gx, gy, gw, gh, gmax) = capture_window_geometry(hwnd);
+            let (exe_n, exe_p) = win32_exe_info(hwnd);
+            let (cls_n, title_n) = win32_class_and_title(hwnd);
+            WindowGroupMemberDto {
+                kind: "external".into(),
+                target_kind: None,
+                target_id: None,
+                title: title_n,
+                hwnd: Some(hwnd_id),
+                exe_name: if exe_n.is_empty() { None } else { Some(exe_n) },
+                exe_path: if exe_p.is_empty() { None } else { Some(exe_p) },
+                class_name: if cls_n.is_empty() { None } else { Some(cls_n) },
+                x: gx,
+                y: gy,
+                width: gw,
+                height: gh,
+                maximized: gmax,
+                always_on_top: false,
+            }
+        };
+
+        let mut grp = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.get_window_group(group_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Группа окон не найдена: {group_id}"))?
+        };
+
+        let existing_idx = grp.windows.iter().position(|m| {
+            if member.kind == "ticklite" {
+                m.kind == "ticklite"
+                    && m.target_kind == member.target_kind
+                    && m.target_id == member.target_id
+            } else {
+                m.hwnd == member.hwnd
+                    || (m.exe_name.is_some()
+                        && m.exe_name == member.exe_name
+                        && m.title == member.title)
+            }
+        });
+        if let Some(idx) = existing_idx {
+            grp.windows[idx] = member.clone();
+        } else {
+            grp.windows.push(member.clone());
+        }
+
+        let groups = {
+            let mut db = state.db.lock().map_err(|e| e.to_string())?;
+            db.save_window_group(grp).map_err(|e| e.to_string())?;
+            db.list_window_groups().map_err(|e| e.to_string())?
+        };
+        sync_window_group_hotkeys(app, &groups);
+        let _ = app.emit("window_groups:changed", group_id);
+        let _ = app.emit(
+            "window_picker:state",
+            serde_json::json!({
+                "active": false,
+                "status": "added",
+                "group_id": group_id,
+                "title": member.title,
+                "kind": member.kind,
+            }),
+        );
+        Ok(Some(member))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, group_id);
+        Ok(None)
+    }
+}
+
+pub fn open_window_group_editor_win(app: &AppHandle, group_id: Option<String>) -> Result<String, String> {
+    let tid = group_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "new".to_string());
+    open_popout_window(app, "window-group-editor", &tid, "Настройка группы окон", true)
+}
+
+fn parse_hotkey_to_shortcut(raw: &str) -> Option<Shortcut> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sc) = Shortcut::from_str(trimmed) {
+        return Some(sc);
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut mods = Modifiers::empty();
+    let mut key_code: Option<Code> = None;
+    for p in parts {
+        match p.to_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "win" | "super" | "meta" => mods |= Modifiers::SUPER,
+            "`" | "~" | "backquote" => key_code = Some(Code::Backquote),
+            "space" => key_code = Some(Code::Space),
+            "tab" => key_code = Some(Code::Tab),
+            "0" => key_code = Some(Code::Digit0),
+            "1" => key_code = Some(Code::Digit1),
+            "2" => key_code = Some(Code::Digit2),
+            "3" => key_code = Some(Code::Digit3),
+            "4" => key_code = Some(Code::Digit4),
+            "5" => key_code = Some(Code::Digit5),
+            "6" => key_code = Some(Code::Digit6),
+            "7" => key_code = Some(Code::Digit7),
+            "8" => key_code = Some(Code::Digit8),
+            "9" => key_code = Some(Code::Digit9),
+            "f1" => key_code = Some(Code::F1),
+            "f2" => key_code = Some(Code::F2),
+            "f3" => key_code = Some(Code::F3),
+            "f4" => key_code = Some(Code::F4),
+            "f5" => key_code = Some(Code::F5),
+            "f6" => key_code = Some(Code::F6),
+            "f7" => key_code = Some(Code::F7),
+            "f8" => key_code = Some(Code::F8),
+            "f9" => key_code = Some(Code::F9),
+            "f10" => key_code = Some(Code::F10),
+            "f11" => key_code = Some(Code::F11),
+            "f12" => key_code = Some(Code::F12),
+            other if other.len() == 1 => {
+                let c = other.chars().next().unwrap().to_ascii_uppercase();
+                let candidate = format!("Key{c}");
+                key_code = Code::from_str(&candidate).ok();
+            }
+            other => {
+                key_code = Code::from_str(other).ok();
+            }
+        }
+    }
+    let code = key_code?;
+    let mods_opt = if mods.is_empty() { None } else { Some(mods) };
+    Some(Shortcut::new(mods_opt, code))
+}
+
+pub fn sync_window_group_hotkeys(app: &AppHandle, groups: &[WindowGroupDto]) {
+    let map_lock = GROUP_SHORTCUT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let gs = app.global_shortcut();
+    if let Ok(mut guard) = map_lock.lock() {
+        for (old_sc, _) in guard.drain() {
+            let is_builtin = BUILTIN_SHORTCUTS
+                .get()
+                .map(|(a, b, c, d)| old_sc == *a || old_sc == *b || old_sc == *c || old_sc == *d)
+                .unwrap_or(false);
+            if !is_builtin {
+                let _ = gs.unregister(old_sc);
+            }
+        }
+        for grp in groups {
+            if let Some(sc) = parse_hotkey_to_shortcut(&grp.hotkey) {
+                let is_builtin = BUILTIN_SHORTCUTS
+                    .get()
+                    .map(|(a, b, c, d)| sc == *a || sc == *b || sc == *c || sc == *d)
+                    .unwrap_or(false);
+                if !is_builtin {
+                    let _ = gs.register(sc);
+                    guard.insert(sc, grp.id.clone());
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Desktop Obsidian Vault Auto-Sync Poller (called from runtime_engine)
+// ============================================================================
+
+pub(crate) struct ObsidianSyncGuard;
+
+impl Drop for ObsidianSyncGuard {
+    fn drop(&mut self) {
+        OBSIDIAN_SYNC_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn try_acquire_obsidian_sync_guard() -> Option<ObsidianSyncGuard> {
+    if OBSIDIAN_SYNC_BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        Some(ObsidianSyncGuard)
+    } else {
+        None
+    }
+}
+
+pub fn poll_obsidian_sync_tick(app_bg: &AppHandle, state: &SharedState) {
+    let obs_job = state.db.lock().ok().and_then(|db| {
+        let prefs = db.get_app_prefs().ok()?;
+        if !prefs.obsidian.auto_sync_enabled || prefs.obsidian.vault_dir.trim().is_empty() {
+            return None;
+        }
+        Some((
+            prefs.obsidian,
+            db.db_path().to_path_buf(),
+            db.device_id().to_string(),
+            state.data_dir.clone(),
+        ))
+    });
+    if let Some((obs_prefs, db_path, dev_id, data_dir)) = obs_job {
+        if let Some(_guard) = try_acquire_obsidian_sync_guard() {
+            let app_obs = app_bg.clone();
+            tauri::async_runtime::spawn(async move {
+                let _held_guard = _guard;
+                let vdir = obs_prefs.vault_dir.clone();
+                let res = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<ticklite_core::ObsidianSyncReportDto> {
+                        let mut wdb = Database::open(&db_path, &dev_id)?;
+                        wdb.sync_obsidian_vault(&vdir, &data_dir, &obs_prefs)
+                    },
+                )
+                .await;
+                match res {
+                    Ok(Ok(rep)) => {
+                        if rep.pulled > 0 || rep.created_from_obsidian > 0 || rep.moved > 0 {
+                            let _ = app_obs.emit("items:changed", "obsidian_sync");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        diag::log_err("obsidian.auto_sync", &e);
+                    }
+                    Err(e) => {
+                        diag::log_err("obsidian.auto_sync_join", &e);
+                    }
+                }
+            });
+        }
+    }
+}
+
+// ============================================================================
+// Desktop Lifecycle Setup
+// ============================================================================
+
+pub fn setup_desktop(app: &AppHandle, should_exit: Arc<AtomicBool>) -> tauri::Result<()> {
+    let open_item = MenuItemBuilder::with_id("open", "Открыть TickLite (Ctrl+Alt+O)").build(app)?;
+    let pomo_item = MenuItemBuilder::with_id("pomo_toggle", "Помодоро: Старт / Пауза (Ctrl+Alt+P)").build(app)?;
+    let dock_item = MenuItemBuilder::with_id("toggle_dock", "Показать / скрыть мини-док окон").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&open_item, &pomo_item, &dock_item, &quit_item])
+        .build()?;
+
+    let exit_flag_menu = Arc::clone(&should_exit);
+    let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("TickLite — Local-First")
+        .menu(&menu);
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+    let tray = tray_builder
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            "open" => show_or_recreate_main(app),
+            "pomo_toggle" => {
+                let state = app.state::<SharedState>();
+                let snap = crate::toggle_focus_internal(&state);
+                let _ = app.emit("pomo:tick", &snap);
+            }
+            "toggle_dock" => {
+                let state = app.state::<SharedState>();
+                let next_vis = {
+                    let Ok(mut db) = state.db.lock() else { return };
+                    let mut prefs = db.get_app_prefs().unwrap_or_default();
+                    prefs.show_window_dock = !prefs.show_window_dock;
+                    let _ = db.save_app_prefs(&prefs);
+                    let pos = db
+                        .get_setting("window_dock_pos")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
+                    (prefs.show_window_dock, pos)
+                };
+                let app_cl = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    sync_window_dock_visibility(&app_cl, next_vis.0, next_vis.1);
+                });
+                let _ = app.emit("items:changed", "prefs");
+            }
+            "quit" => {
+                exit_flag_menu.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_or_recreate_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    // Global hotkeys (built-in + dynamic Window Group hotkeys in ONE handler)
+    let sc_open = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyO);
+    let sc_pomo = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
+    let sc_add = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyA);
+    let sc_lock = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyL);
+    let _ = BUILTIN_SHORTCUTS.set((sc_open, sc_pomo, sc_add, sc_lock));
+
+    if app
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if shortcut == &sc_open || shortcut == &sc_add {
+                        show_or_recreate_main(app);
+                    } else if shortcut == &sc_lock {
+                        let _ = app.emit("app:lock", true);
+                    } else if shortcut == &sc_pomo {
+                        let state = app.state::<SharedState>();
+                        let snap = crate::toggle_focus_internal(&state);
+                        let _ = app.emit("pomo:tick", &snap);
+                    } else {
+                        let grp_id_opt = GROUP_SHORTCUT_MAP
+                            .get()
+                            .and_then(|m| m.lock().ok().and_then(|g| g.get(shortcut).cloned()));
+                        if let Some(grp_id) = grp_id_opt {
+                            let app_cl = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = app_cl.state::<SharedState>();
+                                if let Err(e) = toggle_window_group_by_id(&app_cl, &state, &grp_id, None, None) {
+                                    diag::log_err("desktop.group_hotkey_toggle", &e);
+                                }
+                            });
+                        }
+                    }
+                })
+                .build(),
+        )
+        .is_ok()
+    {
+        let _ = app.global_shortcut().register(sc_open);
+        let _ = app.global_shortcut().register(sc_pomo);
+        let _ = app.global_shortcut().register(sc_add);
+        let _ = app.global_shortcut().register(sc_lock);
+    }
+
+    // Initialize Window Groups hotkeys & Floating Mini-Dock on startup
+    {
+        let state = app.state::<SharedState>();
+        let (groups, show_dock, dock_pos) = {
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let groups = db.list_window_groups().unwrap_or_default();
+            let prefs = db.get_app_prefs().unwrap_or_default();
+            let pos = db
+                .get_setting("window_dock_pos")
+                .ok()
+                .flatten()
+                .and_then(|s| s.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
+            (groups, prefs.show_window_dock, pos)
+        };
+        sync_window_group_hotkeys(app, &groups);
+        sync_window_dock_visibility(app, show_dock, dock_pos);
+    }
+
+    // Delegate background Pomodoro + Reminder + Obsidian sync loop to cross-platform runtime_engine
+    crate::runtime_engine::spawn_background_engine(app.clone(), Some(tray.id().as_ref().to_string()));
+
+    Ok(())
+}
+
+pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            REG_SZ,
+        };
+        let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let val_name = to_wide_null("TickLite");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        unsafe {
+            let rc = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+            if rc != 0 || hkey.is_null() {
+                return Err(format!("RegCreateKeyW failed ({rc})"));
+            }
+            if enabled {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let cmd_line = format!("\"{}\" --autostart", exe.display());
+                let wide = to_wide_null(&cmd_line);
+                let rc2 = RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr() as *const u8,
+                    (wide.len() * 2) as u32,
+                );
+                RegCloseKey(hkey);
+                if rc2 != 0 {
+                    return Err(format!("RegSetValueExW failed ({rc2})"));
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+                RegCloseKey(hkey);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+    Ok(())
+}

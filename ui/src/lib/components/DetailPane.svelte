@@ -1,0 +1,4120 @@
+<script lang="ts">
+  import { onDestroy, tick } from "svelte";
+  import { EditorState, type Range } from "@codemirror/state";
+  import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+  import { basicSetup } from "codemirror";
+  import { markdown } from "@codemirror/lang-markdown";
+  import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+  import { precisionEditorExtensions } from "../editorTheme";
+  import { api, isTauriRuntime, type ItemActivityDto, type ItemDetailDto, type ParsedQuickAdd } from "../api";
+  import { formatDateTimeByPrefs, formatDueBadgeText, isTaskOverdue } from "../dateFormat";
+  import { extractUniqueLinks, openParsedTarget, splitTextWithLinks } from "../linkParser";
+  import { renderMarkdownReadHtml, toggleCheckboxOnLine } from "../markdownRender";
+  import { platform } from "../platform.svelte";
+  import { popoverScope } from "../popover.svelte";
+  import { formatRruleHuman } from "../recurrenceFormat";
+  import { isEn, localeCode, t } from "../i18n.svelte";
+  import { store } from "../store.svelte";
+  import EditorToolbar from "./EditorToolbar.svelte";
+  import InlineMetaPicker from "./InlineMetaPicker.svelte";
+  import RecurrencePicker from "./RecurrencePicker.svelte";
+  import Icon from "./Icon.svelte";
+
+  interface Props {
+    standalone?: boolean;
+    compactOverlay?: boolean;
+    dialogMode?: boolean;
+    isExpanded?: boolean;
+    hideWcTop?: boolean;
+    onCloseOverlay?: () => void;
+    onToggleExpand?: () => void;
+    onNavigateItem?: (uid: string) => void;
+  }
+
+  let {
+    standalone = false,
+    compactOverlay = false,
+    dialogMode = false,
+    isExpanded = false,
+    hideWcTop = false,
+    onCloseOverlay,
+    onToggleExpand,
+    onNavigateItem,
+  }: Props = $props();
+
+  let sheetDragStartY = 0;
+  let sheetDragOffset = $state(0);
+
+  function onDialogHandleTouchStart(e: TouchEvent) {
+    if (!dialogMode || e.touches.length !== 1) return;
+    sheetDragStartY = e.touches[0].clientY;
+    sheetDragOffset = 0;
+  }
+  function onDialogHandleTouchMove(e: TouchEvent) {
+    if (!dialogMode || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - sheetDragStartY;
+    sheetDragOffset = dy > 0 ? Math.min(260, dy) : 0;
+  }
+  function onDialogHandleTouchEnd() {
+    if (!dialogMode) return;
+    if (sheetDragOffset > 80) {
+      sheetDragOffset = 0;
+      onCloseOverlay?.();
+      return;
+    }
+    sheetDragOffset = 0;
+  }
+
+  let editorHost: HTMLDivElement | undefined = $state();
+  let titleInputEl: HTMLTextAreaElement | undefined = $state();
+  let recPickerOpen = $state(false);
+  let repeatDraft = $state<string | null>(null);
+
+  function autoResizeTitle() {
+    if (!titleInputEl) return;
+    titleInputEl.style.height = "auto";
+    titleInputEl.style.height = `${Math.max(28, titleInputEl.scrollHeight)}px`;
+  }
+
+  function navigateToItem(uid: string) {
+    if (onNavigateItem) {
+      onNavigateItem(uid);
+      return;
+    }
+    void store.selectItem(uid);
+  }
+  let view: EditorView | undefined = $state();
+  let titleDraft = $state("");
+  let contentDraft = $state("");
+  let priorityDraft = $state("none");
+  let startDraft = $state("");
+  let dueDraft = $state("");
+  let allDayDraft = $state(false);
+  let timezoneDraft = $state("");
+  let remindersDraft = $state<string[]>([]);
+  let remPickerOpen = $state(false);
+  let customRemNum = $state(15);
+  let customRemUnit = $state<"M" | "H" | "D">("M");
+  let titleNlpPreview = $state.raw<ParsedQuickAdd | null>(null);
+  let titleNlpDismissed = $state(false);
+  let titleNlpTimer: ReturnType<typeof setTimeout> | undefined;
+  let chkRemEditId = $state<string | null>(null);
+  let chkRemDraft = $state("");
+  let activityOpen = $state(false);
+  let activityList = $state.raw<ItemActivityDto[]>([]);
+  let newCheckTitle = $state("");
+  let newSubTitle = $state("");
+  let toolbarOpen = $state(true);
+  let isFullscreen = $state(false);
+  let footerMenuOpen = $state(false);
+  let prioMenuOpen = $state(false);
+  let headerMoreOpen = $state(false);
+  let checklistPromptUid = $state<string | null>(null);
+  let metaPicker = $state<{ mode: "list" | "tag"; x: number; y: number } | null>(null);
+  let subtaskInputEl: HTMLInputElement | undefined = $state();
+  let linkParentOpen = $state(false);
+  let linkParentQuery = $state("");
+  const PREVIEW_CACHE_MAX = 40;
+  let previewUrls = $state<Record<string, string>>({});
+  const previewLoaded = new Map<string, string>(); // key -> attId (insertion order = LRU)
+  let dragOverAtt = $state(false);
+  let uploadingAtt = $state(false);
+  type DirtyField =
+    | "title"
+    | "content"
+    | "priority"
+    | "start_at"
+    | "due_at"
+    | "all_day"
+    | "timezone"
+    | "reminders"
+    | "repeat_rrule";
+  interface DraftSnapshot {
+    title: string;
+    content: string;
+    priority: string;
+    startDraft: string;
+    dueDraft: string;
+    allDayDraft: boolean;
+    timezone: string;
+    repeatDraft: string | null;
+    reminders: string[];
+  }
+  let dirtyFields = new Set<DirtyField>();
+  let dirtyUid: string | null = null;
+  let lastBaseDetail: ItemDetailDto | null = null;
+  let savingInFlight = false;
+  let pendingFlushAgain = false;
+  let editGen = 0;
+  let saveErrorMsg = $state<string | null>(null);
+  let saveStatus = $state<"idle" | "saving" | "error">("idle");
+
+  let isPomoLinkedHere = $derived(
+    Boolean(store.selectedDetail && store.focus?.linked_item_uid === store.selectedDetail.uid),
+  );
+  let isFocusActive = $derived(
+    Boolean(store.focus && store.focus.phase !== "idle"),
+  );
+  let isFocusBreak = $derived(
+    store.focus?.phase === "short_break" || store.focus?.phase === "long_break",
+  );
+  let pomoClockStr = $derived.by(() => {
+    const f = store.focus;
+    if (!f) return "00:00";
+    const secs = f.mode === "stopwatch" ? f.elapsed_secs : f.remaining_secs;
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  });
+
+  function openPomodoroWindowOrTab() {
+    if (platform.caps.is_desktop && isTauriRuntime()) {
+      void api.openPopoutWindow("pomodoro", "pomodoro", isEn() ? "Pomodoro" : "Помодоро", false);
+    } else {
+      store.activeTab = "pomodoro";
+      store.mobileDetailOpen = false;
+    }
+  }
+
+  async function handleHeaderPomoClick() {
+    const det = store.selectedDetail;
+    if (!det) return;
+    if (isPomoLinkedHere && isFocusActive) {
+      store.focus = await api.focusAction("toggle_pause");
+      return;
+    }
+    store.focus = await api.focusAction("start_focus", det.uid, det.title);
+    store.showToast(isEn() ? `Focus started: ${det.title}` : `Фокус запущен: ${det.title}`);
+  }
+
+  function currentDurationMins(): number {
+    if (!startDraft || !dueDraft) return 0;
+    const s = Date.parse(startDraft);
+    const e = Date.parse(dueDraft);
+    if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return 0;
+    return Math.round((e - s) / 60_000);
+  }
+
+  function immediateParentUid(): string | null {
+    const det = store.selectedDetail;
+    if (!det) return null;
+    const chain = det.parent_chain ?? [];
+    if (chain.length > 0) return chain[chain.length - 1].uid;
+    return det.parent_uid ?? null;
+  }
+
+  function parseLocalDraftToIso(val: string, allDay: boolean): string | null {
+    if (!val) return null;
+    if (allDay || /^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      const m = val.slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return null;
+      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  function toggleAllDay() {
+    allDayDraft = !allDayDraft;
+    if (allDayDraft) {
+      if (startDraft) startDraft = `${startDraft.slice(0, 10)}T00:00`;
+      if (dueDraft) dueDraft = `${dueDraft.slice(0, 10)}T00:00`;
+    } else {
+      if (dueDraft && dueDraft.endsWith("T00:00")) {
+        dueDraft = `${dueDraft.slice(0, 10)}T09:00`;
+      }
+      if (startDraft && startDraft.endsWith("T00:00")) {
+        startDraft = `${startDraft.slice(0, 10)}T09:00`;
+      }
+    }
+    scheduleSave(["all_day", "start_at", "due_at"]);
+  }
+
+  function onStartDraftChange() {
+    if (allDayDraft) {
+      if (startDraft && dueDraft && dueDraft.slice(0, 10) < startDraft.slice(0, 10)) {
+        dueDraft = `${startDraft.slice(0, 10)}T00:00`;
+      }
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      return;
+    }
+    const prevMins = currentDurationMins();
+    const defMins = store.appPrefs.defaults.duration_min ?? 0;
+    const applyMins = prevMins > 0 && prevMins <= 12 * 60 ? prevMins : !dueDraft && defMins > 0 ? defMins : 0;
+    if (startDraft && applyMins > 0) {
+      const sMs = Date.parse(startDraft);
+      if (!Number.isNaN(sMs)) {
+        dueDraft = toLocalInput(new Date(sMs + applyMins * 60_000).toISOString());
+      }
+    }
+    scheduleSave(["start_at", "due_at", "all_day"]);
+  }
+
+  function onDueDraftChange() {
+    const det = store.selectedDetail;
+    if (!dueDraft) {
+      startDraft = "";
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      return;
+    }
+    if (allDayDraft) {
+      if (startDraft && startDraft.slice(0, 10) > dueDraft.slice(0, 10)) {
+        startDraft = `${dueDraft.slice(0, 10)}T00:00`;
+      }
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      return;
+    }
+    const newDueMs = Date.parse(dueDraft);
+    if (Number.isNaN(newDueMs)) {
+      scheduleSave(["due_at", "all_day"]);
+      return;
+    }
+    if (startDraft) {
+      const startMs = Date.parse(startDraft);
+      const prevDueMs = det?.due_at ? Date.parse(det.due_at) : Number.NaN;
+      const newDateKey = dueDraft.slice(0, 10);
+      const startDateKey = startDraft.slice(0, 10);
+      const prevDueDateKey = Number.isNaN(prevDueMs) ? "" : toLocalInput(new Date(prevDueMs).toISOString()).slice(0, 10);
+      const nowToday = new Date();
+      nowToday.setHours(0, 0, 0, 0);
+      const startOfTodayMs = nowToday.getTime();
+
+      if (Number.isNaN(startMs) || startMs > newDueMs) {
+        startDraft = dueDraft;
+      } else if (
+        !Number.isNaN(prevDueMs) &&
+        startMs <= prevDueMs &&
+        prevDueMs - startMs <= 12 * 3_600_000 &&
+        startDateKey === prevDueDateKey
+      ) {
+        // Legitimate same-day timed block: shift start with due preserving duration
+        startDraft = toLocalInput(new Date(newDueMs - (prevDueMs - startMs)).toISOString());
+      } else if (
+        (startDateKey !== newDateKey && prevDueDateKey !== newDateKey) ||
+        (newDueMs - startMs > 12 * 3_600_000 && startMs < startOfTodayMs)
+      ) {
+        // Eliminate stale past start_at (e.g. 17.12 -> 20.12 = 93h!)
+        startDraft = dueDraft;
+      }
+    }
+    scheduleSave(["start_at", "due_at", "all_day"]);
+  }
+
+  function applyDurationMinutes(mins: number) {
+    if (mins === 0) {
+      if (dueDraft) startDraft = dueDraft;
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      return;
+    }
+    if (!mins || mins < 0) return;
+    allDayDraft = false;
+    const dueMs = dueDraft ? Date.parse(dueDraft) : Number.NaN;
+    let baseMs = startDraft ? Date.parse(startDraft) : Number.NaN;
+    // If startDraft is stale (> 12h before dueDraft in the past), anchor relative to dueDraft instead
+    if (Number.isNaN(baseMs) || (!Number.isNaN(dueMs) && dueMs - baseMs > 12 * 3_600_000)) {
+      baseMs = Number.isNaN(dueMs) ? Date.now() : dueMs - mins * 60_000;
+      startDraft = toLocalInput(new Date(baseMs).toISOString());
+    }
+    dueDraft = toLocalInput(new Date(baseMs + mins * 60_000).toISOString());
+    scheduleSave(["start_at", "due_at", "all_day"]);
+  }
+
+  function isImageAttachment(fileType: string, fileName: string | null): boolean {
+    if (fileType.toLowerCase().startsWith("image/")) return true;
+    const low = (fileName ?? "").toLowerCase();
+    return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].some((ext) => low.endsWith(ext));
+  }
+
+  function fileToBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result ?? "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error(isEn() ? "Failed to read file" : "Не удалось прочитать файл"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadImageFile(file: File) {
+    const det = store.selectedDetail;
+    if (!det || uploadingAtt) return;
+    uploadingAtt = true;
+    try {
+      const b64 = await fileToBase64(file);
+      const updated = await api.attachClipboardImage(det.uid, file.name || `screenshot_${Date.now()}.png`, b64);
+      if (updated) {
+        store.selectedDetail = updated;
+        await store.refreshAfterMutation(det.uid);
+        store.showToast(isEn() ? "Image compressed (≤300 KB) and attached" : "Изображение сжато (≤300 КБ) и прикреплено");
+      }
+    } catch (e) {
+      store.showToast(isEn() ? `Attachment error: ${e}` : `Ошибка прикрепления: ${e}`);
+    } finally {
+      uploadingAtt = false;
+    }
+  }
+
+  async function handleDetailPaste(e: ClipboardEvent) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+    const file = imgItem?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    await uploadImageFile(file);
+  }
+
+  async function handleDetailDrop(e: DragEvent) {
+    dragOverAtt = false;
+    const det = store.selectedDetail;
+    if (!det) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    let handled = false;
+    for (const f of files) {
+      if (f.type.startsWith("image/") || isImageAttachment(f.type, f.name)) {
+        await uploadImageFile(f);
+        handled = true;
+      }
+    }
+    if (!handled) {
+      store.showToast(
+        isEn()
+          ? 'For non-image files, click "Attach" in Attachments or the ⋯ menu'
+          : "Для не-графических файлов нажмите «Прикрепить» в разделе вложений или меню ⋯",
+      );
+    }
+  }
+
+  async function removeAttachmentItem(attId: string, e: MouseEvent) {
+    e.stopPropagation();
+    const det = store.selectedDetail;
+    if (!det) return;
+    try {
+      const updated = await api.deleteAttachment(det.uid, attId);
+      if (updated) {
+        store.selectedDetail = updated;
+        await store.refreshAfterMutation(det.uid);
+        store.showToast(isEn() ? "Attachment deleted" : "Вложение удалено");
+      }
+    } catch (err) {
+      store.showToast(isEn() ? `Delete error: ${err}` : `Ошибка удаления: ${err}`);
+    }
+  }
+
+  async function shareCloudMd() {
+    const det = store.selectedDetail;
+    if (!det) return;
+    headerMoreOpen = false;
+    footerMenuOpen = false;
+    try {
+      const res = await api.shareItemMarkdownCloud(det.uid);
+      await navigator.clipboard?.writeText(res.url);
+      store.showToast(isEn() ? "Cloud MD link copied to clipboard" : "Облачная MD-ссылка скопирована в буфер");
+    } catch (e) {
+      store.showToast(isEn() ? `Cloud Share error: ${e}` : `Ошибка Cloud Share: ${e}`);
+    }
+  }
+
+  async function saveToObsidianVault() {
+    const det = store.selectedDetail;
+    if (!det) return;
+    headerMoreOpen = false;
+    footerMenuOpen = false;
+    try {
+      const rel = await api.exportItemToObsidian(det.uid);
+      store.showToast(isEn() ? `Saved to Obsidian: ${rel}` : `Сохранено в Obsidian: ${rel}`);
+    } catch (e) {
+      store.showToast(`Obsidian: ${e}`);
+    }
+  }
+
+  function prioMeta(p: string): { label: string; color: string; filled: boolean } {
+    if (p === "high") return { label: isEn() ? "High" : "Высокий", color: "var(--danger)", filled: true };
+    if (p === "medium") return { label: isEn() ? "Medium" : "Средний", color: "var(--warn)", filled: true };
+    if (p === "low") return { label: isEn() ? "Low" : "Низкий", color: "var(--info)", filled: true };
+    return { label: isEn() ? "No priority" : "Без приоритета", color: "var(--ink-muted)", filled: false };
+  }
+
+  async function handleChecklistToggle(itemUid: string, chkId: string) {
+    store.markLocalMutation();
+    const updated = await api.toggleChecklistItem(itemUid, chkId);
+    store.selectedDetail = updated;
+    store.invalidateCache();
+    await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+    store.scheduleAutoSync();
+    if (
+      updated &&
+      updated.status === "open" &&
+      updated.checklist.length > 0 &&
+      updated.checklist.every((c) => c.completed)
+    ) {
+      const mode = store.appPrefs.defaults.auto_complete_on_checklist_done ?? "prompt";
+      if (mode === "auto") {
+        await store.toggleComplete(updated.uid);
+        checklistPromptUid = null;
+        store.showToast(isEn() ? "Task completed (checklist 100%)" : "Задача завершена (чек-лист 100%)");
+      } else if (mode === "prompt") {
+        checklistPromptUid = updated.uid;
+      }
+    } else if (checklistPromptUid === itemUid) {
+      checklistPromptUid = null;
+    }
+  }
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastLoadedUid = "";
+  let lastLoadedUpdatedAt = "";
+
+  let notesHeight = $state(
+    typeof localStorage !== "undefined"
+      ? Math.max(90, Math.min(640, Number(localStorage.getItem("ticklite_notes_h") || 220) || 220))
+      : 220,
+  );
+  let notesCollapsed = $state(
+    typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_notes_collapsed") === "1" : false,
+  );
+  let resizingNotes = $state(false);
+  let resizeStartY = 0;
+  let resizeStartH = 220;
+
+  const commonTimezones = [
+    "",
+    "UTC",
+    "Europe/Moscow",
+    "Europe/London",
+    "Europe/Berlin",
+    "Asia/Dubai",
+    "Asia/Almaty",
+    "Asia/Novosibirsk",
+    "Asia/Tokyo",
+    "America/New_York",
+    "America/Los_Angeles",
+  ];
+
+  let viewMode = $derived<"edit" | "read">(store.appPrefs.detail_view_mode === "read" ? "read" : "edit");
+  let sectionOrder = $derived(
+    store.appPrefs.detail_section_order?.length
+      ? store.appPrefs.detail_section_order
+      : ["notes", "checklist", "subtasks"],
+  );
+  let titleLinks = $derived(extractUniqueLinks(`${titleDraft}\n${contentDraft}`).slice(0, 8));
+  let projectFolderPath = $derived(titleLinks.find((l) => l.kind === "path")?.target ?? null);
+  let renderedReadHtml = $derived(viewMode === "read" ? renderMarkdownReadHtml(contentDraft) : "");
+
+  async function handleOpenLink(kind: "url" | "path", target: string) {
+    try {
+      await openParsedTarget(kind, target);
+    } catch (e) {
+      store.showToast(isEn() ? `Failed to open: ${e}` : `Не удалось открыть: ${e}`);
+    }
+  }
+
+  class OpenLinkBtnWidget extends WidgetType {
+    kind: "url" | "path";
+    target: string;
+    constructor(kind: "url" | "path", target: string) {
+      super();
+      this.kind = kind;
+      this.target = target;
+    }
+    eq(other: OpenLinkBtnWidget) {
+      return other.kind === this.kind && other.target === this.target;
+    }
+    toDOM() {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cm-open-link-btn";
+      btn.textContent = "↗";
+      btn.title = isEn() ? `Open: ${this.target}` : `Открыть: ${this.target}`;
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleOpenLink(this.kind, this.target);
+      });
+      return btn;
+    }
+  }
+
+  function buildLinkDecorations(edView: EditorView): DecorationSet {
+    const ranges: Range<Decoration>[] = [];
+    for (const { from, to } of edView.visibleRanges) {
+      let pos = from;
+      while (pos <= to) {
+        const line = edView.state.doc.lineAt(pos);
+        const segs = splitTextWithLinks(line.text);
+        let offset = 0;
+        for (const seg of segs) {
+          const len = seg.text.length;
+          if ((seg.kind === "url" || seg.kind === "path") && len > 0) {
+            const start = line.from + offset;
+            ranges.push(
+              Decoration.mark({
+                class: seg.kind === "url" ? "cm-ticklite-link" : "cm-ticklite-path",
+                attributes: {
+                  "data-link-kind": seg.kind,
+                  "data-link-target": seg.target,
+                  title: isEn() ? `${seg.target} (Ctrl+Click or click ↗)` : `${seg.target} (Ctrl+Click или нажмите ↗)`,
+                },
+              }).range(start, start + len),
+            );
+            ranges.push(
+              Decoration.widget({
+                widget: new OpenLinkBtnWidget(seg.kind, seg.target),
+                side: 1,
+              }).range(start + len),
+            );
+          }
+          offset += len;
+        }
+        if (line.to >= to) break;
+        pos = line.to + 1;
+      }
+    }
+    return Decoration.set(ranges, true);
+  }
+
+  const linkHighlighterPlugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(edView: EditorView) {
+        this.decorations = buildLinkDecorations(edView);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = buildLinkDecorations(update.view);
+        }
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+
+  function toLocalInput(iso: string | null): string {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatReminderLabel(trig: string): string {
+    const clean = trig.replace(/^TRIGGER:/, "");
+    if (clean === "PT0S") return t("onTime");
+    if (clean === "PT9H") return isEn() ? "At 09:00" : "В 09:00";
+    const mMin = clean.match(/^-PT(\d+)M$/);
+    if (mMin) return isEn() ? `${mMin[1]}m before` : `За ${mMin[1]} мин`;
+    const mHour = clean.match(/^-PT(\d+)H$/);
+    if (mHour) return isEn() ? `${mHour[1]}h before` : `За ${mHour[1]} ч`;
+    const mDay = clean.match(/^-P(\d+)D$/);
+    if (mDay) {
+      const n = Number(mDay[1]);
+      if (isEn()) return n === 1 ? "1 day before" : `${n} days before`;
+      if (n === 1) return "За 1 день";
+      if (n >= 2 && n <= 4) return `За ${n} дня`;
+      return `За ${n} дней`;
+    }
+    return clean;
+  }
+
+  function computeTriggerFireDate(trig: string): Date | null {
+    const dueRaw = dueDraft ? new Date(dueDraft).toISOString() : store.selectedDetail?.due_at;
+    if (!dueRaw) return null;
+    const dueMs = Date.parse(dueRaw);
+    if (Number.isNaN(dueMs)) return null;
+    const clean = trig.trim().replace(/^TRIGGER:/, "");
+    if (clean === "PT0S") return new Date(dueMs);
+    const neg = clean.startsWith("-");
+    const body = neg ? clean.slice(1) : clean;
+    const m = body.match(/^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+    if (!m) return null;
+    const secs =
+      Number(m[1] || 0) * 604_800 +
+      Number(m[2] || 0) * 86_400 +
+      Number(m[3] || 0) * 3_600 +
+      Number(m[4] || 0) * 60 +
+      Number(m[5] || 0);
+    return new Date(dueMs + (neg ? -secs : secs) * 1000);
+  }
+
+  function isReminderInPast(trig: string): boolean {
+    const fire = computeTriggerFireDate(trig);
+    return fire !== null && fire.getTime() < Date.now() - 30_000;
+  }
+
+  function addCustomReminder() {
+    const val = Math.max(1, Math.min(999, Math.round(Number(customRemNum) || 10)));
+    const trig = customRemUnit === "D" ? `TRIGGER:-P${val}D` : `TRIGGER:-PT${val}${customRemUnit}`;
+    addReminderTrigger(trig);
+  }
+
+  function hasUsefulNlp(p: ParsedQuickAdd | null): boolean {
+    if (!p) return false;
+    return Boolean(
+      (store.appPrefs.smart_recognition.parse_date && (p.due_at || p.repeat_rrule)) ||
+        (store.appPrefs.smart_recognition.parse_tags && p.tags.length > 0) ||
+        p.priority !== "none",
+    );
+  }
+
+  function handleTitleInput() {
+    autoResizeTitle();
+    scheduleSave(["title"]);
+    titleNlpDismissed = false;
+    clearTimeout(titleNlpTimer);
+    const recog = store.appPrefs.smart_recognition;
+    if (!recog.parse_date && !recog.parse_tags) {
+      titleNlpPreview = null;
+      return;
+    }
+    const raw = titleDraft.trim();
+    if (!raw) {
+      titleNlpPreview = null;
+      return;
+    }
+    titleNlpTimer = setTimeout(async () => {
+      try {
+        const parsed = await api.previewQuickAdd(raw);
+        titleNlpPreview = hasUsefulNlp(parsed) ? parsed : null;
+      } catch {
+        titleNlpPreview = null;
+      }
+    }, 240);
+  }
+
+  async function applyTitleNlp() {
+    const det = store.selectedDetail;
+    const p = titleNlpPreview;
+    if (!det || !p) return;
+    clearTimeout(saveTimer);
+    const recog = store.appPrefs.smart_recognition;
+    let nextTitle = titleDraft.trim();
+    if (recog.parse_date && recog.strip_date_text && p.matched_text) {
+      nextTitle = nextTitle.replace(p.matched_text, "").replace(/\s{2,}/g, " ").trim();
+    }
+    if (recog.parse_tags && recog.strip_tag_text && p.tags.length > 0) {
+      for (const tg of p.tags) {
+        nextTitle = nextTitle.replace(new RegExp(`#${tg}\\b`, "gi"), "").trim();
+      }
+    }
+    if (!nextTitle) nextTitle = p.clean_title || det.title;
+    titleDraft = nextTitle;
+
+    let nextTags = [...det.tags];
+    if (recog.parse_tags && p.tags.length > 0) {
+      for (const tg of p.tags) {
+        if (!nextTags.some((x) => x.toLowerCase() === tg.toLowerCase())) {
+          nextTags.push(tg);
+        }
+      }
+    }
+    const nextDue = recog.parse_date && p.due_at ? p.due_at : parseLocalDraftToIso(dueDraft, allDayDraft) ?? det.due_at;
+    const nextAllDay = recog.parse_date && p.due_at ? p.all_day : allDayDraft;
+    const nextPrio = p.priority !== "none" ? p.priority : priorityDraft;
+    const nextRepeat = recog.parse_date && p.repeat_rrule ? p.repeat_rrule : repeatDraft;
+    if (nextDue) {
+      dueDraft = toLocalInput(nextDue);
+      if (startDraft && Date.parse(nextDue) - Date.parse(startDraft) > 12 * 3_600_000) {
+        startDraft = dueDraft;
+      }
+    }
+    allDayDraft = Boolean(nextAllDay);
+    repeatDraft = nextRepeat ?? null;
+    priorityDraft = nextPrio;
+    titleNlpPreview = null;
+
+    const base = store.selectedDetail ?? det;
+    store.markLocalMutation();
+    const updated = await api.upsertItem({
+      uid: base.uid,
+      kind: base.kind,
+      title: nextTitle,
+      desc: base.desc,
+      content: dirtyFields.has("content") ? contentDraft : (base.content ?? ""),
+      list_uid: base.list_uid,
+      section_uid: base.section_uid,
+      parent_uid: base.parent_uid,
+      priority: nextPrio,
+      pinned: base.pinned,
+      tags: nextTags,
+      start_at: parseLocalDraftToIso(startDraft, Boolean(nextAllDay)) ?? nextDue,
+      due_at: nextDue,
+      all_day: Boolean(nextAllDay),
+      timezone: timezoneDraft.trim() || null,
+      repeat_rrule: nextRepeat,
+      reminders: [...remindersDraft],
+    });
+    dirtyFields.clear();
+    dirtyUid = null;
+    saveErrorMsg = null;
+    saveStatus = "idle";
+    lastLoadedUpdatedAt = updated.updated_at ?? "";
+    lastBaseDetail = updated;
+    store.selectedDetail = updated;
+    await store.refreshAfterMutation(det.uid);
+    store.showToast(isEn() ? "Date/tags from title applied" : "Дата/метки из заголовка применены");
+  }
+
+  function createEditorState(initialText: string) {
+    return EditorState.create({
+      doc: initialText,
+      extensions: [
+        basicSetup,
+        markdown(),
+        ...precisionEditorExtensions,
+        EditorView.lineWrapping,
+        linkHighlighterPlugin,
+        EditorView.domEventHandlers({
+          mousedown: (event) => {
+            if (!(event.ctrlKey || event.metaKey)) return false;
+            const el = (event.target as Element | null)?.closest("[data-link-target]");
+            if (!el) return false;
+            const kind = el.getAttribute("data-link-kind") === "path" ? "path" : "url";
+            const target = el.getAttribute("data-link-target") ?? "";
+            if (!target) return false;
+            event.preventDefault();
+            void handleOpenLink(kind, target);
+            return true;
+          },
+        }),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged && store.selectedDetail) {
+            const text = u.state.doc.toString();
+            contentDraft = text;
+            scheduleSave(["content"]);
+          }
+        }),
+      ],
+    });
+  }
+
+  function mountEditor(initialText: string) {
+    if (!editorHost) return;
+    if (view && view.dom.parentElement === editorHost) {
+      if (view.state.doc.toString() !== initialText) {
+        view.setState(createEditorState(initialText));
+      }
+      return;
+    }
+    if (view) {
+      view.destroy();
+      view = undefined;
+    }
+    view = new EditorView({ state: createEditorState(initialText), parent: editorHost });
+  }
+
+  async function toggleViewMode() {
+    const next = viewMode === "edit" ? "read" : "edit";
+    await store.saveAppPrefs({ detail_view_mode: next });
+    if (next === "edit") {
+      await tick();
+      mountEditor(contentDraft);
+      view?.focus();
+    }
+  }
+
+  function toggleNotesCollapsed() {
+    notesCollapsed = !notesCollapsed;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ticklite_notes_collapsed", notesCollapsed ? "1" : "0");
+    }
+  }
+
+  function startNotesResize(e: PointerEvent) {
+    e.preventDefault();
+    resizingNotes = true;
+    resizeStartY = e.clientY;
+    resizeStartH = notesHeight;
+  }
+
+  function onWindowPointerMove(e: PointerEvent) {
+    if (!resizingNotes) return;
+    notesHeight = Math.max(90, Math.min(640, resizeStartH + (e.clientY - resizeStartY)));
+  }
+
+  function onWindowPointerUp() {
+    if (!resizingNotes) return;
+    resizingNotes = false;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ticklite_notes_h", String(Math.round(notesHeight)));
+    }
+  }
+
+  function handleReadViewClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const chk = target.closest("input.md-task-chk[data-md-line]") as HTMLInputElement | null;
+    if (chk) {
+      const idx = Number(chk.getAttribute("data-md-line"));
+      if (!Number.isNaN(idx)) {
+        const nextMd = toggleCheckboxOnLine(contentDraft, idx);
+        contentDraft = nextMd;
+        if (view) {
+          view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: nextMd } });
+        }
+        scheduleSave(["content"]);
+      }
+      return;
+    }
+    const anchor = target.closest("a[data-link-target]") as HTMLAnchorElement | null;
+    if (anchor) {
+      e.preventDefault();
+      const kind = anchor.getAttribute("data-link-kind") === "path" ? "path" : "url";
+      const linkTarget = anchor.getAttribute("data-link-target") ?? "";
+      if (linkTarget) void handleOpenLink(kind, linkTarget);
+    }
+  }
+
+  function handleReadViewDblClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input, a, button")) return;
+    if (viewMode === "read") {
+      void toggleViewMode();
+    }
+  }
+
+  async function toggleActivity() {
+    activityOpen = !activityOpen;
+    const det = store.selectedDetail;
+    if (activityOpen && det) {
+      try {
+        activityList = await api.listItemActivity(det.uid, 30);
+      } catch {
+        activityList = [];
+      }
+    }
+  }
+
+  $effect(() => {
+    const det = store.selectedDetail;
+    const nextUpd = det?.updated_at ?? "";
+    if (det && (det.uid !== lastLoadedUid || nextUpd !== lastLoadedUpdatedAt)) {
+      const uidChanged = det.uid !== lastLoadedUid;
+      if (uidChanged && dirtyFields.size > 0 && lastBaseDetail && dirtyUid === lastBaseDetail.uid) {
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+        void flushDetachedSnapshot(lastBaseDetail, new Set(dirtyFields), snapshotDrafts());
+        dirtyFields.clear();
+        dirtyUid = null;
+        saveErrorMsg = null;
+        saveStatus = "idle";
+      }
+      lastLoadedUid = det.uid;
+      lastLoadedUpdatedAt = nextUpd;
+      lastBaseDetail = det;
+
+      if (uidChanged || (!dirtyFields.has("title") && document.activeElement !== titleInputEl)) {
+        titleDraft = det.title;
+        void tick().then(autoResizeTitle);
+      }
+      if (uidChanged || !dirtyFields.has("priority")) priorityDraft = det.priority;
+      if (uidChanged || !dirtyFields.has("start_at")) startDraft = toLocalInput(det.start_at);
+      if (uidChanged || !dirtyFields.has("due_at")) dueDraft = toLocalInput(det.due_at);
+      if (uidChanged || !dirtyFields.has("all_day")) allDayDraft = Boolean(det.all_day);
+      if (uidChanged || !dirtyFields.has("timezone")) timezoneDraft = det.timezone ?? "";
+      if (uidChanged || !dirtyFields.has("reminders")) remindersDraft = [...(det.reminders ?? [])];
+      if (uidChanged || !dirtyFields.has("repeat_rrule")) repeatDraft = det.repeat_rrule ?? null;
+      const nextBody = det.content ?? det.desc ?? "";
+      if (uidChanged) {
+        chkRemEditId = null;
+        remPickerOpen = false;
+        recPickerOpen = false;
+        titleNlpPreview = null;
+        titleNlpDismissed = false;
+        saveErrorMsg = null;
+        saveStatus = "idle";
+        activityList = [];
+        contentDraft = nextBody;
+        mountEditor(nextBody);
+      } else if (!dirtyFields.has("content") && view && !view.hasFocus) {
+        contentDraft = nextBody;
+        mountEditor(nextBody);
+      }
+      if (activityOpen) {
+        api.listItemActivity(det.uid, 30).then((a) => (activityList = a)).catch(() => {});
+      }
+      for (const att of det.attachments ?? []) {
+        const key = `${det.uid}:${att.id}`;
+        if (!previewLoaded.has(key) && isImageAttachment(att.file_type, att.file_name)) {
+          previewLoaded.set(key, att.id);
+          while (previewLoaded.size > PREVIEW_CACHE_MAX) {
+            const oldest = previewLoaded.entries().next().value as [string, string] | undefined;
+            if (!oldest) break;
+            previewLoaded.delete(oldest[0]);
+            if (oldest[1] in previewUrls) {
+              const nextUrls = { ...previewUrls };
+              delete nextUrls[oldest[1]];
+              previewUrls = nextUrls;
+            }
+          }
+          void api.getAttachmentPreview(det.uid, att.id).then((url) => {
+            if (url && previewLoaded.has(key)) previewUrls = { ...previewUrls, [att.id]: url };
+          }).catch(() => {
+            previewLoaded.delete(key);
+          });
+        }
+      }
+    } else if (!det && view) {
+      if (dirtyFields.size > 0 && lastBaseDetail && dirtyUid === lastBaseDetail.uid) {
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+        void flushDetachedSnapshot(lastBaseDetail, new Set(dirtyFields), snapshotDrafts());
+        dirtyFields.clear();
+        dirtyUid = null;
+      }
+      lastLoadedUid = "";
+      lastLoadedUpdatedAt = "";
+      lastBaseDetail = null;
+      saveErrorMsg = null;
+      saveStatus = "idle";
+      activityList = [];
+      contentDraft = "";
+      view.destroy();
+      view = undefined;
+    }
+  });
+
+  $effect(() => {
+    if (!headerMoreOpen) return;
+    return store.pushBackHandler(() => {
+      if (!headerMoreOpen) return false;
+      headerMoreOpen = false;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!linkParentOpen) return;
+    return store.pushBackHandler(() => {
+      if (!linkParentOpen) return false;
+      linkParentOpen = false;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!prioMenuOpen) return;
+    return store.pushBackHandler(() => {
+      if (!prioMenuOpen) return false;
+      prioMenuOpen = false;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!remPickerOpen) return;
+    return store.pushBackHandler(() => {
+      if (!remPickerOpen) return false;
+      remPickerOpen = false;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!recPickerOpen) return;
+    return store.pushBackHandler(() => {
+      if (!recPickerOpen) return false;
+      recPickerOpen = false;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!metaPicker) return;
+    return store.pushBackHandler(() => {
+      if (!metaPicker) return false;
+      metaPicker = null;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    const host = editorHost;
+    void sectionOrder;
+    if (!host || !store.selectedDetail) return;
+    if (!view || view.dom.parentElement !== host) {
+      mountEditor(contentDraft || store.selectedDetail.content || store.selectedDetail.desc || "");
+    }
+  });
+
+  function durationLabel(): string | null {
+    if (!startDraft || !dueDraft) return null;
+    const s = Date.parse(startDraft);
+    const e = Date.parse(dueDraft);
+    if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return null;
+    const mins = Math.round((e - s) / 60_000);
+    const ms = isEn() ? "m" : "м";
+    const hs = isEn() ? "h" : "ч";
+    if (mins < 60) return `${mins}${ms}`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${h}${hs} ${m}${ms}` : `${h}${hs}`;
+  }
+
+  function addReminderTrigger(trig: string) {
+    if (isReminderInPast(trig)) {
+      const fire = computeTriggerFireDate(trig);
+      const when = fire ? fire.toLocaleString(localeCode(), { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+      store.showToast(
+        isEn()
+          ? (when ? `Cannot set reminder in the past (${when})` : "Cannot set reminder in the past")
+          : (when ? `Нельзя поставить напоминание в прошлом (${when})` : "Нельзя поставить напоминание в прошлом"),
+      );
+      return;
+    }
+    remPickerOpen = false;
+    if (remindersDraft.includes(trig)) return;
+    remindersDraft = [...remindersDraft, trig];
+    scheduleSave(["reminders"]);
+  }
+
+  function removeReminderTrigger(trig: string) {
+    remindersDraft = remindersDraft.filter((r) => r !== trig);
+    scheduleSave(["reminders"]);
+  }
+
+  async function saveChecklistReminder(chkId: string) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    const iso = chkRemDraft ? new Date(chkRemDraft).toISOString() : null;
+    chkRemEditId = null;
+    store.selectedDetail = await api.setChecklistReminder(det.uid, chkId, iso);
+    activityList = await api.listItemActivity(det.uid, 30);
+    store.showToast(isEn() ? (iso ? "Checklist reminder set" : "Reminder removed") : (iso ? "Напоминание чек-листа установлено" : "Напоминание снято"));
+  }
+
+  async function openAtt(attId: string) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    try {
+      await api.openAttachment(det.uid, attId);
+    } catch (e) {
+      store.showToast(`${e}`);
+    }
+  }
+
+  function snapshotDrafts(): DraftSnapshot {
+    return {
+      title: titleDraft,
+      content: view?.state.doc.toString() ?? contentDraft,
+      priority: priorityDraft,
+      startDraft,
+      dueDraft,
+      allDayDraft,
+      timezone: timezoneDraft,
+      repeatDraft,
+      reminders: [...remindersDraft],
+    };
+  }
+
+  function buildPayloadFromDrafts(
+    base: ItemDetailDto,
+    fields: Set<DirtyField>,
+    drafts: DraftSnapshot,
+  ): Parameters<typeof api.upsertItem>[0] {
+    const effectiveAllDay = fields.has("all_day") ? drafts.allDayDraft : base.all_day;
+    return {
+      uid: base.uid,
+      kind: base.kind,
+      title: fields.has("title") ? drafts.title.trim() || base.title : base.title,
+      desc: base.desc,
+      content: fields.has("content") ? drafts.content : (base.content ?? ""),
+      list_uid: base.list_uid,
+      section_uid: base.section_uid,
+      parent_uid: base.parent_uid,
+      priority: fields.has("priority") ? drafts.priority : base.priority,
+      pinned: base.pinned,
+      tags: base.tags,
+      start_at: fields.has("start_at") ? parseLocalDraftToIso(drafts.startDraft, effectiveAllDay) : base.start_at,
+      due_at: fields.has("due_at") ? parseLocalDraftToIso(drafts.dueDraft, effectiveAllDay) : base.due_at,
+      all_day: effectiveAllDay,
+      timezone: fields.has("timezone") ? drafts.timezone.trim() || null : base.timezone,
+      repeat_rrule: fields.has("repeat_rrule") ? drafts.repeatDraft : base.repeat_rrule,
+      reminders: fields.has("reminders") ? [...drafts.reminders] : [...(base.reminders ?? [])],
+    };
+  }
+
+  async function flushDetachedSnapshot(
+    base: ItemDetailDto,
+    fields: Set<DirtyField>,
+    drafts: DraftSnapshot,
+  ) {
+    try {
+      const payload = buildPayloadFromDrafts(base, fields, drafts);
+      const contentOnly = fields.size === 1 && fields.has("content");
+      store.markLocalMutation();
+      await api.upsertItem(payload);
+      store.invalidateCache();
+      if (!contentOnly) {
+        await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+      }
+      store.scheduleAutoSync();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.showToast(isEn() ? `Save failed for "${base.title}": ${msg}` : `Ошибка сохранения «${base.title}»: ${msg}`);
+    }
+  }
+
+  async function flushPendingSave() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    if (dirtyFields.size === 0 || !dirtyUid) return;
+    if (savingInFlight) {
+      pendingFlushAgain = true;
+      return;
+    }
+    const base = store.selectedDetail?.uid === dirtyUid ? store.selectedDetail : lastBaseDetail?.uid === dirtyUid ? lastBaseDetail : null;
+    if (!base) return;
+    const sentFields = new Set(dirtyFields);
+    const sentGen = editGen;
+    const payload = buildPayloadFromDrafts(base, sentFields, snapshotDrafts());
+    const contentOnly = sentFields.size === 1 && sentFields.has("content");
+    savingInFlight = true;
+    saveStatus = "saving";
+    try {
+      store.markLocalMutation();
+      const updated = await api.upsertItem(payload);
+      lastBaseDetail = updated;
+      if (sentGen === editGen && dirtyUid === updated.uid) {
+        dirtyFields.clear();
+        dirtyUid = null;
+        saveErrorMsg = null;
+        saveStatus = "idle";
+      } else if (dirtyUid === updated.uid) {
+        pendingFlushAgain = true;
+      }
+      if (store.selectedDetail?.uid === updated.uid) {
+        lastLoadedUpdatedAt = updated.updated_at ?? "";
+        if (sentGen === editGen) {
+          store.selectedDetail = updated;
+        }
+        if (activityOpen) {
+          activityList = await api.listItemActivity(updated.uid, 30);
+        }
+      }
+      store.invalidateCache();
+      if (!contentOnly) {
+        await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+      }
+      store.scheduleAutoSync();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      saveErrorMsg = msg;
+      saveStatus = "error";
+    } finally {
+      savingInFlight = false;
+      if (pendingFlushAgain && dirtyFields.size > 0 && dirtyUid && !saveErrorMsg) {
+        pendingFlushAgain = false;
+        void flushPendingSave();
+      }
+    }
+  }
+
+  function scheduleSave(fields: DirtyField[] = ["content"]) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    if (dirtyUid && dirtyUid !== det.uid && dirtyFields.size > 0 && lastBaseDetail?.uid === dirtyUid) {
+      void flushDetachedSnapshot(lastBaseDetail, new Set(dirtyFields), snapshotDrafts());
+      dirtyFields.clear();
+    }
+    dirtyUid = det.uid;
+    lastBaseDetail = det;
+    for (const f of fields) dirtyFields.add(f);
+    editGen += 1;
+    saveErrorMsg = null;
+    if (saveStatus === "error") saveStatus = "idle";
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      void flushPendingSave();
+    }, 350);
+  }
+
+  async function addCheck(e: Event) {
+    e.preventDefault();
+    const det = store.selectedDetail;
+    const t = newCheckTitle.trim();
+    if (!det || !t) return;
+    newCheckTitle = "";
+    store.markLocalMutation();
+    store.selectedDetail = await api.addChecklistItem(det.uid, t);
+    store.invalidateCache();
+    await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+    store.scheduleAutoSync();
+  }
+
+  async function addSubtask(e: Event) {
+    e.preventDefault();
+    const det = store.selectedDetail;
+    const t = newSubTitle.trim();
+    if (!det || !t) return;
+    newSubTitle = "";
+    await api.createSubtask(det.uid, t);
+    await store.refreshAfterMutation(det.uid);
+  }
+
+  async function attachFile() {
+    const det = store.selectedDetail;
+    if (!det || !isTauriRuntime()) {
+      store.showToast(isEn() ? "File picker is available in the TickLite app" : "Выбор вложений доступен в приложении TickLite");
+      return;
+    }
+    const picked = await openDialog({ multiple: false });
+    if (typeof picked === "string" && picked) {
+      store.selectedDetail = await api.attachFileToItem(det.uid, picked);
+      store.showToast(isEn() ? "File attached" : "Файл прикреплён");
+    }
+  }
+
+  async function exportCurrentMd(copyOnly = false) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    headerMoreOpen = false;
+    footerMenuOpen = false;
+    try {
+      if (copyOnly || !isTauriRuntime()) {
+        const md = await api.exportItemMarkdown(det.uid);
+        await navigator.clipboard?.writeText(md);
+        store.showToast(isEn() ? "Task Markdown copied" : "Markdown задачи скопирован");
+      } else {
+        const safe = det.title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 48) || "task";
+        const defDir = store.appPrefs.obsidian?.default_md_export_dir?.trim();
+        let targetPath: string | null = null;
+        if (defDir) {
+          targetPath = `${defDir.replace(/[\\/]+$/, "")}\\${safe}.md`;
+        } else {
+          targetPath = await saveDialog({
+            defaultPath: `${safe}.md`,
+            filters: [{ name: "Markdown", extensions: ["md"] }],
+          });
+        }
+        if (!targetPath) return;
+        await api.exportItemMarkdown(det.uid, targetPath);
+        store.showToast(isEn() ? `Saved to ${targetPath}` : `Сохранено в ${targetPath}`);
+      }
+    } catch (e) {
+      store.showToast(isEn() ? `Markdown export error: ${e}` : `Ошибка экспорта MD: ${e}`);
+    }
+  }
+
+  function overdueBadge(iso: string | null, allDay: boolean, status?: string): { text: string; overdue: boolean } | null {
+    if (!iso) return null;
+    const res = formatDueBadgeText(iso, allDay, store.appPrefs.date_time, status);
+    return res.text ? { ...res, overdue: isTaskOverdue(iso, allDay, status) } : null;
+  }
+
+  onDestroy(() => {
+    clearTimeout(saveTimer);
+    clearTimeout(titleNlpTimer);
+    if (dirtyFields.size > 0 && lastBaseDetail && dirtyUid === lastBaseDetail.uid) {
+      void flushDetachedSnapshot(lastBaseDetail, new Set(dirtyFields), snapshotDrafts());
+      dirtyFields.clear();
+      dirtyUid = null;
+    }
+    view?.destroy();
+  });
+</script>
+
+<svelte:window
+  onpointermove={onWindowPointerMove}
+  onpointerup={onWindowPointerUp}
+  onkeydown={(e) => {
+    if (e.key === "Escape" && compactOverlay && onCloseOverlay) {
+      onCloseOverlay();
+      return;
+    }
+    if (e.altKey && e.key === "ArrowLeft") {
+      const pUid = immediateParentUid();
+      if (pUid) {
+        e.preventDefault();
+        navigateToItem(pUid);
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e" && store.selectedDetail) {
+      e.preventDefault();
+      void toggleViewMode();
+    }
+  }}
+/>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<section
+  class="detail-pane"
+  class:standalone
+  class:fullscreen={isFullscreen}
+  class:compact-overlay={compactOverlay}
+  class:dialog-mode={compactOverlay && dialogMode}
+  class:has-mobile-toolbar={toolbarOpen && viewMode === "edit" && !platform.caps.is_desktop}
+  class:drag-att={dragOverAtt}
+  style={compactOverlay && dialogMode && sheetDragOffset > 0 ? `transform: translateY(${sheetDragOffset}px);` : undefined}
+  onpaste={(e) => void handleDetailPaste(e)}
+  ondragover={(e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      dragOverAtt = true;
+    }
+  }}
+  ondragleave={() => (dragOverAtt = false)}
+  ondrop={(e) => void handleDetailDrop(e)}
+>
+  {#if store.selectedDetail}
+    {@const det = store.selectedDetail}
+    {@const due = overdueBadge(det.due_at, det.all_day, det.status)}
+    {@const pm = prioMeta(priorityDraft)}
+
+    {#snippet itemActionsMenuContent(fromFooter: boolean)}
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          setTimeout(() => {
+            subtaskInputEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            subtaskInputEl?.focus();
+          }, 40);
+        }}
+      >
+        <Icon name="subtask" size={14} />
+        <span>{isEn() ? "Add subtask" : "Добавить подзадачу"}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          linkParentQuery = "";
+          linkParentOpen = true;
+        }}
+      >
+        <Icon name="link" size={14} />
+        <span>{isEn() ? (det.parent_uid ? "Change / unlink parent" : "Link parent task") : (det.parent_uid ? "Изменить / отвязать родителя" : "Связать родительскую задачу")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          await api.toggleItemPin(det.uid);
+          await store.refreshAfterMutation(det.uid);
+        }}
+      >
+        <Icon name="pin" size={14} color={det.pinned ? "var(--accent)" : "currentColor"} />
+        <span>{det.pinned ? t("unpin") : t("pin")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          await api.setItemStatus(det.uid, det.status === "cancelled" ? "open" : "cancelled");
+          await store.refreshAfterMutation(det.uid);
+          store.showToast(det.status === "cancelled" ? (isEn() ? "Reopened task" : "Статус возвращён в открытые") : (isEn() ? "Marked: Won't Do" : "Помечено: Не буду делать"));
+        }}
+      >
+        <Icon name="ban" size={14} color={det.status === "cancelled" ? "var(--accent)" : "currentColor"} />
+        <span>{isEn() ? (det.status === "cancelled" ? "Reopen" : "Won't do") : (det.status === "cancelled" ? "Вернуть в работу" : "Не буду делать")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={(e) => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          metaPicker = { mode: "tag", x: e.clientX, y: Math.max(60, fromFooter ? e.clientY - 220 : e.clientY) };
+        }}
+      >
+        <Icon name="tag" size={14} />
+        <span>{t("tags")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          void attachFile();
+        }}
+      >
+        <Icon name="paperclip" size={14} />
+        <span>{isEn() ? (platform.caps.is_mobile ? "Attach file" : "Attach file (or Ctrl+V)") : (platform.caps.is_mobile ? "Прикрепить файл" : "Прикрепить файл (или Ctrl+V)")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          void handleHeaderPomoClick();
+        }}
+      >
+        <Icon name="pomodoro" size={14} color="var(--accent)" />
+        <span>{isEn() ? (isPomoLinkedHere && isFocusActive ? "Pause / resume focus" : "Focus (Pomo)") : (isPomoLinkedHere && isFocusActive ? "Пауза / продолжить фокус" : "Сфокусироваться (Pomo)")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          void toggleActivity();
+        }}
+      >
+        <Icon name="clock" size={14} />
+        <span>{isEn() ? (activityOpen ? "Hide activity" : "Task activity") : (activityOpen ? "Скрыть активность" : "Активность в задаче")}</span>
+      </button>
+      <div class="hdr-sep"></div>
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          await api.createTemplateFromItem(det.uid);
+          await store.refreshTemplates();
+          store.showToast(isEn() ? "Task template saved" : "Шаблон задачи сохранён");
+        }}
+      >
+        <Icon name="file-text" size={14} />
+        <span>{t("saveAsTemplate")}</span>
+      </button>
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          const dup = await api.duplicateItem(det.uid);
+          await store.refreshAfterMutation(dup?.uid);
+          store.showToast(isEn() ? "Task duplicated" : "Создана копия задачи");
+        }}
+      >
+        <Icon name="copy" size={14} />
+        <span>{t("duplicate")}</span>
+      </button>
+      <button type="button" onclick={() => void shareCloudMd()}>
+        <Icon name="cloud" size={14} color="var(--accent)" />
+        <span>{isEn() ? "Copy cloud MD link" : "Копировать облачную MD-ссылку"}</span>
+      </button>
+      <button type="button" onclick={() => void exportCurrentMd(true)}>
+        <Icon name="copy" size={14} />
+        <span>{isEn() ? "Copy as Markdown" : "Копировать как Markdown"}</span>
+      </button>
+      {#if !standalone && platform.caps.multi_window}
+        <button
+          type="button"
+          onclick={() => {
+            headerMoreOpen = false;
+            footerMenuOpen = false;
+            api.openPopoutWindow("item", det.uid, det.title, false);
+          }}
+        >
+          <Icon name="external-link" size={14} />
+          <span>{isEn() ? "Open as floating note" : "Открыть как заметку на экране"}</span>
+        </button>
+      {/if}
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          await api.convertItemKind(det.uid, det.kind === "note" ? "task" : "note");
+          await store.refreshAfterMutation(det.uid);
+        }}
+      >
+        <Icon name="note" size={14} />
+        <span>{isEn() ? (det.kind === "note" ? "Convert to task" : "Convert to note") : (det.kind === "note" ? "Преобразовать в задачу" : "Преобразовать в заметку")}</span>
+      </button>
+      {#if platform.caps.local_obsidian_fs}
+        <button type="button" onclick={() => void saveToObsidianVault()}>
+          <Icon name="book-open" size={14} color="var(--accent)" />
+          <span>{isEn() ? "Save to Obsidian Vault" : "Сохранить в Obsidian Vault"}</span>
+        </button>
+      {/if}
+      <button type="button" onclick={() => void exportCurrentMd(false)}>
+        <Icon name="download" size={14} />
+        <span>{isEn() ? "Save as Markdown (.md)..." : "Сохранить в Markdown (.md)..."}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          void toggleViewMode();
+        }}
+      >
+        <Icon name={viewMode === "read" ? "edit" : "book"} size={14} />
+        <span>{isEn() ? (viewMode === "read" ? "Edit text" : (platform.caps.is_mobile ? "Read mode" : "Read mode (Ctrl+E)")) : (viewMode === "read" ? "Редактировать текст" : (platform.caps.is_mobile ? "Режим чтения" : "Режим чтения (Ctrl+E)"))}</span>
+      </button>
+      {#if !platform.caps.is_mobile}
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          setTimeout(() => window.print(), 60);
+        }}
+      >
+        <Icon name="file-text" size={14} />
+        <span>{isEn() ? "Print" : "Печать"}</span>
+      </button>
+      {/if}
+      <button
+        type="button"
+        onclick={async () => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          await api.setEntityAiProtected("item", det.uid, !det.ai_protected);
+          await store.refreshAfterMutation(det.uid);
+          store.showToast(isEn() ? (det.ai_protected ? "AI shield removed" : "Protected by AI shield") : (det.ai_protected ? "Щит AI снят" : "Защищено щитом AI"));
+        }}
+      >
+        <Icon name="shield" size={14} color={det.ai_protected ? "var(--accent)" : "currentColor"} />
+        <span>{isEn() ? (det.ai_protected ? "Remove AI shield" : "Protect from AI") : (det.ai_protected ? "Снять щит AI" : "Защитить от ИИ")}</span>
+      </button>
+      <div class="hdr-sep"></div>
+      <button
+        type="button"
+        class="danger-row"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
+          void store.moveToTrash(det.uid);
+        }}
+      >
+        <Icon name="trash" size={14} color="var(--danger)" />
+        <span>{t("deleteToTrash")}</span>
+      </button>
+    {/snippet}
+
+    {#if compactOverlay && dialogMode}
+      <div
+        class="detail-dialog-handle"
+        role="presentation"
+        ontouchstart={onDialogHandleTouchStart}
+        ontouchmove={onDialogHandleTouchMove}
+        ontouchend={onDialogHandleTouchEnd}
+        ontouchcancel={onDialogHandleTouchEnd}
+      >
+        <span></span>
+      </div>
+    {/if}
+
+    <div class="detail-top compact-header" class:with-wc={isTauriRuntime() && platform.caps.is_desktop && !standalone && !hideWcTop && (!store.aiPanelOpen || compactOverlay)} data-tauri-drag-region>
+      {#if !standalone || compactOverlay}
+        <button
+          type="button"
+          class="hdr-btn hdr-close"
+          onclick={() => (compactOverlay && onCloseOverlay ? onCloseOverlay() : store.closeDetail())}
+          aria-label={t("back")}
+          title={compactOverlay ? t("back") : t("close")}
+        >
+          {#if compactOverlay}
+            <Icon name="chevron-left" size={20} />
+          {:else}
+            <Icon name="close" size={14} />
+          {/if}
+        </button>
+      {/if}
+      {#if !standalone && !compactOverlay && onToggleExpand}
+        <button
+          type="button"
+          class="hdr-btn"
+          class:active={isExpanded}
+          onclick={onToggleExpand}
+          title={isExpanded ? (isEn() ? "Show task list" : "Вернуть список задач") : (isEn() ? "Expand full width" : "Развернуть на всю ширину")}
+        >
+          <Icon name={isExpanded ? "minimize" : "maximize"} size={13} />
+        </button>
+      {/if}
+
+      {#if immediateParentUid()}
+        {@const parentUid = immediateParentUid()!}
+        <button
+          type="button"
+          class="hdr-btn hdr-parent-btn"
+          onclick={() => navigateToItem(parentUid)}
+          title={isEn() ? "Go to parent task (Alt+←)" : "К родительской задаче (Alt+←)"}
+        >
+          <Icon name="chevron-left" size={13} />
+          <span class="hdr-parent-lbl">{isEn() ? "Parent" : "Родитель"}</span>
+        </button>
+      {/if}
+
+      {#if det.kind !== "note"}
+        <button
+          type="button"
+          class="hdr-chk"
+          class:checked={det.status === "completed"}
+          style="border-color: {det.status === 'completed' ? 'var(--chk-done-border)' : pm.color};"
+          onclick={() => {
+            checklistPromptUid = null;
+            void store.toggleComplete(det.uid);
+          }}
+          title={det.status === "completed" ? (isEn() ? "Reopen task" : "Вернуть в открытые") : (isEn() ? "Complete task (Ctrl+M)" : "Завершить задачу (Ctrl+M)")}
+        >
+          {#if det.status === "completed"}
+            <Icon name="check" size={11} strokeWidth={2.5} color="var(--accent-text)" />
+          {:else if det.status === "cancelled"}
+            <Icon name="ban" size={11} />
+          {/if}
+        </button>
+      {/if}
+
+      {#if due}
+        <span class="due-pill icon-inline tabular" class:overdue={due.overdue} title={isEn() ? "Due date" : "Срок выполнения"}>
+          <Icon name="calendar" size={12} />
+          <span class="truncate">{due.text}</span>
+        </span>
+      {/if}
+
+      <div class="top-right" role="presentation" onclick={(e) => e.stopPropagation()}>
+        <div
+          class="hdr-pop-wrap"
+          use:popoverScope={{ id: "detail-prio-pop", open: prioMenuOpen, close: () => (prioMenuOpen = false) }}
+        >
+          <button
+            type="button"
+            class="hdr-btn hdr-lg"
+            class:active={prioMenuOpen || priorityDraft !== "none"}
+            onclick={() => {
+              headerMoreOpen = false;
+              prioMenuOpen = !prioMenuOpen;
+            }}
+            title={isEn() ? `Priority: ${pm.label}` : `Приоритет: ${pm.label}`}
+          >
+            <Icon name="flag" size={17} color={pm.color} filled={pm.filled} />
+          </button>
+          {#if prioMenuOpen}
+            <div class="hdr-pop hairline-panel">
+              {#each ["high", "medium", "low", "none"] as pKey}
+                {@const m = prioMeta(pKey)}
+                <button
+                  type="button"
+                  class:selected={priorityDraft === pKey}
+                  onclick={() => {
+                    priorityDraft = pKey;
+                    prioMenuOpen = false;
+                    scheduleSave(["priority"]);
+                  }}
+                >
+                  <Icon name="flag" size={13} color={m.color} filled={m.filled} />
+                  <span>{m.label}</span>
+                  {#if priorityDraft === pKey}<Icon name="check" size={12} color="var(--accent)" />{/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        {#if store.appPrefs.enabled_modules.ai_agent}
+          <button
+            type="button"
+            class="hdr-btn hdr-ai hdr-lg"
+            onclick={() => store.openAiPanel("task", det.uid, det.title)}
+            title={isEn() ? "AI assistant for this task" : "AI-ассистент по этой задаче"}
+          >
+            <Icon name="sparkles" size={17} color="var(--accent)" />
+          </button>
+          {#if projectFolderPath && platform.caps.local_cli_ai}
+            <button
+              type="button"
+              class="hdr-btn"
+              onclick={async () => {
+                try {
+                  const msg = await api.aiLaunchTui(
+                    det.uid,
+                    isEn() ? `Help with the project for task: ${det.title}` : `Помоги с проектом задачи: ${det.title}`,
+                    projectFolderPath,
+                  );
+                  store.showToast(msg);
+                } catch (e) {
+                  store.showToast(isEn() ? `TUI error: ${e}` : `Ошибка TUI: ${e}`);
+                }
+              }}
+              title={isEn() ? `Open terminal in project folder: ${projectFolderPath}` : `Открыть терминал в папке проекта: ${projectFolderPath}`}
+            >
+              <Icon name="terminal" size={14} />
+            </button>
+          {/if}
+        {/if}
+
+        {#if isPomoLinkedHere && isFocusActive}
+          <div
+            class="hdr-pomo-group tabular"
+            class:is-running={store.focus?.running}
+            class:is-break={isFocusBreak}
+          >
+            <button
+              type="button"
+              class="hdr-pomo-sub"
+              onclick={() => void handleHeaderPomoClick()}
+              title={store.focus?.running
+                ? (isEn() ? "Pause Pomodoro" : "Поставить Помодоро на паузу")
+                : (isEn() ? "Resume Pomodoro" : "Продолжить Помодоро")}
+            >
+              {#if store.focus?.running}
+                <span class="pomo-pulse-dot"></span>
+                <Icon name="pause" size={12} color="var(--accent)" />
+              {:else}
+                <Icon name="play" size={12} color="var(--accent)" />
+              {/if}
+              <span>{isFocusBreak ? `☕ ${pomoClockStr}` : pomoClockStr}</span>
+            </button>
+            <button
+              type="button"
+              class="hdr-pomo-open"
+              onclick={openPomodoroWindowOrTab}
+              title={isEn() ? "Open Pomodoro window" : "Открыть окно Помодоро"}
+              aria-label={isEn() ? "Open Pomodoro window" : "Открыть окно Помодоро"}
+            >
+              <Icon name="external-link" size={11} color="var(--accent)" />
+            </button>
+          </div>
+        {:else}
+          <button
+            type="button"
+            class="hdr-btn hdr-pomo tabular"
+            class:active={det.focus_sessions > 0}
+            onclick={() => void handleHeaderPomoClick()}
+            title={isEn() ? "Start Pomodoro on this task" : "Запустить Помодоро на этой задаче"}
+          >
+            <Icon name="play" size={11} color="var(--accent)" />
+            <span>{det.focus_sessions > 0 ? `Pomo · ${det.focus_sessions}` : "Pomo"}</span>
+          </button>
+        {/if}
+
+        {#if isFocusActive && isFocusBreak}
+          <button
+            type="button"
+            class="hdr-btn hdr-skip-break"
+            onclick={async () => {
+              store.focus = await api.focusAction("skip_break");
+            }}
+            title={isEn() ? "Skip break and resume focus" : "Пропустить перерыв и перейти к фокусу"}
+          >
+            <Icon name="skip-forward" size={12} color="var(--accent)" />
+            <span>{isEn() ? "Skip" : "Пропустить"}</span>
+          </button>
+        {/if}
+
+        <div
+          class="hdr-pop-wrap"
+          use:popoverScope={{ id: "detail-hdr-more", open: headerMoreOpen, close: () => (headerMoreOpen = false) }}
+        >
+          <button
+            type="button"
+            class="hdr-btn"
+            class:active={headerMoreOpen}
+            onclick={() => {
+              prioMenuOpen = false;
+              headerMoreOpen = !headerMoreOpen;
+            }}
+            title={isEn() ? "Task actions" : "Действия с задачей"}
+          >
+            <Icon name="more-horizontal" size={15} />
+          </button>
+          {#if headerMoreOpen}
+            {#if compactOverlay}
+              <div class="action-sheet-scrim" role="presentation" onclick={() => (headerMoreOpen = false)}></div>
+              <div class="action-sheet hairline-panel" role="dialog" aria-label={isEn() ? "Task actions" : "Действия с задачей"}>
+                <div class="as-handle" aria-hidden="true"></div>
+                <div class="as-tile-grid">
+                  <button
+                    type="button"
+                    class="as-tile"
+                    onclick={() => {
+                      headerMoreOpen = false;
+                      void tick().then(() => subtaskInputEl?.focus());
+                    }}
+                  >
+                    <Icon name="subtask" size={20} color="var(--accent)" />
+                    <span>{isEn() ? "Subtask" : "Подзадача"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="as-tile"
+                    onclick={() => {
+                      headerMoreOpen = false;
+                      linkParentQuery = "";
+                      linkParentOpen = true;
+                    }}
+                  >
+                    <Icon name="link" size={20} />
+                    <span>{isEn() ? "Parent" : "Родитель"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="as-tile"
+                    onclick={async () => {
+                      headerMoreOpen = false;
+                      await api.toggleItemPin(det.uid);
+                      await store.refreshAfterMutation(det.uid);
+                    }}
+                  >
+                    <Icon name="pin" size={20} color={det.pinned ? "var(--accent)" : "currentColor"} />
+                    <span>{det.pinned ? t("unpin") : t("pin")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="as-tile danger"
+                    onclick={() => {
+                      headerMoreOpen = false;
+                      void store.moveToTrash(det.uid);
+                    }}
+                  >
+                    <Icon name="trash" size={20} color="var(--danger)" />
+                    <span>{t("delete")}</span>
+                  </button>
+                </div>
+                <div class="as-list">
+                  {@render itemActionsMenuContent(false)}
+                </div>
+              </div>
+            {:else}
+              <div class="hdr-pop right actions-scroll hairline-panel">
+                {@render itemActionsMenuContent(false)}
+              </div>
+            {/if}
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <div class="detail-body">
+    {#if saveStatus === "error" && saveErrorMsg}
+      <div class="save-err-banner" role="alert">
+        <span>{isEn() ? `Save failed: ${saveErrorMsg}` : `Не удалось сохранить: ${saveErrorMsg}`}</span>
+        <button type="button" onclick={() => void flushPendingSave()}>{isEn() ? "Retry" : "Повторить"}</button>
+      </div>
+    {/if}
+    {#if det.focus_sessions > 0}
+      <div class="focus-badge icon-inline tabular">
+        <span>{t("focusedOn")}:</span>
+        <Icon name="pomodoro" size={13} color="var(--accent)" />
+        <span>{det.focus_sessions} · {det.focus_sessions * 25}m</span>
+      </div>
+    {/if}
+
+    {#if (det.parent_chain ?? []).length > 0}
+      <nav class="parent-breadcrumb" aria-label={isEn() ? "Parent task breadcrumb" : "Путь к родительской задаче"}>
+        <span class="pb-ico" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 14 4 9 9 4" />
+            <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+          </svg>
+        </span>
+        {#each det.parent_chain ?? [] as crumb, idx (crumb.uid)}
+          {#if idx > 0}
+            <span class="pb-sep" aria-hidden="true">›</span>
+          {/if}
+          <button
+            type="button"
+            class="pb-crumb"
+            class:is-done={crumb.status === "completed"}
+            onclick={() => navigateToItem(crumb.uid)}
+            title={isEn() ? `Go to parent task: ${crumb.title}` : `Перейти к родительской задаче: ${crumb.title}`}
+          >
+            <span class="truncate">{crumb.title}</span>
+          </button>
+        {/each}
+      </nav>
+    {/if}
+
+    <textarea
+      class="detail-title"
+      rows="1"
+      placeholder={t("titlePlaceholder")}
+      bind:this={titleInputEl}
+      bind:value={titleDraft}
+      oninput={handleTitleInput}
+      onkeydown={(e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          if (titleNlpPreview && !titleNlpDismissed) {
+            void applyTitleNlp();
+          } else {
+            titleInputEl?.blur();
+          }
+        }
+      }}
+    ></textarea>
+
+    {#if titleNlpPreview && !titleNlpDismissed}
+      <div class="title-nlp-bar">
+        <span class="nlp-lbl">{isEn() ? "✨ Detected in title:" : "✨ Найдено в заголовке:"}</span>
+        {#if titleNlpPreview.due_at}
+          <span class="nlp-chip">{formatDueBadgeText(titleNlpPreview.due_at, titleNlpPreview.all_day, store.appPrefs.date_time).text}</span>
+        {/if}
+        {#if titleNlpPreview.priority !== "none"}
+          <span class="nlp-chip">!{titleNlpPreview.priority}</span>
+        {/if}
+        {#each titleNlpPreview.tags as tg}
+          <span class="nlp-chip">#{tg}</span>
+        {/each}
+        <button type="button" class="nlp-apply-btn" onclick={() => void applyTitleNlp()}>{isEn() ? "Apply (Enter)" : "Применить (Enter)"}</button>
+        <button type="button" class="nlp-x" onclick={() => (titleNlpDismissed = true)}><Icon name="close" size={11} /></button>
+      </div>
+    {/if}
+
+    {#if titleLinks.length > 0}
+      <div class="title-link-chips">
+        {#each titleLinks as lk (`${lk.kind}:${lk.target}`)}
+          <button
+            type="button"
+            class="title-link-chip"
+            onclick={() => void handleOpenLink(lk.kind, lk.target)}
+            title={lk.target}
+          >
+            <Icon name={lk.kind === "url" ? "external-link" : "folder"} size={11} />
+            <span class="truncate">{lk.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="meta-strip">
+      <button
+        type="button"
+        class="meta-list-btn icon-inline"
+        onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
+        title={isEn() ? "Move to another list" : "Переместить в другой список"}
+      >
+        <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
+      </button>
+      <div
+        class="rec-wrap"
+        use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
+      >
+        <button
+          type="button"
+          class="repeat-pill icon-inline"
+          class:is-set={Boolean(repeatDraft)}
+          onclick={() => (recPickerOpen = !recPickerOpen)}
+          title={repeatDraft ? `${isEn() ? "Repeat" : "Повторение"}: ${formatRruleHuman(repeatDraft)}\n(${repeatDraft})` : (isEn() ? "Configure task repeat" : "Настроить повторение задачи")}
+        >
+          <Icon name="repeat" size={12} color={repeatDraft ? "var(--accent)" : "currentColor"} />
+          <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
+        </button>
+        {#if recPickerOpen}
+          <div class="rec-pop-anchor">
+            <RecurrencePicker
+              value={repeatDraft}
+              baseDate={dueDraft || det.due_at || null}
+              onApply={async (nextRrule) => {
+                repeatDraft = nextRrule;
+                scheduleSave(["repeat_rrule"]);
+                await flushPendingSave();
+                if (!saveErrorMsg) {
+                  store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
+                }
+              }}
+              onClose={() => (recPickerOpen = false)}
+            />
+          </div>
+        {/if}
+      </div>
+      {#each det.tags as tg}
+        <button
+          type="button"
+          class="tag-pill clickable"
+          onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
+          title={isEn() ? "Edit tags" : "Изменить метки"}
+        >
+          #{tg}
+        </button>
+      {/each}
+      <button
+        type="button"
+        class="tag-pill add-tag-pill"
+        onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
+        title={t("addTag")}
+      >
+        {t("addTag")}
+      </button>
+    </div>
+
+    <div class="schedule-box">
+      <div class="schedule-row">
+        <button
+          type="button"
+          class="all-day-toggle"
+          class:active={allDayDraft}
+          aria-pressed={allDayDraft}
+          onclick={toggleAllDay}
+          title={isEn() ? "Toggle all-day date" : "Переключить режим «Весь день»"}
+        >
+          {isEn() ? "All day" : "Весь день"}
+        </button>
+        <label class="dt-field">
+          <span>{t("startDate")}:</span>
+          {#if allDayDraft}
+            <input
+              type="date"
+              value={startDraft ? startDraft.slice(0, 10) : ""}
+              onchange={(e) => {
+                const v = (e.currentTarget as HTMLInputElement).value;
+                startDraft = v ? `${v}T00:00` : "";
+                onStartDraftChange();
+              }}
+            />
+          {:else}
+            <input type="datetime-local" bind:value={startDraft} onchange={onStartDraftChange} />
+          {/if}
+        </label>
+        <span class="sched-arrow">→</span>
+        {#if !allDayDraft}
+        <select
+          class="dur-select tabular"
+          aria-label={isEn() ? "Task duration" : "Длительность задачи"}
+          title={isEn() ? "Select duration (updates end time)" : "Выбрать длительность (обновит время окончания)"}
+          value={currentDurationMins() > 0 ? String(currentDurationMins()) : ""}
+          onchange={(e) => {
+            const v = Number((e.currentTarget as HTMLSelectElement).value);
+            if (!Number.isNaN(v)) applyDurationMinutes(v);
+          }}
+        >
+          <option value="">{durationLabel() ? durationLabel() : (isEn() ? "Dur." : "Длит.")}</option>
+          <option value="0">{isEn() ? "0m (Point)" : "0м (Точка)"}</option>
+          {#each [15, 30, 45, 60, 90, 120, 180] as mins}
+            <option value={String(mins)}>{mins < 60 ? `${mins}${isEn() ? "m" : "м"}` : `${mins / 60}${isEn() ? "h" : "ч"}`}</option>
+          {/each}
+          {#if currentDurationMins() > 0 && ![15, 30, 45, 60, 90, 120, 180].includes(currentDurationMins())}
+            <option value={String(currentDurationMins())}>{durationLabel()}</option>
+          {/if}
+        </select>
+        {/if}
+        <label class="dt-field">
+          <span>{t("endDate")}:</span>
+          {#if allDayDraft}
+            <input
+              type="date"
+              value={dueDraft ? dueDraft.slice(0, 10) : ""}
+              onchange={(e) => {
+                const v = (e.currentTarget as HTMLInputElement).value;
+                dueDraft = v ? `${v}T00:00` : "";
+                onDueDraftChange();
+              }}
+            />
+          {:else}
+            <input type="datetime-local" bind:value={dueDraft} onchange={onDueDraftChange} />
+          {/if}
+        </label>
+        {#if startDraft && dueDraft && startDraft !== dueDraft}
+          <button
+            type="button"
+            class="sched-clear-btn"
+            onclick={() => {
+              startDraft = dueDraft;
+              scheduleSave(["start_at"]);
+            }}
+            title={isEn() ? "Reset start date to due date" : "Сбросить дату начала к окончанию"}
+          >
+            <Icon name="close" size={11} />
+          </button>
+        {/if}
+        {#if store.appPrefs.date_time.enable_timezone}
+          <label class="dt-field">
+            <span>TZ:</span>
+            <select class="tz-select" bind:value={timezoneDraft} onchange={() => scheduleSave(["timezone"])}>
+              <option value="">{isEn() ? "System" : "Системная"}</option>
+              {#each commonTimezones.filter(Boolean) as tz}
+                <option value={tz}>{tz}</option>
+              {/each}
+              {#if timezoneDraft && !commonTimezones.includes(timezoneDraft)}
+                <option value={timezoneDraft}>{timezoneDraft}</option>
+              {/if}
+            </select>
+          </label>
+        {/if}
+        <div
+          class="rem-wrap"
+          use:popoverScope={{ id: "detail-rem-pop", open: remPickerOpen, close: () => (remPickerOpen = false) }}
+        >
+        <button class="rem-add-btn" type="button" onclick={() => (remPickerOpen = !remPickerOpen)} title={t("reminders")}>
+          <Icon name="bell" size={12} /> +
+        </button>
+        {#if remPickerOpen}
+          <div class="rem-pop hairline-panel" onclick={(e) => e.stopPropagation()}>
+            {#each store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"] as preset}
+              {@const trig = preset.startsWith("TRIGGER:") ? preset : `TRIGGER:${preset}`}
+              {@const past = isReminderInPast(trig)}
+              <button
+                type="button"
+                class:past-rem={past}
+                disabled={past}
+                title={past ? (isEn() ? "Reminder time is already in the past" : "Время напоминания уже в прошлом") : undefined}
+                onclick={() => addReminderTrigger(trig)}
+              >
+                <span>{formatReminderLabel(trig)}</span>
+                {#if past}<span class="past-tag">{isEn() ? "past" : "прошло"}</span>{/if}
+              </button>
+            {/each}
+            <div class="rem-custom-row">
+              <span>{isEn() ? "−" : "За"}</span>
+              <input type="number" min="1" max="999" bind:value={customRemNum} />
+              <select bind:value={customRemUnit}>
+                <option value="M">{isEn() ? "min" : "мин"}</option>
+                <option value="H">{isEn() ? "h" : "ч"}</option>
+                <option value="D">{isEn() ? "d" : "д"}</option>
+              </select>
+              <button type="button" class="rem-custom-ok" onclick={addCustomReminder}>+</button>
+            </div>
+          </div>
+        {/if}
+        </div>
+        {#each remindersDraft as rem (rem)}
+          <span class="rem-pill tabular">
+            {formatReminderLabel(rem)}
+            <button type="button" onclick={() => removeReminderTrigger(rem)}><Icon name="close" size={10} /></button>
+          </span>
+        {/each}
+      </div>
+    </div>
+
+    {#each sectionOrder as secId (secId)}
+      {#if secId === "notes"}
+        <div class="notes-section" class:collapsed={notesCollapsed}>
+          <div class="notes-head">
+            <button type="button" class="notes-collapse-btn" onclick={toggleNotesCollapsed}>
+              <Icon name={notesCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+              <span>{t("notesAndDesc")}</span>
+            </button>
+            <button
+              type="button"
+              class="notes-mode-btn"
+              onclick={() => void toggleViewMode()}
+              title="Ctrl+E"
+            >
+              <Icon name={viewMode === "read" ? "edit" : "book"} size={12} />
+              <span>{viewMode === "read" ? t("editMode") : t("readMode")}</span>
+            </button>
+          </div>
+          {#if !notesCollapsed}
+            <div
+              class="notes-body"
+              style={viewMode === "read" ? `min-height: ${notesHeight}px;` : `height: ${notesHeight}px;`}
+            >
+              <div
+                class="editor-box"
+                class:no-line-numbers={!store.appPrefs.editor_show_line_numbers}
+                style:display={viewMode === "edit" ? "block" : "none"}
+                style="height: {notesHeight}px;"
+                bind:this={editorHost}
+              ></div>
+              {#if viewMode === "read"}
+                <div
+                  class="md-read-view"
+                  role="region"
+                  aria-label={isEn() ? "Note read mode" : "Режим чтения заметки"}
+                  onclick={handleReadViewClick}
+                  ondblclick={handleReadViewDblClick}
+                >
+                  {@html renderedReadHtml}
+                </div>
+              {/if}
+            </div>
+            <div
+              class="notes-resize-handle"
+              class:active={resizingNotes}
+              role="separator"
+              aria-orientation="horizontal"
+              onpointerdown={startNotesResize}
+              title={isEn() ? "Drag to resize notes area" : "Потяните для изменения высоты области заметок"}
+            >
+              <span></span>
+            </div>
+          {/if}
+        </div>
+
+      {:else if secId === "subtasks"}
+        <div class="subtasks-box">
+          <div class="sub-header tabular">{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</div>
+          {#each det.subtasks as sub (sub.uid)}
+            <div
+              class="chk-row sub-ctx-row"
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                store.contextMenu = { x: e.clientX, y: e.clientY, item: sub };
+              }}
+            >
+              <button
+                class="chk-mini"
+                class:checked={sub.status === "completed"}
+                onclick={async () => {
+                  await api.toggleComplete(sub.uid);
+                  await store.refreshAfterMutation(det.uid);
+                }}
+              >
+                {#if sub.status === "completed"}<Icon name="check" size={10} strokeWidth={2.5} />{/if}
+              </button>
+              <button class="sub-link" class:done={sub.status === "completed"} onclick={() => navigateToItem(sub.uid)}>
+                {sub.title}
+              </button>
+              {#if platform.caps.multi_window}
+                <button
+                  class="del-mini"
+                  onclick={() => api.openPopoutWindow("item", sub.uid, sub.title, false)}
+                  title={isEn() ? "Open subtask in separate window" : "Открыть подзадачу в отдельном окне"}
+                >
+                  <Icon name="external-link" size={12} />
+                </button>
+              {/if}
+            </div>
+          {/each}
+          <form class="chk-add" onsubmit={addSubtask}>
+            <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
+          </form>
+        </div>
+
+      {:else if secId === "checklist"}
+        <div class="checklist-box">
+          <div class="sub-header tabular">{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</div>
+          {#each det.checklist as chk (chk.id)}
+            <div class="chk-row">
+              <button
+                class="chk-mini"
+                class:checked={chk.completed}
+                onclick={() => void handleChecklistToggle(det.uid, chk.id)}
+              >
+                {#if chk.completed}<Icon name="check" size={10} strokeWidth={2.5} />{/if}
+              </button>
+              <span class="chk-title" class:done={chk.completed}>{chk.title}</span>
+              {#if chk.reminder_at}
+                <span class="chk-rem-badge tabular" title={chk.reminder_at}>
+                  <Icon name="bell" size={10} color="var(--accent)" />
+                  {formatDateTimeByPrefs(chk.reminder_at, false, store.appPrefs.date_time, true)}
+                </span>
+              {/if}
+              <button
+                class="del-mini"
+                onclick={() => {
+                  chkRemEditId = chkRemEditId === chk.id ? null : chk.id;
+                  chkRemDraft = toLocalInput(chk.reminder_at);
+                }}
+                title={isEn() ? "Reminder for checklist item" : "Напоминание для шага чек-листа"}
+              >
+                <Icon name="bell" size={12} color={chk.reminder_at ? "var(--accent)" : "currentColor"} />
+              </button>
+              <button
+                class="del-mini"
+                onclick={async () => {
+                  store.markLocalMutation();
+                  store.selectedDetail = await api.deleteChecklistItem(det.uid, chk.id);
+                  store.invalidateCache();
+                  await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+                  store.scheduleAutoSync();
+                }}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+            {#if chkRemEditId === chk.id}
+              <div class="chk-rem-edit">
+                <input type="datetime-local" bind:value={chkRemDraft} />
+                <button type="button" class="mini-save" onclick={() => saveChecklistReminder(chk.id)}>OK</button>
+                <button type="button" class="mini-clr" onclick={() => { chkRemDraft = ""; saveChecklistReminder(chk.id); }}>{isEn() ? "Reset" : "Сброс"}</button>
+              </div>
+            {/if}
+          {/each}
+          <form class="chk-add" onsubmit={addCheck}>
+            <input type="text" bind:value={newCheckTitle} placeholder={t("addChecklistItem")} />
+          </form>
+          {#if checklistPromptUid === det.uid && det.status === "open" && det.checklist.length > 0 && det.checklist.every((c) => c.completed)}
+            <div class="chk-complete-banner">
+              <span>{isEn() ? `All items completed (${det.checklist.length}/${det.checklist.length}). Complete this task?` : `Все пункты выполнены (${det.checklist.length}/${det.checklist.length}). Завершить задачу?`}</span>
+              <div class="chk-cb-btns">
+                <button
+                  type="button"
+                  class="cb-yes"
+                  onclick={async () => {
+                    checklistPromptUid = null;
+                    await store.toggleComplete(det.uid);
+                  }}
+                >
+                  {isEn() ? "Complete" : "Завершить"}
+                </button>
+                <button type="button" class="cb-no" onclick={() => (checklistPromptUid = null)}>
+                  {isEn() ? "Keep open" : "Оставить"}
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/each}
+
+    <div class="att-box">
+      <div class="att-head-row">
+        <div class="sub-header">{t("attachments")} ({det.attachments.length})</div>
+        <div class="att-head-actions">
+          <span class="att-hint">{uploadingAtt ? (isEn() ? "Compressing…" : "Сжатие…") : (isEn() ? "Paste or drop image (≤300 KB)" : "Ctrl+V или перетащите фото (≤300 КБ)")}</span>
+          <button type="button" class="att-add-mini" onclick={() => void attachFile()} title={t("attachFile")}>
+            <Icon name="paperclip" size={12} /> <span>{t("attachFile")}</span>
+          </button>
+        </div>
+      </div>
+      {#if det.attachments.length > 0}
+        {#each det.attachments as att (att.id)}
+          <div class="att-item">
+            <button type="button" class="att-main-btn" onclick={() => openAtt(att.id)} title={isEn() ? "Open attachment (or download from VPS)" : "Открыть вложение (или загрузить с VPS)"}>
+              {#if previewUrls[att.id]}
+                <img class="att-thumb" src={previewUrls[att.id]} alt={att.file_name ?? att.id} />
+              {:else}
+                <Icon name="paperclip" size={13} />
+              {/if}
+              <span class="att-name truncate">{att.file_name ?? att.id}</span>
+            </button>
+            <div class="att-right">
+              <span class="att-meta tabular">
+                {att.file_type}
+                {#if att.size_bytes} · {(att.size_bytes / 1024).toFixed(1)} KB{/if}
+                {#if !att.available && att.sha256} · VPS{/if}
+              </span>
+              <button
+                type="button"
+                class="att-del-btn"
+                onclick={(e) => void removeAttachmentItem(att.id, e)}
+                title={isEn() ? "Delete attachment" : "Удалить вложение"}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+          </div>
+        {/each}
+      {/if}
+    </div>
+
+    <div class="activity-box">
+      <button class="sub-toggle" onclick={toggleActivity}>
+        <Icon name={activityOpen ? "chevron-down" : "chevron-right"} size={12} />
+        <span>{t("activityLog")}{#if activityOpen} ({activityList.length}){/if}</span>
+      </button>
+      {#if activityOpen}
+        <div class="act-list">
+          {#each activityList as act (act.id)}
+            <div class="act-row tabular">
+              <span class="act-kind">{act.action}</span>
+              {#if act.detail}<span class="act-det truncate">{act.detail}</span>{/if}
+              <span class="act-tm">{formatDateTimeByPrefs(act.created_at, false, store.appPrefs.date_time, true)}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    </div>
+
+    <div class="detail-footer">
+      {#if toolbarOpen && (platform.caps.is_desktop || viewMode === "edit")}
+        <div class="toolbar-float">
+          <EditorToolbar
+            editorView={view}
+            {isFullscreen}
+            onToggleFullscreen={() => (isFullscreen = !isFullscreen)}
+            onAttachFile={attachFile}
+          />
+        </div>
+      {/if}
+
+      {#if det.created_at || det.updated_at}
+        <div class="meta-dates tabular">
+          {#if det.created_at}
+            <span>{t("created")}: {formatDateTimeByPrefs(det.created_at, false, store.appPrefs.date_time, true)}</span>
+          {/if}
+          {#if det.updated_at}
+            <span>· {t("updated")}: {formatDateTimeByPrefs(det.updated_at, false, store.appPrefs.date_time, true)}</span>
+          {/if}
+        </div>
+      {/if}
+
+      <div class="footer-bar">
+        <button
+          type="button"
+          class="footer-list meta-list-btn icon-inline"
+          onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
+          title={isEn() ? "Move to another list" : "Переместить в другой список"}
+        >
+          <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
+        </button>
+        <div class="footer-btns">
+          <button
+            class="ft-btn"
+            class:active={toolbarOpen}
+            onclick={() => (toolbarOpen = !toolbarOpen)}
+            title={isEn() ? "Text formatting toolbar" : "Панель форматирования текста"}
+          >
+            <u>A</u>
+          </button>
+          <button class="ft-btn" onclick={() => exportCurrentMd(true)} title={isEn() ? "Copy task as Markdown (.md)" : "Копировать задачу в Markdown (.md)"}>
+            <Icon name="copy" size={14} />
+          </button>
+        </div>
+      </div>
+    </div>
+  {:else}
+    <div class="empty-detail">{t("selectDetail")}</div>
+  {/if}
+
+  {#if linkParentOpen && store.selectedDetail}
+    {@const cur = store.selectedDetail}
+    {@const candidates = store.items
+      .filter((it) => it.uid !== cur.uid && !cur.subtasks.some((s) => s.uid === it.uid))
+      .filter((it) => !linkParentQuery.trim() || it.title.toLowerCase().includes(linkParentQuery.trim().toLowerCase()))
+      .slice(0, 24)}
+    <div class="lp-backdrop" role="presentation" onclick={() => (linkParentOpen = false)}>
+      <div class="lp-modal hairline-panel" role="dialog" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && (linkParentOpen = false)}>
+        <div class="lp-head">
+          <span>{isEn() ? "Link parent task" : "Связать родительскую задачу"}</span>
+          <button type="button" class="hdr-btn" onclick={() => (linkParentOpen = false)}><Icon name="close" size={14} /></button>
+        </div>
+        <input class="lp-search" type="text" bind:value={linkParentQuery} placeholder={isEn() ? "Search task..." : "Поиск задачи..."} />
+        {#if cur.parent_uid}
+          <button
+            type="button"
+            class="lp-unlink"
+            onclick={async () => {
+              await api.linkParentItem(cur.uid, null);
+              await store.refreshAfterMutation(cur.uid);
+              linkParentOpen = false;
+              store.showToast(isEn() ? "Parent task unlinked" : "Связь с родителем снята");
+            }}
+          >
+            {isEn() ? "Unlink current parent task" : "Отвязать текущую родительскую задачу"}
+          </button>
+        {/if}
+        <div class="lp-list">
+          {#each candidates as c (c.uid)}
+            <button
+              type="button"
+              class="lp-row"
+              class:selected={c.uid === cur.parent_uid}
+              onclick={async () => {
+                await api.linkParentItem(cur.uid, c.uid);
+                await store.refreshAfterMutation(cur.uid);
+                linkParentOpen = false;
+                store.showToast(isEn() ? `Linked to "${c.title}"` : `Связано с «${c.title}»`);
+              }}
+            >
+              <span class="truncate">{c.title}</span>
+              {#if c.uid === cur.parent_uid}<Icon name="check" size={13} color="var(--accent)" />{/if}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if metaPicker && store.selectedDetail}
+    <InlineMetaPicker
+      open={true}
+      mode={metaPicker.mode}
+      anchorX={metaPicker.x}
+      anchorY={metaPicker.y}
+      itemUid={store.selectedDetail.uid}
+      currentListUid={store.selectedDetail.list_uid}
+      currentTags={store.selectedDetail.tags}
+      onClose={() => (metaPicker = null)}
+    />
+  {/if}
+</section>
+
+<style>
+  .detail-pane {
+    flex: 1;
+    min-width: 460px;
+    max-width: none;
+    background: var(--bg-canvas);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 12px 16px 8px;
+    overflow-y: auto;
+    gap: 10px;
+    position: relative;
+  }
+  .icon-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .icon-only {
+    display: inline-grid;
+    place-items: center;
+    padding: 5px 8px;
+  }
+  .detail-pane.standalone {
+    width: 100%;
+    max-width: none;
+  }
+  .detail-pane.fullscreen {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    max-width: none;
+    z-index: 60;
+    background: var(--bg-canvas);
+    padding: 18px 28px;
+  }
+  .detail-pane.compact-overlay {
+    position: fixed;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: min(520px, calc(100vw - 56px));
+    min-width: min(460px, calc(100vw - 56px));
+    z-index: 52;
+    background: var(--bg-canvas);
+    border-left: 1px solid var(--border-subtle);
+    box-shadow: -14px 0 42px rgba(0, 0, 0, 0.65);
+  }
+  .detail-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+    min-height: 44px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .detail-top.with-wc {
+    padding-right: 118px;
+  }
+  .hdr-chk {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 2px solid var(--ink-muted);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .hdr-chk.checked {
+    background: var(--chk-done-bg);
+    border-color: var(--chk-done-border);
+    color: var(--accent-text);
+  }
+  .hdr-btn {
+    height: 28px;
+    min-width: 28px;
+    padding: 0 7px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .hdr-btn:hover,
+  .hdr-btn.active {
+    background: var(--bg-interactive);
+    border-color: var(--border-subtle);
+    color: var(--ink-primary);
+  }
+  .hdr-btn.hdr-lg {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+  }
+  .hdr-btn.hdr-close:hover {
+    color: #fff;
+  }
+  .hdr-parent-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--ink-secondary);
+    padding: 0 7px 0 4px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .hdr-parent-btn:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .save-err-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(255, 77, 109, 0.14);
+    border: 1px solid rgba(255, 77, 109, 0.42);
+    color: var(--ink-primary);
+    font-size: var(--fs-sm);
+  }
+  .save-err-banner button {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .all-day-toggle {
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .all-day-toggle.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .hdr-pomo-group {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .hdr-pomo-group.is-running {
+    border-color: var(--accent);
+  }
+  .hdr-pomo-group.is-break {
+    background: var(--pomo-break-bg, var(--accent-soft));
+    border-color: var(--pomo-break-border, var(--accent-border));
+  }
+  .hdr-pomo-sub {
+    height: 100%;
+    padding: 0 7px 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .hdr-pomo-sub:hover {
+    background: rgba(var(--accent-rgb), 0.16);
+  }
+  .hdr-pomo-open {
+    height: 100%;
+    width: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: none;
+    border-left: 1px solid rgba(var(--accent-rgb), 0.25);
+    cursor: pointer;
+  }
+  .hdr-pomo-open:hover {
+    background: rgba(var(--accent-rgb), 0.22);
+  }
+  .sched-clear-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-muted);
+    background: transparent;
+    border: 1px solid transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .sched-clear-btn:hover {
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
+    border-color: var(--border-subtle);
+  }
+  .hdr-pomo {
+    font-size: 11.5px;
+    background: var(--pomo-focus-bg);
+    border-color: var(--pomo-focus-border);
+    color: var(--ink-primary);
+    padding: 0 9px;
+  }
+  .hdr-pomo.is-running {
+    border-color: var(--accent);
+    box-shadow: none;
+    animation: hdrPomoPulse 2s ease-in-out infinite;
+  }
+  .hdr-pomo.is-break {
+    border-color: var(--pomo-break-border);
+    background: var(--pomo-break-bg);
+    color: var(--ink-primary);
+  }
+  .hdr-skip-break {
+    font-size: 11px;
+    padding: 0 8px;
+    background: var(--bg-interactive);
+    border-color: var(--border-default);
+    color: var(--ink-secondary);
+  }
+  .hdr-skip-break:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .pomo-pulse-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: none;
+  }
+  @keyframes hdrPomoPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.72; }
+  }
+  .actions-scroll {
+    max-height: 70vh;
+    overflow-y: auto;
+    min-width: 245px;
+  }
+  .hdr-pop-wrap {
+    position: relative;
+  }
+  .hdr-pop {
+    position: absolute;
+    top: 34px;
+    left: 0;
+    min-width: 195px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--bg-overlay);
+    z-index: 65;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .hdr-pop.right {
+    left: auto;
+    right: 0;
+    min-width: 220px;
+  }
+  .hdr-pop button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .hdr-pop button span {
+    flex: 1;
+  }
+  .hdr-pop button:hover,
+  .hdr-pop button.selected {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .hdr-pop button.danger-row:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .hdr-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 2px;
+  }
+  .chk-complete-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    font-size: 12px;
+    color: var(--ink-primary);
+  }
+  .chk-cb-btns {
+    display: flex;
+    gap: 6px;
+  }
+  .cb-yes {
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--ink-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .cb-yes:hover {
+    background: var(--btn-primary-hover);
+    border-color: var(--accent);
+  }
+  .cb-no {
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .schedule-box {
+    padding: 7px 10px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .schedule-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 6px;
+  }
+  .sched-arrow {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  .dur-select {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
+    border-radius: 99px;
+    padding: 2px 7px;
+    font-size: 11px;
+    cursor: pointer;
+    outline: none;
+  }
+  .dt-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 2px 5px;
+  }
+  .dt-field input {
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+  .dur-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .rem-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .rem-add-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11px;
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+  .rem-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .rem-pop {
+    position: absolute;
+    top: 26px;
+    left: 0;
+    z-index: 45;
+    padding: 4px;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    min-width: 140px;
+  }
+  .rem-pop button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .rem-pop button:hover:not(:disabled) {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .rem-pop button.past-rem,
+  .rem-pop button:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .past-tag {
+    font-size: 10px;
+    color: var(--ink-muted);
+  }
+  .chk-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .chk-rem-badge {
+    font-size: 10.5px;
+    color: var(--accent-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .chk-rem-edit {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 24px;
+  }
+  .chk-rem-edit input {
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-size: 11.5px;
+  }
+  .mini-save {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .mini-save:hover {
+    background: var(--btn-primary-hover);
+  }
+  .mini-clr {
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+  }
+  .activity-box {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sub-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+  }
+  .act-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .act-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: var(--bg-elevated);
+  }
+  .act-kind {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .act-det {
+    flex: 1;
+    min-width: 0;
+  }
+  .act-tm {
+    color: var(--ink-muted);
+    font-size: 10.5px;
+  }
+  .top-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .pill-btn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    font-size: 12px;
+  }
+  .pill-btn:hover {
+    border-color: var(--border-strong);
+  }
+  .pill-btn.accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .pill-btn.danger:hover {
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+  .due-pill {
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--pill-date-bg);
+    border: 1px solid var(--pill-date-border);
+    color: var(--pill-date-fg);
+    white-space: nowrap;
+    flex-shrink: 0;
+    max-width: 175px;
+    overflow: hidden;
+  }
+  .due-pill .truncate {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .due-pill.overdue {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+    border: 1px solid rgba(255, 77, 109, 0.35);
+  }
+  .prio-select {
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .focus-badge {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .parent-breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    margin-bottom: -4px;
+    min-width: 0;
+  }
+  .pb-ico {
+    display: inline-flex;
+    align-items: center;
+    color: var(--accent-text);
+    flex-shrink: 0;
+  }
+  .pb-sep {
+    color: var(--ink-muted);
+    opacity: 0.6;
+  }
+  .pb-crumb {
+    display: inline-flex;
+    align-items: center;
+    max-width: 240px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    transition: border-color 0.14s, color 0.14s, background 0.14s;
+  }
+  .pb-crumb:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .pb-crumb.is-done {
+    text-decoration: line-through;
+    opacity: 0.7;
+  }
+  .rec-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  .repeat-pill {
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    background: var(--bg-elevated);
+    border: 1px dashed var(--border-default);
+    color: var(--ink-muted);
+    cursor: pointer;
+  }
+  .repeat-pill.is-set {
+    border-style: solid;
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .repeat-pill:hover {
+    border-color: var(--accent);
+    color: var(--ink-primary);
+  }
+  .rec-pop-anchor {
+    position: absolute;
+    top: 28px;
+    left: 0;
+    z-index: 220;
+  }
+  .detail-title {
+    width: 100%;
+    font-family: inherit;
+    font-size: var(--fs-title);
+    font-weight: 700;
+    line-height: 1.32;
+    color: var(--ink-primary);
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid transparent;
+    padding: 4px 0;
+    outline: none;
+    resize: none;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    box-sizing: border-box;
+    min-height: 28px;
+  }
+  .detail-title:focus {
+    border-bottom-color: var(--accent);
+  }
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .tag-pill {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 1px 7px;
+    border-radius: 99px;
+    color: var(--ink-primary);
+  }
+  .tag-pill.clickable,
+  .meta-list-btn {
+    cursor: pointer;
+    border-radius: 6px;
+    padding: 2px 6px;
+    color: var(--ink-secondary);
+  }
+  .meta-list-btn:hover,
+  .tag-pill.clickable:hover,
+  .add-tag-pill:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+  }
+  .add-tag-pill {
+    background: var(--bg-elevated);
+    border: 1px dashed var(--border-default);
+    color: var(--ink-muted);
+    cursor: pointer;
+  }
+  .title-link-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .title-link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    font-size: 11.5px;
+    max-width: 100%;
+  }
+  .title-link-chip:hover {
+    background: var(--accent-soft);
+  }
+  .tz-select {
+    background: transparent;
+    border: none;
+    color: var(--ink-primary);
+    font-size: 11px;
+    outline: none;
+  }
+  .notes-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .notes-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .notes-collapse-btn,
+  .notes-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+  .notes-collapse-btn:hover,
+  .notes-mode-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .notes-body {
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    background: var(--bg-void);
+    overflow: hidden;
+  }
+  .notes-resize-handle {
+    height: 10px;
+    cursor: ns-resize;
+    display: grid;
+    place-items: center;
+  }
+  .notes-resize-handle span {
+    width: 36px;
+    height: 3px;
+    border-radius: 99px;
+    background: var(--border-default);
+    transition: background 0.12s;
+  }
+  .notes-resize-handle:hover span,
+  .notes-resize-handle.active span {
+    background: var(--accent);
+  }
+  .editor-box {
+    overflow: auto;
+    background: var(--bg-void);
+  }
+  .editor-box.no-line-numbers :global(.cm-gutters) {
+    display: none !important;
+  }
+  :global(.cm-editor) {
+    font-size: 13px;
+    min-height: 100%;
+  }
+  :global(.cm-ticklite-link),
+  :global(.cm-ticklite-path) {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .md-read-view {
+    padding: 12px 14px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--ink-primary);
+    overflow-y: auto;
+    max-height: 440px;
+  }
+  .md-read-view :global(h1),
+  .md-read-view :global(h2),
+  .md-read-view :global(h3) {
+    margin: 8px 0 4px;
+    font-weight: 700;
+  }
+  .md-read-view :global(p) {
+    margin: 4px 0;
+  }
+  .md-read-view :global(ul),
+  .md-read-view :global(ol) {
+    margin: 4px 0;
+    padding-left: 18px;
+  }
+  .md-read-view :global(.md-task-li) {
+    list-style: none;
+    margin-left: -14px;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+  .md-read-view :global(.md-task-chk) {
+    margin-top: 4px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .md-read-view :global(blockquote) {
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 3px solid var(--accent);
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+  }
+  .md-read-view :global(pre) {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 8px 10px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .md-read-view :global(code) {
+    font-family: var(--font-mono);
+    background: var(--bg-interactive);
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-size: 12px;
+  }
+  .md-read-view :global(pre code) {
+    background: transparent;
+    padding: 0;
+  }
+  .md-read-view :global(a[data-link-target]) {
+    color: var(--accent-text);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .md-read-view :global(mark) {
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+    padding: 0 3px;
+    border-radius: 3px;
+  }
+  .md-read-view :global(.md-empty) {
+    color: var(--ink-muted);
+    font-style: italic;
+  }
+  .sub-ctx-row:hover {
+    background: var(--bg-interactive);
+    border-radius: 6px;
+  }
+  .subtasks-box,
+  .checklist-box,
+  .att-box {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sub-header {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--ink-muted);
+  }
+  .chk-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .sub-link {
+    text-align: left;
+    flex: 1;
+    color: var(--ink-primary);
+  }
+  .sub-link:hover {
+    color: var(--accent-text);
+  }
+  .chk-row .done {
+    text-decoration: line-through;
+    color: var(--ink-muted);
+  }
+  .chk-mini {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid var(--ink-muted);
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .chk-mini.checked {
+    background: var(--chk-done-bg);
+    border-color: var(--chk-done-border);
+    color: var(--accent-text);
+  }
+  .del-mini {
+    margin-left: auto;
+    color: var(--ink-muted);
+  }
+  .chk-add input {
+    width: 100%;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .att-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .att-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .att-hint {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+  }
+  .att-add-mini {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+  }
+  .att-add-mini:hover {
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .detail-pane.drag-att {
+    outline: 2px dashed var(--accent);
+    outline-offset: -4px;
+  }
+  .att-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    background: var(--bg-interactive);
+    padding: 6px 8px;
+    border-radius: 8px;
+  }
+  .att-main-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+    color: var(--ink-primary);
+  }
+  .att-thumb {
+    width: 38px;
+    height: 38px;
+    border-radius: 6px;
+    object-fit: cover;
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+  .att-name {
+    min-width: 0;
+  }
+  .att-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .att-meta {
+    color: var(--ink-muted);
+    font-size: 11px;
+  }
+  .att-del-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-muted);
+  }
+  .att-del-btn:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .detail-footer {
+    margin-top: auto;
+    padding-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .toolbar-float {
+    display: flex;
+    justify-content: center;
+  }
+  .footer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 6px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .footer-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ft-btn {
+    width: 28px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--ink-secondary);
+    display: grid;
+    place-items: center;
+  }
+  .ft-btn:hover,
+  .ft-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .ft-menu-wrap {
+    position: relative;
+  }
+  .ft-pop {
+    position: absolute;
+    bottom: 32px;
+    right: 0;
+    min-width: 220px;
+    border-radius: 8px;
+    padding: 4px;
+    z-index: 40;
+    background: var(--bg-overlay);
+    display: flex;
+    flex-direction: column;
+  }
+  .ft-pop button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .ft-pop button span {
+    flex: 1;
+  }
+  .ft-pop button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .ft-pop button.danger-row:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .lp-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 5, 0.72);
+    display: grid;
+    place-items: center;
+    z-index: 90;
+  }
+  .lp-modal {
+    width: 360px;
+    max-width: 92vw;
+    max-height: 70vh;
+    background: var(--bg-elevated);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .lp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .lp-search {
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .lp-unlink {
+    text-align: left;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.1);
+  }
+  .lp-list {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 280px;
+  }
+  .lp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    text-align: left;
+  }
+  .lp-row:hover,
+  .lp-row.selected {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  @media print {
+    :global(.sidebar),
+    :global(.task-list),
+    :global(.resize-handle),
+    :global(.ai-panel),
+    :global(.window-controls),
+    :global(.mobile-bottom-nav),
+    .detail-top,
+    .detail-footer,
+    .att-head-actions {
+      display: none !important;
+    }
+    .detail-pane {
+      width: 100% !important;
+      height: auto !important;
+      overflow: visible !important;
+      background: #fff !important;
+      color: #000 !important;
+    }
+  }
+  .title-nlp-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    font-size: 11.5px;
+  }
+  .nlp-lbl {
+    color: var(--ink-secondary);
+  }
+  .nlp-chip {
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 5px;
+    padding: 1px 6px;
+    color: var(--ink-primary);
+  }
+  .nlp-apply-btn {
+    margin-left: auto;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+    border-radius: 5px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .nlp-apply-btn:hover {
+    background: var(--btn-primary-hover);
+  }
+  .nlp-x {
+    color: var(--ink-muted);
+    padding: 2px;
+  }
+  .rem-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .rem-custom-row input {
+    width: 46px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 5px;
+    padding: 2px 5px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+  .rem-custom-row select {
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 5px;
+    padding: 2px 4px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+  .rem-custom-ok {
+    background: var(--btn-primary-bg) !important;
+    border: 1px solid var(--btn-primary-border) !important;
+    color: var(--btn-primary-fg, #fff) !important;
+    font-weight: 700;
+    padding: 2px 8px !important;
+    border-radius: 5px;
+  }
+  .rem-custom-ok:hover {
+    background: var(--btn-primary-hover) !important;
+  }
+  .meta-dates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  :global(.cm-open-link-btn) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 4px;
+    padding: 0 5px;
+    height: 17px;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    border-radius: 4px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    cursor: pointer;
+    vertical-align: middle;
+  }
+  :global(.cm-open-link-btn:hover) {
+    background: var(--btn-primary-bg);
+    border-color: var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+  }
+  .empty-detail {
+    margin: auto;
+    color: var(--ink-muted);
+    text-align: center;
+  }
+  :global(html.is-mobile-ui) .detail-pane {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .detail-pane.standalone,
+  :global(html.is-mobile-ui) .detail-pane.compact-overlay {
+    display: flex;
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    height: 100% !important;
+    z-index: 75;
+    border-left: none;
+    background: var(--bg-canvas);
+    padding: 0 !important;
+    gap: 0;
+    overflow: hidden;
+    padding-top: var(--mobile-safe-top, env(safe-area-inset-top, 0px)) !important;
+    padding-bottom: var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)) !important;
+  }
+  :global(html.is-mobile-ui) .detail-pane.compact-overlay.dialog-mode {
+    top: auto !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    height: 84dvh !important;
+    max-height: 84dvh !important;
+    border-radius: 20px 20px 0 0 !important;
+    border-top: 1px solid var(--border-strong);
+    box-shadow: 0 -18px 48px rgba(0, 0, 0, 0.85);
+    padding-top: 0 !important;
+    transition: transform 0.14s ease;
+  }
+  .detail-body {
+    display: contents;
+  }
+  :global(html.is-mobile-ui) .detail-pane.standalone .detail-body,
+  :global(html.is-mobile-ui) .detail-pane.compact-overlay .detail-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .detail-dialog-handle {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .detail-pane.compact-overlay.dialog-mode .detail-dialog-handle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-radius: 20px 20px 0 0;
+    touch-action: none;
+  }
+  .detail-dialog-handle span {
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.25);
+  }
+  :global(html.is-mobile-ui) .detail-top.compact-header {
+    min-height: 50px;
+    padding: 4px 8px;
+    gap: 4px;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+  }
+  .action-sheet-scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 6, 0.68);
+    z-index: 88;
+  }
+  .action-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-height: 78dvh;
+    z-index: 89;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border-strong);
+    border-radius: 20px 20px 0 0;
+    padding: 8px 14px calc(16px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: hidden;
+    box-shadow: 0 -16px 46px rgba(0, 0, 0, 0.85);
+  }
+  .as-handle {
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+    align-self: center;
+    flex-shrink: 0;
+  }
+  .as-tile-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .as-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 68px;
+    border-radius: 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--ink-primary);
+    padding: 6px 4px;
+  }
+  .as-tile.danger {
+    color: var(--danger);
+    border-color: rgba(255, 77, 109, 0.28);
+  }
+  .as-list {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 0;
+  }
+  .as-list :global(button) {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    min-height: 44px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 14px;
+    color: var(--ink-secondary);
+    width: 100%;
+  }
+  .as-list :global(button:active) {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .as-list :global(button.danger-row) {
+    color: var(--danger);
+  }
+  :global(html.is-mobile-ui) .detail-top.compact-header .hdr-left,
+  :global(html.is-mobile-ui) .detail-top.compact-header .hdr-right {
+    gap: 3px;
+    min-width: 0;
+  }
+  :global(html.is-mobile-ui) .detail-top.compact-header .due-pill {
+    padding: 4px 7px;
+    font-size: 11.5px;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :global(html.is-mobile-ui) .detail-top.compact-header .hdr-btn {
+    min-width: 34px;
+    min-height: 36px;
+    padding: 0 5px;
+  }
+  :global(html.is-mobile-ui) .detail-top.compact-header .hdr-chk {
+    width: 19px;
+    height: 19px;
+    min-width: 19px;
+    min-height: 19px;
+    flex: 0 0 19px;
+    padding: 0;
+    margin: 0 4px;
+    border-radius: 5px;
+  }
+  :global(html.is-mobile-ui) .dt-field input {
+    font-size: 12.5px;
+    max-width: 175px;
+    padding: 2px 4px;
+  }
+  :global(html.is-mobile-ui) .dur-select {
+    font-size: 12px;
+    padding: 3px 6px;
+  }
+  :global(html.is-mobile-ui) .detail-pane.has-mobile-toolbar {
+    padding-bottom: 0 !important;
+  }
+  :global(html.is-mobile-ui) .detail-pane.compact-overlay .detail-footer {
+    padding: 8px 12px calc(10px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    background: var(--bg-sidebar);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+    gap: 8px;
+  }
+  :global(html.is-mobile-ui) .detail-pane.has-mobile-toolbar .detail-footer {
+    padding-bottom: calc(64px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+  :global(html.is-mobile-ui) .toolbar-float {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: calc(8px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    z-index: 82;
+    width: auto;
+    max-width: none;
+    overflow: visible;
+  }
+  :global(html.is-mobile-ui) .att-hint {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .notes-body {
+    background: var(--bg-elevated);
+    border-color: rgba(255, 255, 255, 0.10);
+    border-radius: 12px;
+  }
+  :global(html.is-mobile-ui) .notes-mode-btn {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+    padding: 4px 10px;
+    border-radius: 8px;
+  }
+  :global(html.is-mobile-ui) .title-link-chip {
+    background: rgba(var(--accent-rgb), 0.14);
+    border-color: rgba(var(--accent-rgb), 0.45);
+    color: var(--accent-text);
+    border-radius: 8px;
+  }
+  :global(html.is-mobile-ui) .chk-row {
+    min-height: 44px;
+  }
+  :global(html.is-mobile-ui) .detail-title {
+    font-size: var(--fs-title-mobile);
+  }
+  :global(html.is-mobile-ui) .hdr-parent-lbl {
+    display: none;
+  }
+  @media (max-width: 768px) and (pointer: coarse) {
+    .detail-pane {
+      display: none;
+    }
+    .detail-pane.standalone,
+    .detail-pane.compact-overlay {
+      display: flex;
+      position: fixed;
+      inset: 0;
+      width: 100% !important;
+      max-width: 100% !important;
+      height: 100% !important;
+      z-index: 75;
+      border-left: none;
+      background: var(--bg-canvas);
+      padding-top: var(--mobile-safe-top, env(safe-area-inset-top, 0px));
+      padding-bottom: var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px));
+    }
+  }
+</style>

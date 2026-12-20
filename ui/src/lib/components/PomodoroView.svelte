@@ -1,0 +1,1406 @@
+<script lang="ts">
+  import { api, isTauriRuntime, type FocusLogEntryDto } from "../api";
+  import { formatDateByPrefs, formatTimeByPrefs, localDateTimeInput } from "../dateFormat";
+  import { popoverScope } from "../popover.svelte";
+  import { pinkNoise } from "../pinkNoise.svelte";
+  import { isEn, localeCode, t } from "../i18n.svelte";
+  import { platform } from "../platform.svelte";
+  import { store } from "../store.svelte";
+  import Icon from "./Icon.svelte";
+  import MediaControlCard from "./MediaControlCard.svelte";
+
+  interface Props {
+    active?: boolean;
+  }
+
+  let { active = true }: Props = $props();
+
+  let menuOpen = $state(false);
+  let pickerOpen = $state(false);
+  let pickerQuery = $state("");
+  let statsOpen = $state(false);
+  let addModalOpen = $state(false);
+  let noiseSaveTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function readLsBool(key: string, fallback: boolean): boolean {
+    try {
+      const v = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+      if (v === "1") return true;
+      if (v === "0") return false;
+    } catch {
+      // ignore storage errors
+    }
+    return fallback;
+  }
+
+  function readLsNum(key: string, fallback: number, min: number, max: number): number {
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+      const n = raw ? Number(raw) : NaN;
+      if (Number.isFinite(n)) return Math.min(max, Math.max(min, n));
+    } catch {
+      // ignore storage errors
+    }
+    return fallback;
+  }
+
+  let rightCollapsed = $state(readLsBool("ticklite.pomo.rightCollapsed", false));
+  let rightPaneWidth = $state(readLsNum("ticklite.pomo.rightWidth", 340, 240, 560));
+  let resizingSplit = $state(false);
+  let splitStartX = 0;
+  let splitStartW = 340;
+  let splitRootEl: HTMLElement | undefined = $state();
+
+  function toggleRightCollapsed() {
+    rightCollapsed = !rightCollapsed;
+    try {
+      localStorage.setItem("ticklite.pomo.rightCollapsed", rightCollapsed ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
+
+  function startSplitResize(e: PointerEvent) {
+    e.preventDefault();
+    resizingSplit = true;
+    splitStartX = e.clientX;
+    splitStartW = rightPaneWidth;
+    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+  }
+
+  function onSplitMove(e: PointerEvent) {
+    if (!resizingSplit) return;
+    const dx = splitStartX - e.clientX;
+    const maxW = Math.max(280, Math.min(560, (splitRootEl?.clientWidth ?? 900) - 280));
+    rightPaneWidth = Math.round(Math.min(maxW, Math.max(240, splitStartW + dx)));
+  }
+
+  function onSplitUp() {
+    if (!resizingSplit) return;
+    resizingSplit = false;
+    try {
+      localStorage.setItem("ticklite.pomo.rightWidth", String(rightPaneWidth));
+    } catch {
+      // ignore
+    }
+  }
+
+  let pickerTasks = $derived.by(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    const base = store.items.filter((it) => it.status === "open" && it.kind !== "note");
+    const filtered = q ? base.filter((it) => it.title.toLowerCase().includes(q) || (it.list_name ?? "").toLowerCase().includes(q)) : base;
+    return filtered.slice(0, 40);
+  });
+
+  function listColorFor(uid: string): string {
+    return store.sidebar?.lists.find((l) => l.uid === uid)?.color || "var(--accent)";
+  }
+
+  async function togglePinkNoiseAuto() {
+    if (!store.focus) return;
+    const nextCfg = {
+      ...store.focus.config,
+      pink_noise_auto: !(store.focus.config.pink_noise_auto ?? false),
+    };
+    store.focus = await api.updateFocusConfig(nextCfg);
+    await store.notifyMutated({ sync: true, invalidate: true, focus: true });
+  }
+
+  function handlePinkNoiseVolume(e: Event) {
+    const val = Number((e.currentTarget as HTMLInputElement).value);
+    pinkNoise.setVolume(val);
+    if (!store.focus) return;
+    const nextCfg = { ...store.focus.config, pink_noise_volume: val };
+    clearTimeout(noiseSaveTimer);
+    noiseSaveTimer = setTimeout(async () => {
+      store.focus = await api.updateFocusConfig(nextCfg);
+      await store.notifyMutated({ sync: true, invalidate: true, focus: true });
+    }, 300);
+  }
+  let fullscreen = $state(false);
+  let modeTab = $state<"pomo" | "stopwatch">("pomo");
+
+  $effect(() => {
+    const fm = store.focus?.mode;
+    if (fm === "stopwatch") modeTab = "stopwatch";
+    else if (fm) modeTab = "pomo";
+  });
+
+  $effect(() => {
+    if (!pickerOpen && !addModalOpen && !fullscreen && !menuOpen) return;
+    return store.pushBackHandler(() => {
+      if (pickerOpen) {
+        pickerOpen = false;
+        return true;
+      }
+      if (addModalOpen) {
+        addModalOpen = false;
+        return true;
+      }
+      if (menuOpen) {
+        menuOpen = false;
+        return true;
+      }
+      if (fullscreen) {
+        fullscreen = false;
+        return true;
+      }
+      return false;
+    });
+  });
+
+  function openManualLogModal() {
+    manualStart = localDateTimeInput(new Date(Date.now() - 25 * 60_000));
+    manualEnd = localDateTimeInput(new Date());
+    addModalOpen = true;
+  }
+
+  let manualTaskUid = $state<string | null>(null);
+  let manualStart = $state(localDateTimeInput(new Date(Date.now() - 25 * 60_000)));
+  let manualEnd = $state(localDateTimeInput(new Date()));
+
+  function formatClock(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatHoursMins(totalMins: number): string {
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    const hs = localeCode() === "en-US" ? "h" : "ч";
+    const ms = localeCode() === "en-US" ? "m" : "м";
+    return `${h}${hs} ${m}${ms}`;
+  }
+
+  async function act(action: string, uid?: string, title?: string, deltaSecs?: number) {
+    store.focus = await api.focusAction(action, uid, title, deltaSecs);
+    await store.notifyMutated({ sync: true, invalidate: true, focus: true });
+  }
+
+  function switchMode(m: "pomo" | "stopwatch") {
+    modeTab = m;
+    if (m === "stopwatch" && store.focus?.mode !== "stopwatch") {
+      act("start_stopwatch", store.focus?.linked_item_uid ?? undefined, store.focus?.linked_item_title ?? undefined);
+    } else if (m === "pomo" && store.focus?.mode === "stopwatch") {
+      act("reset");
+    }
+  }
+
+  let ringProgress = $derived.by(() => {
+    const f = store.focus;
+    if (!f || f.target_secs <= 0) return 0;
+    return Math.min(1, Math.max(0, f.elapsed_secs / f.target_secs));
+  });
+
+  let groupedLog = $derived.by(() => {
+    const map = new Map<string, FocusLogEntryDto[]>();
+    for (const entry of store.focusLog) {
+      const d = new Date(entry.started_at);
+      const label = Number.isNaN(d.getTime())
+        ? entry.started_at.slice(0, 10)
+        : formatDateByPrefs(d, store.appPrefs.date_time, true);
+      const arr = map.get(label) ?? [];
+      arr.push(entry);
+      map.set(label, arr);
+    }
+    return Array.from(map.entries());
+  });
+
+  function timeRange(st: string, en: string): string {
+    const fmt = (s: string) => {
+      const d = new Date(s);
+      return Number.isNaN(d.getTime()) ? s.slice(11, 16) : formatTimeByPrefs(d, store.appPrefs.date_time);
+    };
+    return `${fmt(st)} - ${fmt(en)}`;
+  }
+
+  async function submitManualLog(e: Event) {
+    e.preventDefault();
+    const st = new Date(manualStart);
+    const en = new Date(manualEnd);
+    if (Number.isNaN(st.getTime()) || Number.isNaN(en.getTime()) || en <= st) {
+      store.showToast(isEn() ? "Check start and end times" : "Проверьте время начала и окончания");
+      return;
+    }
+    await api.addManualFocusRecord(manualTaskUid, st.toISOString(), en.toISOString(), "pomo");
+    addModalOpen = false;
+    await store.notifyMutated({ sync: true, invalidate: true, focus: true });
+  }
+</script>
+
+<svelte:window onpointermove={onSplitMove} onpointerup={onSplitUp} onpointercancel={onSplitUp} />
+
+<section class="focus-split" class:fullscreen class:right-collapsed={rightCollapsed} class:resizing-split={resizingSplit} bind:this={splitRootEl}>
+  {#if store.focus}
+    {@const f = store.focus}
+    <div class="left-timer">
+      <div class="left-top" class:pad-wc={(fullscreen || rightCollapsed) && isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
+        <button
+          type="button"
+          class="mobile-menu-btn"
+          onclick={() => (store.mobileDrawerOpen = !store.mobileDrawerOpen)}
+          aria-label={t("openMenu")}
+        >
+          <Icon name="menu" size={20} />
+        </button>
+        <div class="seg">
+          <button class:active={modeTab === "pomo"} onclick={() => switchMode("pomo")}>{t("pomoShort")}</button>
+          <button class:active={modeTab === "stopwatch"} onclick={() => switchMode("stopwatch")}>{t("stopwatch")}</button>
+        </div>
+        <div
+          class="left-actions"
+          role="presentation"
+          use:popoverScope={{ id: "pomo-menu", open: menuOpen, close: () => (menuOpen = false) }}
+          onclick={(e) => e.stopPropagation()}
+        >
+          <button
+            class="icon-btn"
+            onclick={() => store.openAiPanel("pomodoro", null, isEn() ? "Pomodoro & Focus" : "Pomodoro и фокус")}
+            title={isEn() ? "AI focus assistant" : "AI-ассистент по фокусу"}
+          >
+            <Icon name="sparkles" size={16} />
+          </button>
+          <button class="icon-btn" onclick={openManualLogModal} title={isEn() ? "Add focus record" : "Добавить запись фокуса"}>
+            <Icon name="plus" size={16} />
+          </button>
+          {#if !fullscreen && !platform.caps.is_mobile}
+            <button
+              type="button"
+              class="icon-btn toggle-right-btn"
+              class:active={rightCollapsed}
+              onclick={toggleRightCollapsed}
+              title={rightCollapsed
+                ? (isEn() ? "Show overview & focus log" : "Показать обзор и запись концентрации")
+                : (isEn() ? "Hide overview & focus log" : "Скрыть обзор и запись концентрации")}
+              aria-label={rightCollapsed
+                ? (isEn() ? "Show right panel" : "Показать правую панель")
+                : (isEn() ? "Hide right panel" : "Скрыть правую панель")}
+            >
+              <Icon name={rightCollapsed ? "chevrons-left" : "chevrons-right"} size={16} />
+            </button>
+          {/if}
+          <button class="icon-btn" onclick={() => (menuOpen = !menuOpen)} title={isEn() ? "Focus modes & settings" : "Режимы и настройки фокуса"}>
+            <Icon name="more-horizontal" size={16} />
+          </button>
+          {#if menuOpen}
+            <div class="focus-menu hairline-panel">
+              <button onclick={() => { fullscreen = !fullscreen; menuOpen = false; }}>
+                <Icon name={fullscreen ? "minimize" : "maximize"} size={14} />
+                <span>{fullscreen ? (isEn() ? "Exit fullscreen" : "Выйти из полноэкранного режима") : (isEn() ? "Fullscreen mode" : "Полноэкранный режим")}</span>
+              </button>
+              {#if !platform.caps.is_mobile && platform.caps.multi_window}
+              <button onclick={() => { menuOpen = false; api.openPopoutWindow("pomo-mini", "timer", isEn() ? "TickLite Mini Timer" : "TickLite Мини-таймер", true); }}>
+                <Icon name="external-link" size={14} />
+                <span>{isEn() ? "Mini timer (always on top)" : "Мини-режим (поверх окон)"}</span>
+              </button>
+              {/if}
+              <button onclick={() => { menuOpen = false; store.activeTab = "statistics"; }}>
+                <Icon name="bar-chart" size={14} />
+                <span>{isEn() ? "Open Statistics & Reports" : "Открыть Статистику и отчёты"}</span>
+              </button>
+              <button onclick={() => { statsOpen = !statsOpen; menuOpen = false; }}>
+                <Icon name="sliders" size={14} />
+                <span>{isEn() ? "Today progress summary" : "Краткий прогресс дня"}</span>
+              </button>
+              <button onclick={() => { menuOpen = false; store.focusSettingsOpen = true; }}>
+                <Icon name="settings" size={14} />
+                <span>{isEn() ? "Focus settings" : "Настройки фокусировки внимания"}</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      </div>
+
+      <div
+        class="picker-wrap"
+        role="presentation"
+        use:popoverScope={{ id: "pomo-picker", open: pickerOpen, close: () => (pickerOpen = false) }}
+        onclick={(e) => e.stopPropagation()}
+      >
+        <button class="focus-target-btn" onclick={() => { pickerQuery = ""; pickerOpen = !pickerOpen; }}>
+          <span>{f.linked_item_title ? f.linked_item_title : t("pomodoro")}</span>
+          <Icon name="chevron-right" size={14} />
+        </button>
+        {#if pickerOpen}
+          <div class="task-picker-scrim" role="presentation" onclick={() => (pickerOpen = false)}></div>
+          <div class="task-picker hairline-panel">
+            <div class="tp-sheet-handle" aria-hidden="true"></div>
+            <div class="tp-sheet-head">
+              <strong>{t("selectTask")}</strong>
+              <button type="button" class="tp-close" onclick={() => (pickerOpen = false)} aria-label={t("close")}>
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+            <input
+              type="text"
+              class="tp-search"
+              bind:value={pickerQuery}
+              placeholder={t("searchPlaceholder")}
+            />
+            <div class="tp-list">
+              <button
+                type="button"
+                class="tp-row tp-free"
+                class:active-task={!f.linked_item_uid}
+                onclick={() => { pickerOpen = false; act(f.phase === "idle" ? "reset" : "switch_task"); }}
+              >
+                <span class="tp-dot" style="background: var(--ink-muted)"></span>
+                <span class="tp-main">
+                  <span class="tp-title">{f.phase === "idle" ? t("freeFocus") : (localeCode() === "en-US" ? "Unlink task (keep timer)" : "Снять привязку (продолжить таймер)")}</span>
+                </span>
+                {#if !f.linked_item_uid}<Icon name="check" size={15} color="var(--accent)" />{/if}
+              </button>
+              {#each pickerTasks as it (it.uid)}
+                <button
+                  type="button"
+                  class="tp-row"
+                  class:active-task={f.linked_item_uid === it.uid}
+                  onclick={() => {
+                    pickerOpen = false;
+                    act(f.phase === "idle" ? "start_focus" : "switch_task", it.uid, it.title);
+                  }}
+                >
+                  <span class="tp-dot" style="background: {listColorFor(it.list_uid)}"></span>
+                  <span class="tp-main">
+                    <span class="tp-title">{it.title}</span>
+                    {#if it.list_name || it.due_at}
+                      <span class="tp-sub tabular">
+                        {it.list_name ?? ""}{it.list_name && it.due_at ? " · " : ""}{it.due_at ? formatDateByPrefs(new Date(it.due_at), store.appPrefs.date_time, true) : ""}
+                      </span>
+                    {/if}
+                  </span>
+                  {#if f.linked_item_uid === it.uid}<Icon name="check" size={15} color="var(--accent)" />{/if}
+                </button>
+              {/each}
+              {#if pickerTasks.length === 0}
+                <div class="tp-empty">{t("noResults")}</div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="ring-wrap">
+        <svg class="ring-svg" viewBox="0 0 220 220">
+          <circle class="ring-bg" cx="110" cy="110" r="96" />
+          <circle
+            class="ring-fg"
+            cx="110"
+            cy="110"
+            r="96"
+            style="stroke-dashoffset: {(1 - ringProgress) * 603.18};"
+          />
+        </svg>
+        <div class="ring-inner">
+          <div class="clock-display tabular">
+            {f.mode === "stopwatch" ? formatClock(f.elapsed_secs) : formatClock(f.remaining_secs)}
+          </div>
+          <div class="phase-sub">
+            {#if f.phase === "short_break"}{t("shortBreak")}
+            {:else if f.phase === "long_break"}{t("longBreak")}
+            {:else if f.mode === "stopwatch"}{t("stopwatch")}
+            {:else}{t("focusPhase")} · {f.config.pomo_minutes}{t("focusMinutesShort")}
+            {/if}
+          </div>
+        </div>
+      </div>
+
+      <div class="pomo-controls-stack">
+        <div class="pomo-primary-row">
+          <div class="pomo-slot-left">
+            {#if f.mode === "pomodoro"}
+              <button
+                type="button"
+                class="sec-pill delta-btn tabular"
+                onclick={() => act("adjust_secs", undefined, undefined, -300)}
+                title={isEn() ? "Subtract 5 minutes" : "Убавить 5 минут"}
+              >
+                {t("min5Minus")}
+              </button>
+            {/if}
+          </div>
+          <button type="button" class="start-btn" onclick={() => act("toggle_pause")}>
+            {f.running ? t("pause") : t("start")}
+          </button>
+          <div class="pomo-slot-right">
+            {#if f.mode === "pomodoro"}
+              <button
+                type="button"
+                class="sec-pill delta-btn tabular"
+                onclick={() => act("adjust_secs", undefined, undefined, 300)}
+                title={isEn() ? "Add 5 minutes" : "Добавить 5 минут"}
+              >
+                {t("min5Plus")}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if (f.phase === "short_break" || f.phase === "long_break") || (f.mode === "stopwatch" && f.elapsed_secs > 0) || f.phase !== "idle"}
+          <div class="pomo-secondary-row">
+            {#if f.phase === "short_break" || f.phase === "long_break"}
+              <button
+                type="button"
+                class="sec-icon-btn"
+                onclick={() => act("skip_break")}
+                title={t("skipBreak")}
+                aria-label={t("skipBreak")}
+              >
+                <Icon name="skip-forward" size={15} />
+              </button>
+            {/if}
+            {#if f.mode === "stopwatch" && f.elapsed_secs > 0}
+              <button
+                type="button"
+                class="sec-icon-btn"
+                onclick={() => act("finish_stopwatch")}
+                title={t("finish")}
+                aria-label={t("finish")}
+              >
+                <Icon name="check" size={15} />
+              </button>
+            {/if}
+            {#if f.phase !== "idle" && f.mode === "pomodoro"}
+              <button
+                type="button"
+                class="sec-icon-btn stop-series"
+                onclick={() => act("stop_series")}
+                title={t("stopCycle")}
+                aria-label={t("stopCycle")}
+              >
+                <Icon name="square" size={14} />
+              </button>
+            {/if}
+            {#if f.phase !== "idle"}
+              <button
+                type="button"
+                class="sec-icon-btn"
+                onclick={() => act("reset")}
+                title={t("reset")}
+                aria-label={t("reset")}
+              >
+                <Icon name="refresh" size={15} />
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="noise-capsule">
+        <button
+          type="button"
+          class="noise-play-btn"
+          class:active={pinkNoise.playing}
+          onclick={() => void pinkNoise.toggleManual(f.config.pink_noise_volume ?? 45)}
+          title={pinkNoise.playing
+            ? (isEn() ? "Pause pink noise" : "Поставить розовый шум на паузу")
+            : (isEn() ? "Play pink noise" : "Включить розовый шум")}
+        >
+          <Icon name={pinkNoise.playing ? "pause" : "headphones"} size={14} color={pinkNoise.playing ? "var(--accent)" : "currentColor"} />
+          <span>{t("pinkNoise")}</span>
+        </button>
+        <button
+          type="button"
+          class="noise-auto-pill"
+          class:active={Boolean(f.config.pink_noise_auto)}
+          onclick={() => void togglePinkNoiseAuto()}
+        >
+          {t("auto")}
+        </button>
+        <div class="noise-vol-wrap" title="{isEn() ? 'Pink noise volume' : 'Громкость розового шума'}: {pinkNoise.volume}%">
+          <Icon name={pinkNoise.volume === 0 ? "volume-x" : "volume-2"} size={13} color="var(--ink-muted)" />
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={pinkNoise.volume}
+            oninput={handlePinkNoiseVolume}
+            aria-label={t("pinkNoise")}
+          />
+          <span class="noise-pct tabular">{pinkNoise.volume}%</span>
+        </div>
+      </div>
+
+      {#if platform.caps.system_media_control}
+        <MediaControlCard {active} />
+      {/if}
+    </div>
+
+    {#if !fullscreen && !rightCollapsed}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="pomo-splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={isEn() ? "Resize overview panel" : "Изменить ширину панели обзора"}
+        onpointerdown={startSplitResize}
+      ></div>
+      <div
+        class="right-log"
+        class:pad-wc={isTauriRuntime() && platform.caps.is_desktop}
+        style={!platform.caps.is_mobile ? `width: ${rightPaneWidth}px;` : undefined}
+      >
+        <div class="right-head-row" data-tauri-drag-region>
+          <span class="right-head">{t("overview")}</span>
+          <div class="right-head-btns">
+            <button type="button" class="open-stats-pill" onclick={() => (store.activeTab = "statistics")}>
+              <Icon name="bar-chart" size={13} />
+              <span>{t("statistics")}</span>
+            </button>
+          </div>
+        </div>
+        <div class="overview-grid">
+          <div class="ov-card">
+            <div class="ov-lbl">{t("todayPomo")}</div>
+            <div class="ov-val tabular">{f.today_sessions}</div>
+          </div>
+          <div class="ov-card">
+            <div class="ov-lbl">{t("todayFocusTime")}</div>
+            <div class="ov-val tabular">{f.today_minutes}{t("focusMinutesShort")}</div>
+          </div>
+          <div class="ov-card">
+            <div class="ov-lbl">{t("totalPomo")}</div>
+            <div class="ov-val tabular">{f.total_sessions_all_time.toLocaleString(localeCode())}</div>
+          </div>
+          <div class="ov-card">
+            <div class="ov-lbl">{t("totalFocus")}</div>
+            <div class="ov-val tabular">{formatHoursMins(f.total_minutes_all_time)}</div>
+          </div>
+        </div>
+
+        {#if statsOpen}
+          <div class="stats-banner">
+            <span>
+              {isEn()
+                ? `Today's progress: ${f.today_sessions} / ${f.config.daily_goal} pomo · Avg session: ${f.total_sessions_all_time > 0 ? Math.round(f.total_minutes_all_time / f.total_sessions_all_time) : 25}${t("focusMinutesShort")}`
+                : `Прогресс сегодня: ${f.today_sessions} / ${f.config.daily_goal} помо · Среднее за сессию: ${f.total_sessions_all_time > 0 ? Math.round(f.total_minutes_all_time / f.total_sessions_all_time) : 25}${t("focusMinutesShort")}`}
+            </span>
+          </div>
+        {/if}
+
+        <div class="log-header">
+          <span>{t("focusLog")}</span>
+          <button class="icon-btn" onclick={openManualLogModal} title={t("manualFocus")}>
+            <Icon name="plus" size={16} />
+          </button>
+        </div>
+
+        <div class="timeline-scroll">
+          {#if groupedLog.length === 0}
+            <div class="empty-log">{t("noFocusLogs")}</div>
+          {:else}
+            {#each groupedLog as [dayLabel, entries]}
+              <div class="day-group">
+                <div class="day-lbl">{dayLabel}</div>
+                {#each entries as entry (entry.id)}
+                  <div class="log-row">
+                    <span class="log-dot"><Icon name="pomodoro" size={13} color="var(--accent)" /></span>
+                    <div class="log-main">
+                      <div class="log-time tabular">{timeRange(entry.started_at, entry.ended_at)}</div>
+                      <div class="log-title">{entry.item_title ?? t("freeFocus")}</div>
+                    </div>
+                    <span class="log-dur tabular">{Math.max(1, Math.round(entry.duration_sec / 60))}{t("focusMinutesShort")}</span>
+                    <button
+                      class="log-del"
+                      onclick={async () => { await api.deleteFocusRecord(entry.id); await store.notifyMutated({ sync: true, invalidate: true, focus: true }); }}
+                      title={isEn() ? "Delete entry" : "Удалить запись"}
+                    >
+                      <Icon name="close" size={13} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+    {/if}
+  {/if}
+</section>
+
+{#if addModalOpen}
+  <div class="backdrop" role="presentation" onclick={() => (addModalOpen = false)}>
+    <form class="add-modal hairline-panel" onclick={(e) => e.stopPropagation()} onsubmit={submitManualLog}>
+      <h4>{isEn() ? "Add focus record" : "Добавить запись концентрации"}</h4>
+      <label>
+        <span>{isEn() ? "Task (optional):" : "Задача (необязательно):"}</span>
+        <select bind:value={manualTaskUid}>
+          <option value={null}>{isEn() ? "No task linked" : "Без привязки к задаче"}</option>
+          {#each store.items.slice(0, 40) as it (it.uid)}
+            <option value={it.uid}>{it.title}</option>
+          {/each}
+        </select>
+      </label>
+      <label>
+        <span>{isEn() ? "Start:" : "Начало:"}</span>
+        <input type="datetime-local" bind:value={manualStart} />
+      </label>
+      <label>
+        <span>{isEn() ? "End:" : "Окончание:"}</span>
+        <input type="datetime-local" bind:value={manualEnd} />
+      </label>
+      <div class="modal-acts">
+        <button type="button" class="sec-pill" onclick={() => (addModalOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
+        <button type="submit" class="start-btn sm">{isEn() ? "Save" : "Сохранить"}</button>
+      </div>
+    </form>
+  </div>
+{/if}
+
+<style>
+  .mobile-menu-btn {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .mobile-menu-btn {
+    display: inline-flex;
+    min-width: 40px;
+    min-height: 40px;
+    align-items: center;
+    justify-content: center;
+  }
+  :global(html.is-mobile-ui) .focus-split {
+    flex-direction: column;
+    overflow-y: auto;
+    background: var(--bg-canvas);
+  }
+  :global(html.is-mobile-ui) .left-timer {
+    border-right: none;
+    padding: 10px 14px 18px;
+    flex: none;
+  }
+  :global(html.is-mobile-ui) .seg {
+    background: var(--bg-elevated);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  :global(html.is-mobile-ui) .seg button.active {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    box-shadow: none;
+  }
+  :global(html.is-mobile-ui) .focus-target-btn {
+    background: var(--bg-elevated);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 999px;
+    padding: 8px 16px;
+    width: 100%;
+    max-width: 340px;
+    justify-content: space-between;
+  }
+  :global(html.is-mobile-ui) .ring-fg {
+    stroke: var(--rail-ring-fill);
+    stroke-width: 7;
+    filter: none;
+  }
+  :global(html.is-mobile-ui) .ring-bg {
+    stroke: var(--rail-ring-track);
+    stroke-width: 7;
+  }
+  :global(html.is-mobile-ui) .noise-auto-pill.active {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    box-shadow: none;
+  }
+  :global(html.is-mobile-ui) .right-log {
+    width: 100%;
+    min-width: 0;
+    padding: 16px 14px 32px;
+    background: var(--bg-elevated);
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 20px 20px 0 0;
+    overflow: visible;
+  }
+  :global(html.is-mobile-ui) .start-controls {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  :global(html.is-mobile-ui) .start-btn {
+    min-height: 48px;
+    padding: 10px 36px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    box-shadow: none;
+  }
+  .focus-split {
+    flex: 1;
+    display: flex;
+    height: 100%;
+    background: var(--bg-canvas);
+    overflow: hidden;
+  }
+  .focus-split.fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+  }
+  .focus-split.resizing-split {
+    user-select: none;
+    cursor: col-resize;
+  }
+  .pomo-splitter {
+    width: 6px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    position: relative;
+    background: transparent;
+    border-left: 1px solid var(--border-subtle);
+    transition: background 0.14s ease, border-color 0.14s ease;
+    touch-action: none;
+  }
+  .pomo-splitter:hover,
+  .focus-split.resizing-split .pomo-splitter {
+    border-left-color: var(--accent);
+    background: rgba(var(--accent-rgb), 0.14);
+  }
+  .left-timer {
+    flex: 1;
+    min-width: 260px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 18px;
+    position: relative;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .left-top {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .left-top.pad-wc,
+  .right-log.pad-wc {
+    padding-top: 28px;
+  }
+  .seg {
+    display: flex;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 99px;
+    padding: 3px;
+    margin: 0 auto;
+  }
+  .seg button {
+    padding: 4px 14px;
+    border-radius: 99px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .seg button.active {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .left-actions {
+    display: flex;
+    gap: 6px;
+    position: relative;
+  }
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    color: var(--ink-secondary);
+    font-size: 16px;
+    display: grid;
+    place-items: center;
+  }
+  .icon-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .focus-menu {
+    position: absolute;
+    top: 34px;
+    right: 0;
+    width: 260px;
+    background: var(--bg-overlay);
+    border-radius: 10px;
+    padding: 6px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+  }
+  .focus-menu button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .focus-menu button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .picker-wrap {
+    margin-top: 28px;
+    position: relative;
+    max-width: 90%;
+  }
+  .focus-target-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ink-secondary);
+    font-size: 14px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    max-width: 340px;
+  }
+  .focus-target-btn span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .focus-target-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .task-picker-scrim,
+  .tp-sheet-handle,
+  .tp-sheet-head {
+    display: none;
+  }
+  .task-picker {
+    position: absolute;
+    top: 36px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 320px;
+    max-height: 320px;
+    background: var(--bg-overlay);
+    border-radius: 10px;
+    padding: 6px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .tp-search {
+    width: 100%;
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    flex-shrink: 0;
+  }
+  .tp-list {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 0;
+  }
+  .tp-row {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 7px 9px;
+    min-height: 32px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    width: 100%;
+  }
+  .tp-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .tp-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .tp-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: inherit;
+  }
+  .tp-sub {
+    font-size: 11px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tp-empty {
+    padding: 16px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+  }
+  .tp-row:hover,
+  .tp-row.active-task {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  :global(html.is-mobile-ui) .task-picker-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 6, 0.7);
+    z-index: 84;
+  }
+  :global(html.is-mobile-ui) .task-picker {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    transform: none;
+    width: 100%;
+    max-width: 100%;
+    max-height: 76dvh;
+    border-radius: 20px 20px 0 0;
+    padding: 8px 14px calc(18px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    z-index: 85;
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 -16px 46px rgba(0, 0, 0, 0.85);
+    gap: 10px;
+  }
+  :global(html.is-mobile-ui) .tp-sheet-handle {
+    display: block;
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+    align-self: center;
+    flex-shrink: 0;
+  }
+  :global(html.is-mobile-ui) .tp-sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+  :global(html.is-mobile-ui) .tp-close {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+  }
+  :global(html.is-mobile-ui) .tp-search {
+    padding: 10px 12px;
+    font-size: 15px !important;
+    border-radius: 10px;
+  }
+  :global(html.is-mobile-ui) .tp-row {
+    min-height: 48px;
+    padding: 9px 10px;
+    font-size: 14px;
+  }
+  :global(html.is-mobile-ui) .tp-title {
+    white-space: normal;
+    line-height: 1.28;
+  }
+  .delta-btn {
+    padding: 8px 11px !important;
+    font-family: var(--font-mono);
+    font-size: 12px !important;
+  }
+  .ring-wrap {
+    position: relative;
+    width: 240px;
+    height: 240px;
+    margin: 24px 0;
+    display: grid;
+    place-items: center;
+  }
+  .ring-svg {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+    filter: drop-shadow(0 0 6px rgba(var(--accent-rgb), 0.16));
+  }
+  .ring-bg {
+    fill: none;
+    stroke: var(--rail-ring-track);
+    stroke-width: 4.5;
+  }
+  .ring-fg {
+    fill: none;
+    stroke: var(--rail-ring-fill);
+    stroke-width: 5;
+    stroke-linecap: round;
+    stroke-dasharray: 603.18;
+    transition: stroke-dashoffset 0.35s linear;
+  }
+  .ring-inner {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .clock-display {
+    font-family: var(--font-mono);
+    font-size: 46px;
+    font-weight: 700;
+    color: var(--ink-primary);
+  }
+  .phase-sub {
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+  .pomo-controls-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: 360px;
+  }
+  .pomo-primary-row {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+  }
+  .pomo-slot-left {
+    display: flex;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+  .pomo-slot-right {
+    display: flex;
+    justify-content: flex-start;
+    min-width: 0;
+  }
+  .pomo-secondary-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .sec-icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 99px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--ink-secondary);
+    transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+  }
+  .sec-icon-btn:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
+  }
+  .sec-icon-btn.stop-series:hover {
+    color: var(--danger);
+    border-color: rgba(255, 77, 109, 0.45);
+  }
+  .start-btn {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    padding: 10px 28px;
+    min-width: 112px;
+    border-radius: 99px;
+    font-weight: 700;
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .start-btn.sm {
+    padding: 7px 16px;
+    min-width: 0;
+    border-radius: 8px;
+  }
+  .start-btn:hover {
+    background: var(--btn-primary-hover);
+  }
+  .sec-pill {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 99px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .toggle-right-btn.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .right-head-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .right-log {
+    width: 340px;
+    min-width: 240px;
+    max-width: 65%;
+    flex-shrink: 0;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow: hidden;
+  }
+  .right-head {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .right-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .open-stats-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .open-stats-pill:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .noise-capsule {
+    margin-top: 18px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    max-width: 100%;
+  }
+  .noise-play-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+  }
+  .noise-play-btn.active {
+    color: #ffffff;
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: none;
+  }
+  .noise-auto-pill {
+    padding: 4px 9px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+  }
+  .noise-auto-pill.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    font-weight: 600;
+  }
+  .noise-vol-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .noise-vol-wrap input[type="range"] {
+    width: 78px;
+    accent-color: var(--accent-solid);
+    cursor: pointer;
+  }
+  .noise-pct {
+    font-size: 11px;
+    color: var(--ink-muted);
+    min-width: 30px;
+  }
+  .overview-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .ov-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .ov-lbl {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+  .ov-val {
+    font-size: 20px;
+    font-weight: 700;
+    margin-top: 4px;
+  }
+  .stats-banner {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+  .log-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .timeline-scroll {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .day-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .day-lbl {
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-weight: 600;
+  }
+  .log-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .log-dot {
+    font-size: 13px;
+  }
+  .log-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .log-time {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+  .log-title {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .log-dur {
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .log-del {
+    color: var(--ink-muted);
+    font-size: 14px;
+  }
+  .empty-log {
+    color: var(--ink-muted);
+    padding: 20px 0;
+    text-align: center;
+  }
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 5, 0.78);
+    display: grid;
+    place-items: center;
+    z-index: 85;
+  }
+  .add-modal {
+    width: 400px;
+    max-width: 92vw;
+    background: var(--bg-elevated);
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .add-modal h4 { margin: 0 0 4px; }
+  .add-modal label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .add-modal select,
+  .add-modal input {
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 7px 10px;
+  }
+  .modal-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  :global(html.is-mobile-ui) .pomo-splitter {
+    display: none;
+  }
+  @media (max-width: 768px) {
+    .focus-split {
+      flex-direction: column;
+      overflow-y: auto;
+    }
+    .pomo-splitter {
+      display: none;
+    }
+    .left-timer {
+      flex: 0 0 auto;
+      overflow-y: visible;
+      border-bottom: 1px solid var(--border-subtle);
+      width: 100%;
+    }
+    .right-log {
+      width: 100% !important;
+      max-width: 100%;
+      flex: 0 0 auto;
+      overflow: visible;
+    }
+  }
+</style>

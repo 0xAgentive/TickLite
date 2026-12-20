@@ -1,0 +1,890 @@
+use std::collections::HashMap;
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use chrono::{DateTime, Local};
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Listener;
+#[cfg(not(desktop))]
+use tauri_plugin_notification::NotificationExt;
+#[cfg(desktop)]
+use ticklite_core::{
+    ai::{
+        build_agent_prompt, build_changeset_json_schema, build_context_payload, estimate_tokens,
+        preview_changeset,
+    },
+    sync_client::{
+        claim_remote_ai_job, complete_remote_ai_job, post_ai_worker_heartbeat,
+        push_remote_ai_job_progress, run_sync_cycle, AiWorkerHeartbeatReq, RemoteAiJobCompleteReq,
+        RemoteAiJobDto,
+    },
+    AiProposalResponseDto,
+};
+use ticklite_core::{
+    telegram::{render_telegram_message, send_telegram_message, TelegramEventContext},
+    Database, FocusPhase, FocusSignal, FocusTransition, NotificationPrefsDto,
+};
+
+use crate::diag;
+use crate::SharedState;
+
+static TG_DEDUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn format_duration_ru(secs: u32) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 && rem == 0 {
+        format!("{mins} мин")
+    } else if mins > 0 {
+        format!("{mins}м {rem}с")
+    } else {
+        format!("{secs} сек")
+    }
+}
+
+fn format_due_ru(due_opt: Option<&str>) -> String {
+    let Some(raw) = due_opt else {
+        return String::new();
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return dt.with_timezone(&Local).format("%d.%m %H:%M").to_string();
+    }
+    raw.chars().take(16).collect()
+}
+
+pub fn dispatch_telegram_transitions(
+    state_db: Arc<Mutex<Database>>,
+    transitions: Vec<FocusTransition>,
+    today_pomo: i64,
+) {
+    if transitions.is_empty() {
+        return;
+    }
+    let (prefs, resolved) = {
+        let Ok(db) = state_db.lock() else { return };
+        let prefs = db.get_telegram_prefs().unwrap_or_default();
+        if !prefs.enabled || prefs.bot_token.trim().is_empty() || prefs.chat_id.trim().is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        for tr in transitions {
+            let (mut title, mut list, mut due) = (
+                tr.item_title.clone().unwrap_or_default(),
+                String::new(),
+                String::new(),
+            );
+            if let Some(ref uid) = tr.item_uid {
+                if let Ok(Some(det)) = db.get_item_detail(uid) {
+                    if title.is_empty() {
+                        title = det.title;
+                    }
+                    list = det.list_name.unwrap_or_default();
+                    due = format_due_ru(det.due_at.as_deref());
+                }
+            }
+            items.push((tr, title, list, due));
+        }
+        (prefs, items)
+    };
+
+    let dedup = TG_DEDUP.get_or_init(|| Mutex::new(HashMap::new()));
+    let now_inst = Instant::now();
+    let time_str = Local::now().format("%H:%M").to_string();
+
+    for (tr, title, list, due) in resolved {
+        let (key, emoji, label) = match tr.signal {
+            FocusSignal::PomoStart => ("pomo_start", "🍅", "Фокус запущен"),
+            FocusSignal::PomoEnd => ("pomo_end", "✅", "Помодоро завершён"),
+            FocusSignal::BreakStart { is_long } => (
+                "break_start",
+                "☕",
+                if is_long {
+                    "Начался длинный перерыв"
+                } else {
+                    "Начался перерыв"
+                },
+            ),
+            FocusSignal::BreakEnd { .. } => ("break_end", "🔔", "Перерыв завершён"),
+            FocusSignal::PomoStop => ("pomo_stop", "🛑", "Фокус остановлен"),
+            FocusSignal::StopwatchEnd => ("stopwatch_end", "⏱", "Секундомер завершён"),
+        };
+
+        let ctx = TelegramEventContext {
+            event_key: key.into(),
+            emoji: emoji.into(),
+            event_label: label.into(),
+            task: title,
+            duration: format_duration_ru(tr.duration_secs),
+            time: time_str.clone(),
+            list,
+            due,
+            cycle: tr.completed_in_cycle,
+            today_pomo,
+        };
+        if !ctx.is_event_enabled(&prefs) {
+            continue;
+        }
+        let dedup_key = format!(
+            "{}:{}",
+            ctx.event_key,
+            tr.item_uid.as_deref().unwrap_or("global")
+        );
+        if let Ok(mut map) = dedup.lock() {
+            map.retain(|_, ts| now_inst.duration_since(*ts).as_secs_f32() < 60.0);
+            if let Some(prev) = map.get(&dedup_key) {
+                if now_inst.duration_since(*prev).as_secs_f32() < 5.0 {
+                    continue;
+                }
+            }
+            map.insert(dedup_key, now_inst);
+        }
+        let html = render_telegram_message(&prefs, &ctx);
+        let prefs_clone = prefs.clone();
+        tauri::async_runtime::spawn(async move {
+            let res = send_telegram_message(&prefs_clone, &html).await;
+            if !res.ok {
+                if let Some(err) = res.error {
+                    diag::log_err("telegram.send", &err);
+                }
+            }
+        });
+    }
+}
+
+pub fn dispatch_telegram_reminder(state_db: Arc<Mutex<Database>>, item_uid: &str, title: &str) {
+    let (prefs, list, due, today_pomo) = {
+        let Ok(db) = state_db.lock() else { return };
+        let prefs = db.get_telegram_prefs().unwrap_or_default();
+        if !prefs.enabled
+            || !prefs.events.task_reminder
+            || prefs.bot_token.trim().is_empty()
+            || prefs.chat_id.trim().is_empty()
+        {
+            return;
+        }
+        let (list, due) = db
+            .get_item_detail(item_uid)
+            .ok()
+            .flatten()
+            .map(|d| (d.list_name.unwrap_or_default(), format_due_ru(d.due_at.as_deref())))
+            .unwrap_or_default();
+        let (_, _, dp, _) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
+        (prefs, list, due, dp)
+    };
+    let ctx = TelegramEventContext {
+        event_key: "task_reminder".into(),
+        emoji: "⏰".into(),
+        event_label: "Напоминание".into(),
+        task: title.to_string(),
+        duration: "сейчас".into(),
+        time: Local::now().format("%H:%M").to_string(),
+        list,
+        due,
+        cycle: 0,
+        today_pomo,
+    };
+    let html = render_telegram_message(&prefs, &ctx);
+    tauri::async_runtime::spawn(async move {
+        let res = send_telegram_message(&prefs, &html).await;
+        if !res.ok {
+            if let Some(err) = res.error {
+                diag::log_err("telegram.reminder", &err);
+            }
+        }
+    });
+}
+
+fn dispatch_platform_notification(
+    app: &AppHandle,
+    notif_prefs: &NotificationPrefsDto,
+    title: &str,
+    body: &str,
+    item_uid: Option<String>,
+    reminder_id: Option<i64>,
+    kind: &str,
+    sound_override: Option<&str>,
+) -> bool {
+    #[cfg(desktop)]
+    {
+        crate::desktop::dispatch_desktop_notification(
+            app,
+            notif_prefs,
+            title,
+            body,
+            item_uid,
+            reminder_id,
+            kind,
+            sound_override,
+        )
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (item_uid, reminder_id, kind, sound_override);
+        if notif_prefs.mode != "off" {
+            if let Err(e) = app.notification().builder().title(title).body(body).show() {
+                diag::log_err("mobile.notification", &e);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Cross-platform background runtime loop:
+/// - 1s Pomodoro/Stopwatch tick + crash-safe DB persistence every 5s
+/// - 15s reminder queue poll (works even when WebView is hidden or on mobile)
+/// - 6s bidirectional Obsidian vault auto-sync on desktop
+/// - Desktop Remote AI CLI worker (heartbeat + claim/execute queued jobs from mobile)
+pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
+    #[cfg(desktop)]
+    spawn_remote_ai_worker(app.clone());
+
+    let app_bg = app;
+    tauri::async_runtime::spawn(async move {
+        let mut tick_counter: u64 = 0;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            tick_counter += 1;
+
+            let state = app_bg.state::<SharedState>();
+            let mut completed_evt = None;
+            let mut snap_opt = None;
+            let mut today_pomo = 0i64;
+            let mut persisted_state = None;
+            {
+                if let Ok(mut focus) = state.focus.lock() {
+                    if focus.running {
+                        completed_evt = focus.tick_one_sec();
+                        if completed_evt.is_some() || tick_counter % 5 == 0 {
+                            persisted_state =
+                                Some(focus.export_runtime_state(chrono::Utc::now().timestamp()));
+                        }
+                        if let Ok(db) = state.db.lock() {
+                            if let Ok((tc, tm, dc, dm)) = db.get_focus_totals() {
+                                today_pomo = dc;
+                                snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pst) = persisted_state {
+                if let Ok(mut db) = state.db.lock() {
+                    let _ = db.save_focus_runtime_state(&pst);
+                }
+            }
+
+            if let Some(evt) = completed_evt {
+                let mode_str = match evt.mode {
+                    ticklite_core::FocusMode::Pomodoro => "pomo",
+                    ticklite_core::FocusMode::Stopwatch => "stopwatch",
+                };
+                if evt.phase_finished == FocusPhase::Focus
+                    || evt.phase_finished == FocusPhase::Stopwatch
+                {
+                    if let Ok(mut db) = state.db.lock() {
+                        if let Err(e) = db.record_focus_session(
+                            evt.item_uid.as_deref(),
+                            evt.duration_secs,
+                            mode_str,
+                        ) {
+                            diag::log_err("runtime.record_focus_session", &e);
+                        }
+                    }
+                }
+                dispatch_telegram_transitions(
+                    Arc::clone(&state.db),
+                    evt.transitions.clone(),
+                    today_pomo + 1,
+                );
+                let (sounds_on, pomo_sound, break_sound, notif_prefs, lang) = state
+                    .db
+                    .lock()
+                    .ok()
+                    .map(|db| {
+                        let c = db.load_focus_config().unwrap_or_default();
+                        let ap = db.get_app_prefs().unwrap_or_default();
+                        (c.sounds_on, c.pomo_sound, c.break_sound, ap.notifications, ap.language)
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            true,
+                            "chime".into(),
+                            "bell".into(),
+                            NotificationPrefsDto::default(),
+                            "ru".into(),
+                        )
+                    });
+                let is_en = lang == "en";
+                let active_sound = if !sounds_on {
+                    "mute".to_string()
+                } else {
+                    match evt.phase_finished {
+                        FocusPhase::ShortBreak | FocusPhase::LongBreak => break_sound.clone(),
+                        _ => pomo_sound.clone(),
+                    }
+                };
+                let phase_str = match evt.phase_finished {
+                    FocusPhase::Focus => "focus",
+                    FocusPhase::ShortBreak => "short_break",
+                    FocusPhase::LongBreak => "long_break",
+                    FocusPhase::Stopwatch => "stopwatch",
+                    FocusPhase::Idle => "idle",
+                };
+                let (msg, toast_kind) = match evt.phase_finished {
+                    FocusPhase::Focus => (
+                        if is_en {
+                            "Focus session complete! Time for a break."
+                        } else {
+                            "Сессия фокуса завершена! Время перерыва."
+                        },
+                        "pomo_focus_done",
+                    ),
+                    FocusPhase::ShortBreak | FocusPhase::LongBreak => (
+                        if is_en {
+                            "Break is over! Ready to focus again."
+                        } else {
+                            "Перерыв завершён! Готовы продолжить фокус."
+                        },
+                        "pomo_break_done",
+                    ),
+                    _ => (
+                        if is_en { "Session complete" } else { "Сессия завершена" },
+                        "pomo",
+                    ),
+                };
+                let pomo_title = if is_en { "TickLite Pomodoro" } else { "TickLite Помодоро" };
+                let native_played = dispatch_platform_notification(
+                    &app_bg,
+                    &notif_prefs,
+                    pomo_title,
+                    msg,
+                    evt.item_uid.clone(),
+                    None,
+                    toast_kind,
+                    Some(active_sound.as_str()),
+                );
+                let _ = app_bg.emit(
+                    "pomo:completed",
+                    serde_json::json!({
+                        "phase_finished": phase_str,
+                        "sounds_on": sounds_on,
+                        "pomo_sound": active_sound,
+                        "break_sound": break_sound,
+                        "play_sound": sounds_on && active_sound != "mute" && !native_played,
+                    }),
+                );
+            }
+
+            if let Some(snap) = snap_opt {
+                #[cfg(desktop)]
+                if let Some(ref tid) = tray_id {
+                    if let Some(t) = app_bg.tray_by_id(tid) {
+                        let rem = snap.remaining_secs;
+                        let tip = if snap.running {
+                            format!("TickLite 🍅 {:02}:{:02}", rem / 60, rem % 60)
+                        } else {
+                            "TickLite — Local-First".to_string()
+                        };
+                        let _ = t.set_tooltip(Some(&tip));
+                    }
+                }
+                #[cfg(not(desktop))]
+                let _ = &tray_id;
+
+                #[cfg(desktop)]
+                let should_emit = app_bg.get_webview_window("main").is_some()
+                    || app_bg
+                        .webview_windows()
+                        .keys()
+                        .any(|k| k.starts_with("popout_"));
+                #[cfg(not(desktop))]
+                let should_emit = true;
+
+                if should_emit {
+                    let _ = app_bg.emit("pomo:tick", &snap);
+                }
+            }
+
+            // Poll reminder queue every 15s
+            if tick_counter % 15 == 0 {
+                #[cfg(desktop)]
+                let main_focused = app_bg
+                    .get_webview_window("main")
+                    .map(|w| {
+                        w.is_visible().unwrap_or(false)
+                            && !w.is_minimized().unwrap_or(false)
+                            && w.is_focused().unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                #[cfg(not(desktop))]
+                let main_focused = false;
+
+                if let Ok(mut db) = state.db.lock() {
+                    let app_prefs = db.get_app_prefs().unwrap_or_default();
+                    let notif_prefs = app_prefs.notifications;
+                    let is_en = app_prefs.language == "en";
+                    let tg_rem_on = db
+                        .get_telegram_prefs()
+                        .map(|p| p.enabled && p.events.task_reminder)
+                        .unwrap_or(false);
+                    let emit_in_app = match notif_prefs.mode.as_str() {
+                        "in_app" => true,
+                        "both" => true,
+                        "auto" | "smart" => main_focused,
+                        "system" => true,
+                        _ => false,
+                    };
+                    let notify_native = notif_prefs.mode != "off";
+                    if emit_in_app || notify_native || tg_rem_on {
+                        match db.poll_due_reminders() {
+                            Ok(due) => {
+                                drop(db);
+                                for d in due {
+                                    let mut native_played = false;
+                                    if notify_native {
+                                        let body = if notif_prefs.show_details == "hide" {
+                                            if is_en {
+                                                "Scheduled reminder".to_string()
+                                            } else {
+                                                "Запланированное напоминание".to_string()
+                                            }
+                                        } else {
+                                            d.title.clone()
+                                        };
+                                        let rem_title = if is_en {
+                                            "TickLite Reminder"
+                                        } else {
+                                            "Напоминание TickLite"
+                                        };
+                                        native_played = dispatch_platform_notification(
+                                            &app_bg,
+                                            &notif_prefs,
+                                            rem_title,
+                                            &body,
+                                            Some(d.item_uid.clone()),
+                                            Some(d.id),
+                                            "reminder",
+                                            Some(notif_prefs.ringtone.as_str()),
+                                        );
+                                    }
+                                    if emit_in_app {
+                                        let mut val = serde_json::to_value(&d).unwrap_or_else(|_| serde_json::json!({}));
+                                        if let Some(obj) = val.as_object_mut() {
+                                            obj.insert(
+                                                "play_sound".into(),
+                                                serde_json::Value::Bool(!native_played && notif_prefs.mode != "off"),
+                                            );
+                                        }
+                                        let _ = app_bg.emit("reminder:due", val);
+                                    }
+                                    if tg_rem_on {
+                                        dispatch_telegram_reminder(
+                                            Arc::clone(&state.db),
+                                            &d.item_uid,
+                                            &d.title,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                diag::log_err("runtime.poll_due_reminders", &e);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bidirectional Obsidian Vault Sync poller (desktop only, every 6s when enabled)
+            #[cfg(desktop)]
+            if tick_counter % 6 == 0 {
+                crate::desktop::poll_obsidian_sync_tick(&app_bg, &state);
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn resolve_desktop_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Desktop PC".to_string())
+}
+
+#[cfg(desktop)]
+fn spawn_remote_ai_worker(app: AppHandle) {
+    let busy = Arc::new(AtomicBool::new(false));
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut cached_provider = String::new();
+        let mut cached_models_json = "[]".to_string();
+        let mut last_discovery: Option<Instant> = None;
+        let mut last_heartbeat: Option<Instant> = None;
+        let mut hb_error_logged = false;
+        let device_name = resolve_desktop_device_name();
+
+        loop {
+            interval.tick().await;
+
+            let cfg_opt = {
+                let state = app.state::<SharedState>();
+                let res = state.db.lock().ok().and_then(|db| {
+                    let endpoint = db.get_setting("sync_endpoint").ok().flatten().unwrap_or_default();
+                    let token = db.get_setting("sync_token").ok().flatten().unwrap_or_default();
+                    let prefs = db.get_app_prefs().ok()?;
+                    Some((
+                        endpoint.trim().to_string(),
+                        token.trim().to_string(),
+                        db.device_id().to_string(),
+                        db.db_path().to_path_buf(),
+                        prefs.ai,
+                    ))
+                });
+                res
+            };
+
+            let Some((endpoint, token, device_id, db_path, ai_prefs)) = cfg_opt else {
+                continue;
+            };
+            if endpoint.is_empty()
+                || token.is_empty()
+                || !ai_prefs.remote_relay_enabled
+                || ai_prefs.provider_kind == "desktop_relay"
+            {
+                continue;
+            }
+
+            let needs_discovery = cached_provider != ai_prefs.provider_kind
+                || last_discovery
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(300))
+                    .unwrap_or(true);
+            if needs_discovery {
+                let api_base = if ai_prefs.api_base_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(ai_prefs.api_base_url.as_str())
+                };
+                let api_key = if ai_prefs.api_key.trim().is_empty() {
+                    None
+                } else {
+                    Some(ai_prefs.api_key.as_str())
+                };
+                let disc =
+                    crate::ai_runner::discover_models(&ai_prefs.provider_kind, api_base, api_key)
+                        .await;
+                cached_provider = ai_prefs.provider_kind.clone();
+                cached_models_json =
+                    serde_json::to_string(&disc.models).unwrap_or_else(|_| "[]".into());
+                last_discovery = Some(Instant::now());
+            }
+
+            let needs_heartbeat = last_heartbeat
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+                .unwrap_or(true);
+            if needs_heartbeat {
+                let hb = AiWorkerHeartbeatReq {
+                    device_id: device_id.clone(),
+                    device_name: device_name.clone(),
+                    provider_kind: ai_prefs.provider_kind.clone(),
+                    model_id: ai_prefs.model_id.clone(),
+                    models_json: cached_models_json.clone(),
+                };
+                match post_ai_worker_heartbeat(&endpoint, &token, &hb).await {
+                    Ok(()) => {
+                        hb_error_logged = false;
+                        last_heartbeat = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        last_heartbeat = Some(Instant::now());
+                        if !hb_error_logged {
+                            diag::log_err("ai_relay.heartbeat", &e);
+                            hb_error_logged = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if busy.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            match claim_remote_ai_job(&endpoint, &token, &device_id).await {
+                Ok(Some(job)) => {
+                    if busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        let app_job = app.clone();
+                        let ep_job = endpoint.clone();
+                        let tok_job = token.clone();
+                        let dev_job = device_id.clone();
+                        let db_path_job = db_path.clone();
+                        let prefs_job = ai_prefs.clone();
+                        let busy_job = Arc::clone(&busy);
+                        tauri::async_runtime::spawn(async move {
+                            execute_remote_ai_job(
+                                app_job,
+                                ep_job,
+                                tok_job,
+                                dev_job,
+                                db_path_job,
+                                prefs_job,
+                                job,
+                            )
+                            .await;
+                            busy_job.store(false, Ordering::SeqCst);
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if !hb_error_logged {
+                        diag::log_err("ai_relay.claim", &e);
+                        hb_error_logged = true;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+async fn execute_remote_ai_job(
+    app: AppHandle,
+    endpoint: String,
+    token: String,
+    device_id: String,
+    db_path: std::path::PathBuf,
+    mut ai_prefs: ticklite_core::AiPrefsDto,
+    job: RemoteAiJobDto,
+) {
+    let job_id = job.id.clone();
+    let _ = push_remote_ai_job_progress(
+        &endpoint,
+        &token,
+        &job_id,
+        "ПК принял задачу — синхронизация базы...",
+    )
+    .await;
+
+    // Best-effort pull before reading context so desktop sees the newest mobile tasks.
+    if let Ok(mut sync_db) = Database::open(&db_path, &device_id) {
+        if let Ok(rep) = run_sync_cycle(&mut sync_db, &endpoint, &token).await {
+            if rep.applied_ops > 0 {
+                let _ = app.emit("items:changed", "sync_pull");
+            }
+        }
+    }
+
+    if let Some(m) = job.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ai_prefs.model_id = m.to_string();
+    }
+    if let Some(ef) = job.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ai_prefs.effort = ef.to_string();
+    }
+    if ai_prefs.model_id.trim().is_empty() {
+        ai_prefs.model_id = "gemini-4-neon-high".into();
+    }
+
+    let built = {
+        let state = app.state::<SharedState>();
+        let ctx_res = state.db.lock().ok().and_then(|db| {
+            build_context_payload(
+                &db,
+                &job.scope,
+                job.scope_id.as_deref(),
+                job.exclude_protected,
+                50,
+            )
+            .ok()
+        });
+        let ctx_val = ctx_res.or_else(|| {
+            job.context_fallback_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        });
+        match ctx_val {
+            Some(ctx) => {
+                let sys = job
+                    .custom_system_prompt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(Some(ai_prefs.custom_system_prompt.as_str()));
+                let full_prompt = build_agent_prompt(&job.prompt, &ctx, sys);
+                let schema = build_changeset_json_schema();
+                let est = estimate_tokens(&full_prompt) + estimate_tokens(&schema.to_string());
+                Ok((full_prompt, schema, est))
+            }
+            None => Err("Не удалось построить контекст задачи на ПК.".to_string()),
+        }
+    };
+
+    let (full_prompt, schema, est_input_tokens) = match built {
+        Ok(v) => v,
+        Err(err_msg) => {
+            let _ = complete_remote_ai_job(
+                &endpoint,
+                &token,
+                &job_id,
+                &RemoteAiJobCompleteReq {
+                    status: "failed".into(),
+                    result_json: None,
+                    error: Some(err_msg),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    let prog_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prog_done = Arc::new(AtomicBool::new(false));
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+
+    let q_listener = Arc::clone(&prog_queue);
+    let jid_listener = job_id.clone();
+    let listener_id = app.listen("ai:progress", move |event| {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            if val.get("run_id").and_then(|v| v.as_str()) == Some(jid_listener.as_str()) {
+                if let Some(line) = val
+                    .get("line")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(mut q) = q_listener.lock() {
+                        if q.len() < 40 {
+                            q.push(line.chars().take(350).collect());
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let q_fwd = Arc::clone(&prog_queue);
+    let done_fwd = Arc::clone(&prog_done);
+    let cancel_fwd = Arc::clone(&cancelled_flag);
+    let ep_fwd = endpoint.clone();
+    let tok_fwd = token.clone();
+    let jid_fwd = job_id.clone();
+    let fwd_handle = tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(450));
+        loop {
+            tick.tick().await;
+            let batch: Vec<String> = q_fwd
+                .lock()
+                .ok()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            let msg = if !batch.is_empty() {
+                batch.join(" ")
+            } else {
+                String::new()
+            };
+            if let Ok(cancelled) = push_remote_ai_job_progress(&ep_fwd, &tok_fwd, &jid_fwd, &msg).await
+            {
+                if cancelled {
+                    cancel_fwd.store(true, Ordering::SeqCst);
+                    let _ = crate::ai_runner::cancel_ai_run(&jid_fwd);
+                    break;
+                }
+            }
+            if done_fwd.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    });
+
+    let res = crate::ai_runner::run_ai_proposal(
+        &app,
+        &ai_prefs,
+        &job_id,
+        &full_prompt,
+        &schema,
+        None,
+    )
+    .await;
+
+    app.unlisten(listener_id);
+    prog_done.store(true, Ordering::SeqCst);
+    let _ = fwd_handle.await;
+
+    if cancelled_flag.load(Ordering::SeqCst) {
+        return;
+    }
+
+    match res {
+        Ok((raw_output, next_sid, changeset)) => {
+            let diff_res = {
+                let state = app.state::<SharedState>();
+                state
+                    .db
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|db| preview_changeset(&db, &changeset).map_err(|e| e.to_string()))
+            };
+            match diff_res {
+                Ok(diff) => {
+                    let resp = AiProposalResponseDto {
+                        run_id: job_id.clone(),
+                        provider: ai_prefs.provider_kind,
+                        model_id: ai_prefs.model_id,
+                        session_id: next_sid,
+                        changeset,
+                        diff,
+                        raw_output,
+                        est_input_tokens,
+                    };
+                    let result_json = serde_json::to_string(&resp).ok();
+                    let _ = complete_remote_ai_job(
+                        &endpoint,
+                        &token,
+                        &job_id,
+                        &RemoteAiJobCompleteReq {
+                            status: "completed".into(),
+                            result_json,
+                            error: None,
+                        },
+                    )
+                    .await;
+                }
+                Err(err_msg) => {
+                    let _ = complete_remote_ai_job(
+                        &endpoint,
+                        &token,
+                        &job_id,
+                        &RemoteAiJobCompleteReq {
+                            status: "failed".into(),
+                            result_json: None,
+                            error: Some(err_msg),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(err_msg) => {
+            diag::log_err("ai_relay.execute", &err_msg);
+            let _ = complete_remote_ai_job(
+                &endpoint,
+                &token,
+                &job_id,
+                &RemoteAiJobCompleteReq {
+                    status: "failed".into(),
+                    result_json: None,
+                    error: Some(err_msg),
+                },
+            )
+            .await;
+        }
+    }
+}

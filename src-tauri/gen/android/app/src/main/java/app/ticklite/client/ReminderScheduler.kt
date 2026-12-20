@@ -1,0 +1,623 @@
+package app.ticklite.client
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.util.Locale
+
+object ReminderScheduler {
+  const val CHANNEL_ID = "ticklite_reminders"
+  const val PREFS_NAME = "ticklite_reminders_fired"
+  const val KEY_FIRED = "fired_ids"
+
+  const val ACTION_ALARM_FIRE = "app.ticklite.client.ACTION_REMINDER_ALARM"
+  const val ACTION_COMPLETE_TASK = "app.ticklite.client.ACTION_COMPLETE_TASK"
+  const val ACTION_SNOOZE_15M = "app.ticklite.client.ACTION_SNOOZE_15M"
+  const val ACTION_SNOOZE_1H = "app.ticklite.client.ACTION_SNOOZE_1H"
+  const val ACTION_SNOOZE_3H = "app.ticklite.client.ACTION_SNOOZE_3H"
+  const val ACTION_SNOOZE_TOMORROW = "app.ticklite.client.ACTION_SNOOZE_TOMORROW"
+  const val ACTION_START_FOCUS = "app.ticklite.client.ACTION_START_FOCUS"
+  const val ACTION_WONT_DO = "app.ticklite.client.ACTION_WONT_DO"
+
+  const val EXTRA_REMINDER_ID = "rem_id"
+  const val EXTRA_ITEM_UID = "item_uid"
+  const val EXTRA_NOTIF_ID = "notif_id"
+
+  private const val ALARM_REQ_CODE = 7701
+  private const val FIRED_TTL_MS = 7L * 86_400_000L
+  private const val DUE_LOOKBACK_MS = 48L * 3_600_000L
+
+  private val UTC_ISO_FMT: DateTimeFormatter = DateTimeFormatter
+    .ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+    .withZone(ZoneOffset.UTC)
+
+  private val TIME_HH_MM_FMT: DateTimeFormatter = DateTimeFormatter
+    .ofPattern("HH:mm", Locale.US)
+
+  private val FLEX_OFFSET_DT_FMT: DateTimeFormatter = DateTimeFormatterBuilder()
+    .parseCaseInsensitive()
+    .append(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+    .appendOffset("+HHmm", "Z")
+    .toFormatter(Locale.ROOT)
+
+  private data class NotifConfig(
+    val showDescription: Boolean = true,
+    val showChecklist: Boolean = true,
+    val showSubtasks: Boolean = true,
+    val quickActions: List<String> = listOf("complete", "snooze_15m", "snooze_1h"),
+    val accentColor: Int = NativeDbExecutor.DEFAULT_ACCENT_COLOR,
+    val language: String = "ru"
+  )
+
+  fun resolveDbFile(context: Context): File = NativeDbExecutor.resolveDbFile(context)
+
+  private fun parseLanguage(prefs: JSONObject?): String {
+    val raw = prefs?.optString("language", "ru")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    return if (raw.startsWith("en")) "en" else "ru"
+  }
+
+  private fun parseAccentHex(prefs: JSONObject?): String? {
+    if (prefs == null) return null
+    val customHex = prefs.optString("custom_accent", "").trim()
+    if (customHex.isNotEmpty()) {
+      val normalized = if (customHex.startsWith("#")) customHex else "#$customHex"
+      return try {
+        Color.parseColor(normalized)
+        normalized
+      } catch (_: Throwable) {
+        null
+      }
+    }
+    return when (prefs.optString("theme", "obsidian-neon")) {
+      "plum", "ticktick-plum" -> "#9B7ED9"
+      else -> "#8A04ED"
+    }
+  }
+
+  private fun colorFromHex(hex: String?): Int {
+    if (hex.isNullOrBlank()) return NativeDbExecutor.DEFAULT_ACCENT_COLOR
+    return try {
+      Color.parseColor(if (hex.startsWith("#")) hex else "#$hex")
+    } catch (_: Throwable) {
+      NativeDbExecutor.DEFAULT_ACCENT_COLOR
+    }
+  }
+
+  fun loadAppPrefsJson(context: Context): JSONObject? {
+    return NativeDbExecutor.withReadOnlyDb(context) { db ->
+      db.rawQuery("SELECT value FROM app_settings WHERE key = 'app_prefs_v1' LIMIT 1", emptyArray()).use { c ->
+        if (c.moveToFirst()) {
+          val raw = c.getString(0)
+          if (!raw.isNullOrBlank()) {
+            val json = JSONObject(raw)
+            NativeDbExecutor.cachePrefs(context, parseLanguage(json), parseAccentHex(json))
+            json
+          } else null
+        } else null
+      }
+    }
+  }
+
+  fun resolveAccentColor(context: Context): Int = NativeDbExecutor.getCachedAccentColor(context)
+
+  private fun loadNotifConfig(context: Context): NotifConfig {
+    val prefs = loadAppPrefsJson(context)
+    val lang = if (prefs != null) parseLanguage(prefs) else NativeDbExecutor.getCachedLanguage(context)
+    val accentColor = if (prefs != null) {
+      colorFromHex(parseAccentHex(prefs))
+    } else {
+      NativeDbExecutor.getCachedAccentColor(context)
+    }
+    val notifObj = prefs?.optJSONObject("notifications")
+      ?: return NotifConfig(accentColor = accentColor, language = lang)
+    val arr = notifObj.optJSONArray("quick_actions")
+    val actions = mutableListOf<String>()
+    if (arr != null) {
+      for (i in 0 until arr.length()) {
+        val id = arr.optString(i, "").trim()
+        if (id.isNotEmpty() && !actions.contains(id)) actions.add(id)
+      }
+    }
+    return NotifConfig(
+      showDescription = notifObj.optBoolean("show_description", true),
+      showChecklist = notifObj.optBoolean("show_checklist", true),
+      showSubtasks = notifObj.optBoolean("show_subtasks", true),
+      quickActions = if (actions.isEmpty()) listOf("complete", "snooze_15m", "snooze_1h") else actions.take(3),
+      accentColor = accentColor,
+      language = lang
+    )
+  }
+
+  fun logDiag(context: Context, level: String, event: String, message: String) {
+    try {
+      val logDir = File(context.dataDir, "logs")
+      if (!logDir.exists()) logDir.mkdirs()
+      val logFile = File(logDir, "ticklite-diag.jsonl")
+      if (logFile.exists() && logFile.length() > 2 * 1024 * 1024) {
+        logFile.writeText("")
+      }
+      val row = JSONObject().apply {
+        put("ts", formatUtcIso(System.currentTimeMillis()))
+        put("level", level)
+        put("source", "android")
+        put("event", event)
+        put("message", message)
+      }
+      logFile.appendText(row.toString() + "\n")
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun formatUtcIso(ms: Long): String = UTC_ISO_FMT.format(Instant.ofEpochMilli(ms))
+
+  fun parseIsoMillis(raw: String?): Long? {
+    if (raw.isNullOrBlank()) return null
+    val s = raw.trim()
+    val candidate = if (s.contains(' ') && !s.contains('T')) s.replace(' ', 'T') else s
+    return try {
+      Instant.parse(candidate).toEpochMilli()
+    } catch (_: Throwable) {
+      try {
+        OffsetDateTime.parse(candidate).toInstant().toEpochMilli()
+      } catch (_: Throwable) {
+        try {
+          OffsetDateTime.parse(candidate, FLEX_OFFSET_DT_FMT).toInstant().toEpochMilli()
+        } catch (_: Throwable) {
+          try {
+            LocalDateTime.parse(candidate).toInstant(ZoneOffset.UTC).toEpochMilli()
+          } catch (_: Throwable) {
+            try {
+              LocalDate.parse(candidate).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            } catch (_: Throwable) {
+              null
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun loadFiredMap(prefs: SharedPreferences, nowMs: Long): Pair<JSONObject, Boolean> {
+    var pruned = false
+    val raw = try {
+      prefs.getString(KEY_FIRED, null)
+    } catch (_: ClassCastException) {
+      // Legacy StringSet storage; migrate cleanly to JSONObject map
+      pruned = true
+      null
+    }
+    val out = JSONObject()
+    if (raw.isNullOrBlank()) return out to pruned
+    try {
+      val src = JSONObject(raw)
+      val keys = src.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val ts = src.optLong(k, -1L)
+        if (ts > 0L && (nowMs - ts) <= FIRED_TTL_MS) {
+          out.put(k, ts)
+        } else {
+          pruned = true
+        }
+      }
+    } catch (_: Throwable) {
+      pruned = true
+    }
+    return out to pruned
+  }
+
+  private fun saveFiredMap(prefs: SharedPreferences, map: JSONObject) {
+    prefs.edit().remove(KEY_FIRED).putString(KEY_FIRED, map.toString()).apply()
+  }
+
+  fun ensureChannel(context: Context, language: String? = null) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      val isEn = (language ?: NativeDbExecutor.getCachedLanguage(context)) == "en"
+      val chName = if (isEn) "TickLite Reminders" else "TickLite Напоминания"
+      val chDesc = if (isEn) {
+        "Task and focus reminders from TickLite"
+      } else {
+        "Напоминания о задачах и фокусе TickLite"
+      }
+      val existing = mgr.getNotificationChannel(CHANNEL_ID)
+      if (existing == null) {
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+          .build()
+        val ch = NotificationChannel(
+          CHANNEL_ID,
+          chName,
+          NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+          description = chDesc
+          enableVibration(true)
+          vibrationPattern = longArrayOf(0L, 180L, 100L, 180L)
+          setSound(soundUri, audioAttrs)
+        }
+        mgr.createNotificationChannel(ch)
+      } else if (existing.name?.toString() != chName || existing.description != chDesc) {
+        val updated = NotificationChannel(CHANNEL_ID, chName, existing.importance).apply {
+          description = chDesc
+        }
+        mgr.createNotificationChannel(updated)
+      }
+    }
+  }
+
+  private fun hasNotifPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS
+      ) == PackageManager.PERMISSION_GRANTED
+    } else {
+      true
+    }
+  }
+
+  fun scheduleNextAlarm(context: Context) {
+    val dbFile = resolveDbFile(context)
+    if (!dbFile.exists() || !dbFile.canRead()) return
+    val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+    // Fire any due reminders ONCE before querying only future pending alarms
+    fireDueRemindersNow(context)
+
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val nowMs = System.currentTimeMillis()
+    val nowIso = formatUtcIso(nowMs)
+    val (firedMap, pruned) = loadFiredMap(prefs, nowMs)
+    if (pruned) {
+      saveFiredMap(prefs, firedMap)
+    }
+
+    val nextTriggerMs: Long? = NativeDbExecutor.withReadOnlyDb(context) { db ->
+      var candidate: Long? = null
+      db.rawQuery(
+        """
+        SELECT rq.id, rq.item_uid, COALESCE(rq.snoozed_until, rq.trigger_at)
+        FROM reminder_queue rq
+        JOIN items i ON i.uid = rq.item_uid
+        LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
+        WHERE rq.status = 'pending'
+          AND i.status = 'open'
+          AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
+          AND COALESCE(rq.snoozed_until, rq.trigger_at) > ?
+        ORDER BY COALESCE(rq.snoozed_until, rq.trigger_at) ASC
+        LIMIT 5
+        """.trimIndent(),
+        arrayOf(nowIso)
+      ).use { c ->
+        while (c.moveToNext()) {
+          val remId = c.getLong(0)
+          val trigMs = parseIsoMillis(c.getString(2)) ?: continue
+          if (trigMs <= nowMs) continue
+          val key = "$remId:$trigMs"
+          if (firedMap.has(key)) continue
+          if (candidate == null || trigMs < candidate!!) {
+            candidate = trigMs
+          }
+        }
+      }
+      candidate
+    }
+
+    val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
+      action = ACTION_ALARM_FIRE
+    }
+    val pi = PendingIntent.getBroadcast(
+      context,
+      ALARM_REQ_CODE,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    val triggerAt = nextTriggerMs ?: run {
+      am.cancel(pi)
+      return
+    }
+
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+      } else {
+        am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+      }
+    } catch (se: SecurityException) {
+      logDiag(context, "warn", "alarm_exact_denied", se.message ?: "SecurityException")
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        } else {
+          am.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        }
+      } catch (e2: Throwable) {
+        logDiag(context, "error", "alarm_fallback_failed", e2.message ?: e2.javaClass.simpleName)
+      }
+    }
+  }
+
+  private fun buildRichBody(
+    db: SQLiteDatabase,
+    itemUid: String,
+    rawDesc: String?,
+    listName: String?,
+    timeFmt: String,
+    cfg: NotifConfig
+  ): Pair<String, String> {
+    val isEn = cfg.language == "en"
+    val lines = mutableListOf<String>()
+    val shortLine = when {
+      !listName.isNullOrBlank() -> "$listName · $timeFmt"
+      isEn -> "TickLite Reminder · $timeFmt"
+      else -> "Напоминание TickLite · $timeFmt"
+    }
+    if (cfg.showDescription && !rawDesc.isNullOrBlank()) {
+      val clean = rawDesc.trim().take(280)
+      lines.add(clean)
+    }
+    if (cfg.showChecklist && itemUid.isNotBlank()) {
+      try {
+        db.rawQuery(
+          "SELECT title, completed FROM checklist_items WHERE item_uid = ? ORDER BY sort_order ASC, id ASC LIMIT 6",
+          arrayOf(itemUid)
+        ).use { cc ->
+          while (cc.moveToNext()) {
+            val mark = if (cc.getInt(1) != 0) "☑" else "☐"
+            val t = cc.getString(0)?.trim().orEmpty()
+            if (t.isNotEmpty()) lines.add("$mark $t")
+          }
+        }
+      } catch (_: Throwable) {}
+    }
+    if (cfg.showSubtasks && itemUid.isNotBlank()) {
+      try {
+        db.rawQuery(
+          "SELECT title FROM items WHERE parent_uid = ? AND status = 'open' ORDER BY COALESCE(sort_order, 0) ASC LIMIT 4",
+          arrayOf(itemUid)
+        ).use { sc ->
+          while (sc.moveToNext()) {
+            val t = sc.getString(0)?.trim().orEmpty()
+            if (t.isNotEmpty()) lines.add("↳ $t")
+          }
+        }
+      } catch (_: Throwable) {}
+    }
+    val summary = if (lines.isNotEmpty()) lines.first().lines().first().take(90) else shortLine
+    val bigText = if (lines.isNotEmpty()) lines.joinToString("\n") else shortLine
+    return summary to bigText
+  }
+
+  fun fireDueRemindersNow(context: Context): Int {
+    val dbFile = resolveDbFile(context)
+    if (!dbFile.exists() || !dbFile.canRead()) return 0
+    if (!hasNotifPermission(context)) return 0
+
+    val cfg = loadNotifConfig(context)
+    val isEn = cfg.language == "en"
+    ensureChannel(context, cfg.language)
+
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val nowMs = System.currentTimeMillis()
+    val nowIso = formatUtcIso(nowMs)
+    val minus48hIso = formatUtcIso(nowMs - DUE_LOOKBACK_MS)
+    val (firedMap, pruned) = loadFiredMap(prefs, nowMs)
+    val fallbackTitle = if (isEn) "TickLite Task" else "Задача TickLite"
+    val timeFormatter = TIME_HH_MM_FMT.withZone(ZoneId.systemDefault())
+    var changed = pruned
+    var firedCount = 0
+
+    NativeDbExecutor.withReadOnlyDb(context) { db ->
+      db.rawQuery(
+        """
+        SELECT rq.id, rq.item_uid, i.title, COALESCE(rq.snoozed_until, rq.trigger_at),
+               COALESCE(NULLIF(TRIM(i.content), ''), NULLIF(TRIM(i.desc_text), '')),
+               COALESCE(i.list_name, (SELECT l2.name FROM lists l2 WHERE l2.uid = i.list_uid))
+        FROM reminder_queue rq
+        JOIN items i ON i.uid = rq.item_uid
+        LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
+        WHERE rq.status = 'pending'
+          AND i.status = 'open'
+          AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
+          AND COALESCE(rq.snoozed_until, rq.trigger_at) <= ?
+          AND COALESCE(rq.snoozed_until, rq.trigger_at) >= ?
+        ORDER BY COALESCE(rq.snoozed_until, rq.trigger_at) DESC
+        LIMIT 30
+        """.trimIndent(),
+        arrayOf(nowIso, minus48hIso)
+      ).use { c ->
+        val nm = NotificationManagerCompat.from(context)
+        while (c.moveToNext()) {
+          val remId = c.getLong(0)
+          val itemUid = c.getString(1) ?: ""
+          val title = c.getString(2)?.takeIf { it.isNotBlank() } ?: fallbackTitle
+          val trigMs = parseIsoMillis(c.getString(3)) ?: continue
+          if (trigMs > nowMs || (nowMs - trigMs) > DUE_LOOKBACK_MS) continue
+          val key = "$remId:$trigMs"
+          if (firedMap.has(key)) continue
+          val desc = c.getString(4)
+          val listName = c.getString(5)
+          val timeFmt = timeFormatter.format(Instant.ofEpochMilli(trigMs))
+          val (summary, bigText) = buildRichBody(db, itemUid, desc, listName, timeFmt, cfg)
+
+          postReminderNotification(context, nm, remId, itemUid, title, summary, bigText, cfg)
+          firedMap.put(key, nowMs)
+          changed = true
+          firedCount += 1
+        }
+      }
+    }
+
+    if (changed) {
+      saveFiredMap(prefs, firedMap)
+    }
+    return firedCount
+  }
+
+  private fun actionMeta(actionId: String, isEn: Boolean): Triple<String, String, Int>? {
+    return when (actionId) {
+      "complete" -> Triple(if (isEn) "Complete" else "Выполнить", ACTION_COMPLETE_TASK, 10000)
+      "snooze_15m" -> Triple(if (isEn) "+15m" else "+15 мин", ACTION_SNOOZE_15M, 20000)
+      "snooze_1h" -> Triple(if (isEn) "+1h" else "+1 ч", ACTION_SNOOZE_1H, 30000)
+      "snooze_3h" -> Triple(if (isEn) "+3h" else "+3 ч", ACTION_SNOOZE_3H, 40000)
+      "snooze_tomorrow" -> Triple(if (isEn) "Tomorrow" else "Завтра", ACTION_SNOOZE_TOMORROW, 50000)
+      "start_focus" -> Triple(if (isEn) "Start focus" else "Фокус", ACTION_START_FOCUS, 60000)
+      "wont_do" -> Triple(if (isEn) "Won't do" else "Не буду", ACTION_WONT_DO, 70000)
+      else -> null
+    }
+  }
+
+  private fun postReminderNotification(
+    context: Context,
+    nm: NotificationManagerCompat,
+    remId: Long,
+    itemUid: String,
+    title: String,
+    summaryText: String,
+    bigBodyText: String,
+    cfg: NotifConfig
+  ) {
+    val notifId = (remId.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
+    val isEn = cfg.language == "en"
+
+    val openIntent = Intent(context, ShortcutDispatchActivity::class.java).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      putExtra(MainActivity.EXTRA_OPEN_ITEM_UID, itemUid)
+    }
+    val openPi = PendingIntent.getActivity(
+      context,
+      notifId,
+      openIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    fun actionPi(actionName: String, reqOffset: Int): PendingIntent {
+      val act = Intent(context, ReminderActionReceiver::class.java).apply {
+        action = actionName
+        putExtra(EXTRA_REMINDER_ID, remId)
+        putExtra(EXTRA_ITEM_UID, itemUid)
+        putExtra(EXTRA_NOTIF_ID, notifId)
+      }
+      return PendingIntent.getBroadcast(
+        context,
+        notifId + reqOffset,
+        act,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+    }
+
+    val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+      .setSmallIcon(R.drawable.ic_stat_ticklite)
+      .setColor(cfg.accentColor)
+      .setContentTitle(title)
+      .setContentText(summaryText)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(bigBodyText))
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_REMINDER)
+      .setAutoCancel(true)
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setContentIntent(openPi)
+
+    cfg.quickActions.take(3).forEach { actId ->
+      val meta = actionMeta(actId, isEn) ?: return@forEach
+      builder.addAction(0, meta.first, actionPi(meta.second, meta.third))
+    }
+
+    try {
+      nm.notify(notifId, builder.build())
+    } catch (se: SecurityException) {
+      logDiag(context, "warn", "notif_notify_denied", se.message ?: "SecurityException")
+    }
+  }
+
+  fun showTestNotification(context: Context): Boolean {
+    val allowed = hasNotifPermission(context)
+    if (!allowed) {
+      logDiag(context, "warn", "notif_test_denied", "POST_NOTIFICATIONS not granted")
+      return false
+    }
+    val cfg = loadNotifConfig(context)
+    val isEn = cfg.language == "en"
+    ensureChannel(context, cfg.language)
+    val timeFmt = TIME_HH_MM_FMT.withZone(ZoneId.systemDefault()).format(Instant.now())
+    val lines = mutableListOf<String>()
+    if (cfg.showDescription) {
+      lines.add(
+        if (isEn) "Task description is displayed in a unified format."
+        else "Описание задачи отображается в едином формате."
+      )
+    }
+    if (cfg.showChecklist) {
+      if (isEn) {
+        lines.add("☐ Check checklist item")
+        lines.add("☑ Completed step")
+      } else {
+        lines.add("☐ Проверить пункт чек-листа")
+        lines.add("☑ Готовый шаг")
+      }
+    }
+    if (cfg.showSubtasks) {
+      lines.add(if (isEn) "↳ Subtask in notification shade" else "↳ Подзадача в шторке")
+    }
+    val fallbackBody = if (isEn) "TickLite Reminder · $timeFmt" else "Напоминание TickLite · $timeFmt"
+    val testTitle = if (isEn) "TickLite Notification Test · $timeFmt" else "Тест уведомлений TickLite · $timeFmt"
+    val summary = lines.firstOrNull() ?: fallbackBody
+    val bigText = if (lines.isNotEmpty()) lines.joinToString("\n") else fallbackBody
+    val nm = NotificationManagerCompat.from(context)
+    postReminderNotification(
+      context,
+      nm,
+      999001L,
+      "",
+      testTitle,
+      summary,
+      bigText,
+      cfg
+    )
+    logDiag(context, "info", "notif_test_posted", "id=999001 actions=${cfg.quickActions.joinToString(",")}")
+    return true
+  }
+
+  fun clearFiredKey(context: Context, remId: Long, @Suppress("UNUSED_PARAMETER") itemUid: String) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val (firedMap, pruned) = loadFiredMap(prefs, System.currentTimeMillis())
+    val prefix = "$remId:"
+    val toRemove = mutableListOf<String>()
+    val keys = firedMap.keys()
+    while (keys.hasNext()) {
+      val k = keys.next()
+      if (k.startsWith(prefix)) toRemove.add(k)
+    }
+    for (k in toRemove) firedMap.remove(k)
+    if (pruned || toRemove.isNotEmpty()) {
+      saveFiredMap(prefs, firedMap)
+    }
+  }
+}

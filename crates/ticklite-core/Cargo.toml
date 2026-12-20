@@ -1,0 +1,28 @@
+[package]
+name = "ticklite-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["sync-http"]
+sync-http = ["dep:reqwest", "dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+sha2.workspace = true
+hex.workspace = true
+flate2.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+csv.workspace = true
+ticklite-sync-proto.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

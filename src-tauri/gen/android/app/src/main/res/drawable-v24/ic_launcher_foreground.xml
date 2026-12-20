@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer neon bloom halo (open arc matching P5.jpg Panel 03) -->
+    <path
+        android:pathData="M78.94,48.70 A25.5,25.5 0 1,1 67.51,32.37"
+        android:fillColor="#00000000"
+        android:strokeColor="#2E8A04ED"
+        android:strokeWidth="12"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M78.94,48.70 A25.5,25.5 0 1,1 67.51,32.37"
+        android:fillColor="#00000000"
+        android:strokeColor="#599B2CFF"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round" />
+    <!-- Primary #8A04ED ring arc -->
+    <path
+        android:pathData="M78.94,48.70 A25.5,25.5 0 1,1 67.51,32.37"
+        android:fillColor="#00000000"
+        android:strokeColor="#A629FF"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round" />
+    <!-- Crisp inner highlight edge -->
+    <path
+        android:pathData="M78.94,48.70 A25.5,25.5 0 1,1 67.51,32.37"
+        android:fillColor="#00000000"
+        android:strokeColor="#E0A8FF"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round" />
+    <!-- Subtle dark glow under white checkmark for crisp separation -->
+    <path
+        android:pathData="M42,53.5 L51.5,63.5 L78.5,34.5"
+        android:fillColor="#00000000"
+        android:strokeColor="#40FFFFFF"
+        android:strokeWidth="8.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Bold pure white breakout checkmark -->
+    <path
+        android:pathData="M42,53.5 L51.5,63.5 L78.5,34.5"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

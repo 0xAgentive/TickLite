@@ -1,0 +1,228 @@
+import { splitTextWithLinks } from "./linkParser";
+
+export function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatInlineMarkdown(raw: string): string {
+  const parts: string[] = [];
+  let i = 0;
+  // Preserve inline `code` first so formatting/links inside backticks stay literal
+  const codeRe = /`([^`\n]+)`/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = codeRe.exec(raw)) !== null) {
+    if (m.index > last) {
+      parts.push(applyRichInline(raw.slice(last, m.index)));
+    }
+    parts.push(`<code class="md-inline-code">${escapeHtml(m[1])}</code>`);
+    last = m.index + m[0].length;
+    i = last;
+  }
+  if (i < raw.length) {
+    parts.push(applyRichInline(raw.slice(i)));
+  }
+  return parts.join("");
+}
+
+function applyRichInline(raw: string): string {
+  // Split around markdown links & bare URLs/paths BEFORE applying emphasis markers so URLs containing `_` stay intact
+  const segs = splitTextWithLinks(raw);
+  return segs
+    .map((seg) => {
+      if (seg.kind !== "text") {
+        const cls = seg.kind === "url" ? "md-ext-link" : "md-path-link";
+        const icon = seg.kind === "url" ? "↗ " : "📁 ";
+        return `<a href="#" class="${cls}" data-link-kind="${seg.kind}" data-link-target="${escapeHtml(seg.target)}" title="${escapeHtml(seg.target)}">${icon}${escapeHtml(seg.label)}</a>`;
+      }
+      let h = escapeHtml(seg.text);
+      h = h.replace(/==([^=\n]+)==/g, '<mark class="md-mark">$1</mark>');
+      h = h.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+      h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      h = h.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+      h = h.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+      h = h.replace(/(^|[\s(])_([^_\n]+)_([\s.,;:!?)]|$)/g, "$1<em>$2</em>$3");
+      return h;
+    })
+    .join("");
+}
+
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  return /^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(t);
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
+/**
+ * Obsidian-style Read Mode Markdown renderer (`BL-020`).
+ * Strictly escapes HTML, leaves zero raw Markdown tokens, renders headings, lists,
+ * interactive task checkboxes (`data-md-line`), quotes, fenced code, tables, and clickable links/paths (`BL-009`).
+ */
+export function renderMarkdownReadHtml(src: string | null | undefined): string {
+  const text = (src ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!text.trim()) {
+    return '<p class="md-empty">Описание отсутствует. Нажмите «Редактировать» или дважды кликните…</p>';
+  }
+
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block ```
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const langBadge = lang ? `<span class="md-code-lang">${escapeHtml(lang)}</span>` : "";
+      out.push(`<pre class="md-pre">${langBadge}<code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(---|\*\*\*|___)\s*$/.test(trimmed)) {
+      out.push('<hr class="md-hr" />');
+      i += 1;
+      continue;
+    }
+
+    // Heading h1..h6
+    const hMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = Math.min(6, hMatch[1].length);
+      out.push(`<h${lvl} class="md-h md-h${lvl}">${formatInlineMarkdown(hMatch[2].trim())}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const qLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote class="md-quote">${qLines.map(formatInlineMarkdown).join("<br/>")}</blockquote>`);
+      continue;
+    }
+
+    // GFM Table
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+        bodyRows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      const ths = headers.map((h) => `<th>${formatInlineMarkdown(h)}</th>`).join("");
+      const trs = bodyRows
+        .map(
+          (row) =>
+            `<tr>${headers.map((_, idx) => `<td>${formatInlineMarkdown(row[idx] ?? "")}</td>`).join("")}</tr>`,
+        )
+        .join("");
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+      continue;
+    }
+
+    // Bullet / task list (`- `, `* `, `+ `, `- [ ] `, `- [x] `)
+    const ulMatch = line.match(/^(\s*)[-*+]\s+(.*)$/);
+    if (ulMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^(\s*)[-*+]\s+(.*)$/);
+        if (!m) break;
+        const spaces = m[1].replace(/\t/g, "  ").length;
+        const depth = Math.min(6, Math.floor(spaces / 2));
+        const indentAttr = depth > 0 ? ` style="margin-left:${depth * 18}px"` : "";
+        const rawItem = m[2];
+        const chk = rawItem.match(/^\[( |x|X)\]\s+(.*)$/);
+        if (chk) {
+          const checked = chk[1].toLowerCase() === "x";
+          items.push(
+            `<li class="md-task-li"${indentAttr}><label class="md-task-lbl"><input type="checkbox" class="md-task-chk" data-md-line="${i}" ${checked ? "checked" : ""} /><span class="${checked ? "done" : ""}">${formatInlineMarkdown(chk[2])}</span></label></li>`,
+          );
+        } else {
+          items.push(`<li${indentAttr}>${formatInlineMarkdown(rawItem)}</li>`);
+        }
+        i += 1;
+      }
+      out.push(`<ul class="md-ul">${items.join("")}</ul>`);
+      continue;
+    }
+
+    // Ordered list (`1. `, `2) `)
+    const olMatch = line.match(/^(\s*)\d+[.)]\s+(.*)$/);
+    if (olMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^(\s*)\d+[.)]\s+(.*)$/);
+        if (!m) break;
+        const spaces = m[1].replace(/\t/g, "  ").length;
+        const depth = Math.min(6, Math.floor(spaces / 2));
+        const indentAttr = depth > 0 ? ` style="margin-left:${depth * 18}px"` : "";
+        items.push(`<li${indentAttr}>${formatInlineMarkdown(m[2])}</li>`);
+        i += 1;
+      }
+      out.push(`<ol class="md-ol">${items.join("")}</ol>`);
+      continue;
+    }
+
+    // Paragraph (consume consecutive non-block lines)
+    const pLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !lines[i].trim().startsWith("```") &&
+      !lines[i].trim().startsWith(">") &&
+      !/^\s{0,3}#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
+      !/^(---|\*\*\*|___)\s*$/.test(lines[i].trim())
+    ) {
+      pLines.push(lines[i]);
+      i += 1;
+    }
+    out.push(`<p class="md-p">${pLines.map(formatInlineMarkdown).join("<br/>")}</p>`);
+  }
+
+  return out.join("\n");
+}
+
+export function toggleCheckboxOnLine(markdown: string, lineIndex: number): string {
+  const normalized = markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  if (lineIndex < 0 || lineIndex >= lines.length) return markdown;
+  lines[lineIndex] = lines[lineIndex].replace(
+    /^(\s*[-*+]\s+)\[( |x|X)\](\s+)/,
+    (_all, pre, mark, post) => `${pre}[${mark === " " ? "x" : " "}]${post}`,
+  );
+  return lines.join("\n");
+}

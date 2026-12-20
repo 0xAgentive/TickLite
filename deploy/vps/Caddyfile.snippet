@@ -1,0 +1,19 @@
+# Caddy reverse proxy snippet for TickLite Sync Server (internal loopback port 3202)
+#
+# Host-installed Caddy:
+#   Append this block to /etc/caddy/Caddyfile, validate with `caddy validate --config /etc/caddy/Caddyfile`,
+#   and reload zero-downtime via `systemctl reload caddy`.
+#
+# Dockerized Caddy:
+#   Replace `127.0.0.1:3202` with your Docker host bridge gateway (e.g. `host.docker.internal:3202`
+#   with `extra_hosts: ["host.docker.internal:host-gateway"]` or the bridge IP), validate, and reload.
+
+sync.yourdomain.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3202 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

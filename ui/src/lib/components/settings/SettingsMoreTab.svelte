@@ -1,0 +1,884 @@
+<script lang="ts">
+  import {
+    api,
+    defaultAppPrefs,
+    type AppPrefsDto,
+    type MobileShortcutId,
+    type MobileSwipeActionId,
+  } from "../../api";
+  import { isEn, t } from "../../i18n.svelte";
+  import { platform } from "../../platform.svelte";
+  import { popoverScope } from "../../popover.svelte";
+  import { store } from "../../store.svelte";
+  import Icon from "../Icon.svelte";
+
+  interface TickLiteAndroidBridge {
+    setQuickBallEnabled?: (enabled: boolean) => string;
+    isQuickBallRunning?: () => boolean;
+    getAndroidPermissionsStatus?: () => string;
+  }
+
+  interface Props {
+    highlightedSettingId: string | null;
+    defaultListOpen?: boolean;
+    onPopoverDismissed?: () => void;
+    onBusyMsg: (msg: string | null) => void;
+  }
+
+  let {
+    highlightedSettingId,
+    defaultListOpen = $bindable(false),
+    onPopoverDismissed,
+    onBusyMsg,
+  }: Props = $props();
+
+  let defaultListSearch = $state("");
+  let remPresetNum = $state(15);
+  let remPresetUnit = $state<"M" | "H" | "D">("M");
+  let appLockPinDraft = $state("");
+  let appLockMsg = $state<string | null>(null);
+
+  let tplTitle = $state("");
+  let tplContent = $state("");
+  let tplPriority = $state("medium");
+  let tplTagsStr = $state("");
+  let tplChkStr = $state("");
+  let tplFormOpen = $state(false);
+
+  let quickBallRunning = $state<boolean | null>(null);
+  let canDrawOverlays = $state<boolean | null>(null);
+
+  let defaultListCur = $derived(
+    (store.sidebar?.lists ?? []).find((l) => l.uid === store.appPrefs.defaults.default_list_uid) ?? null,
+  );
+
+  function getBridge(): TickLiteAndroidBridge | undefined {
+    if (typeof window === "undefined") return undefined;
+    return (window as unknown as { TickLiteAndroid?: TickLiteAndroidBridge }).TickLiteAndroid;
+  }
+
+  function refreshQuickBallStatus() {
+    if (!platform.caps.is_mobile) return;
+    try {
+      const br = getBridge();
+      if (typeof br?.isQuickBallRunning === "function") {
+        quickBallRunning = Boolean(br.isQuickBallRunning());
+      }
+      const rawPerms = br?.getAndroidPermissionsStatus?.();
+      if (rawPerms) {
+        const parsed = JSON.parse(rawPerms) as { canDrawOverlays?: boolean };
+        canDrawOverlays = Boolean(parsed.canDrawOverlays);
+      }
+    } catch {
+      // ignore outside Android WebView
+    }
+  }
+
+  $effect(() => {
+    if (!platform.caps.is_mobile) return;
+    refreshQuickBallStatus();
+    const onFocus = () => refreshQuickBallStatus();
+    const onVis = () => {
+      if (document.visibilityState === "visible") refreshQuickBallStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  });
+
+  const SWIPE_ACTION_OPTIONS: { id: MobileSwipeActionId; labelRu: string; labelEn: string }[] = [
+    { id: "none", labelRu: "Не включено", labelEn: "Disabled" },
+    { id: "due", labelRu: "Срок исполнения", labelEn: "Due date" },
+    { id: "tags", labelRu: "Добавить тег", labelEn: "Tags" },
+    { id: "move", labelRu: "Переместить в", labelEn: "Move to list" },
+    { id: "priority", labelRu: "Приоритет", labelEn: "Priority" },
+    { id: "complete", labelRu: "Завершить", labelEn: "Complete" },
+    { id: "pin", labelRu: "Закрепить", labelEn: "Pin" },
+    { id: "focus", labelRu: "Фокус", labelEn: "Focus" },
+    { id: "subtask", labelRu: "Подзадача", labelEn: "Subtask" },
+    { id: "cancel", labelRu: "Не буду делать", labelEn: "Won't Do" },
+    { id: "duplicate", labelRu: "Дублировать", labelEn: "Duplicate" },
+    { id: "delete", labelRu: "Удалить", labelEn: "Delete" },
+  ];
+
+  const SHORTCUT_OPTIONS: { id: MobileShortcutId; labelRu: string; labelEn: string; icon: string }[] = [
+    { id: "quick_add", labelRu: "Новая задача", labelEn: "New Task", icon: "plus" },
+    { id: "today", labelRu: "Сегодня", labelEn: "Today", icon: "sun" },
+    { id: "tomorrow", labelRu: "Завтра", labelEn: "Tomorrow", icon: "sunrise" },
+    { id: "next7", labelRu: "Следующие 7 дней", labelEn: "Next 7 Days", icon: "calendar-week" },
+    { id: "inbox", labelRu: "Входящие", labelEn: "Inbox", icon: "inbox" },
+    { id: "all", labelRu: "Все задачи", labelEn: "All Tasks", icon: "layers" },
+    { id: "focus", labelRu: "Фокус", labelEn: "Focus", icon: "pomodoro" },
+    { id: "search", labelRu: "Поиск", labelEn: "Search", icon: "search" },
+  ];
+
+  function updateSwipeSlot(side: "left" | "right", idx: number, val: MobileSwipeActionId) {
+    const cur = store.appPrefs.mobile_swipes ?? { left: ["tags", "none", "move"], right: ["due", "delete"] };
+    const nextSide = [...cur[side]];
+    nextSide[idx] = val;
+    void store.saveAppPrefs({ mobile_swipes: { ...cur, [side]: nextSide } });
+  }
+
+  function toggleMobileShortcut(id: MobileShortcutId) {
+    const cur = store.appPrefs.mobile_shortcuts ?? ["quick_add", "today", "focus", "search"];
+    if (cur.includes(id)) {
+      if (cur.length <= 1) return;
+      void store.saveAppPrefs({ mobile_shortcuts: cur.filter((x) => x !== id) });
+    } else if (cur.length < 4) {
+      void store.saveAppPrefs({ mobile_shortcuts: [...cur, id] });
+    } else {
+      store.showToast(isEn() ? "Up to 4 launcher shortcuts allowed" : "Можно выбрать не более 4 ярлыков");
+    }
+  }
+
+  function toggleQuickBall(enabled: boolean) {
+    try {
+      const br = getBridge();
+      if (typeof br?.setQuickBallEnabled === "function") {
+        const res = br.setQuickBallEnabled(enabled);
+        refreshQuickBallStatus();
+        if (res === "permission_required") {
+          store.showToast(isEn() ? "Grant overlay permission, then enable again" : "Выдайте разрешение «Поверх других окон», затем включите снова");
+          void store.saveAppPrefs({ mobile_quick_ball: false });
+          return;
+        }
+        if (res === "error") {
+          store.showToast(isEn() ? "Failed to start Quick Ball" : "Не удалось запустить Быстрый мяч");
+          void store.saveAppPrefs({ mobile_quick_ball: false });
+          return;
+        }
+      }
+    } catch {
+      // ignore outside Android WebView
+    }
+    void store.saveAppPrefs({ mobile_quick_ball: enabled });
+  }
+
+  function updateSmartRecog(patch: Partial<AppPrefsDto["smart_recognition"]>) {
+    void store.saveAppPrefs({
+      smart_recognition: { ...store.appPrefs.smart_recognition, ...patch },
+    });
+  }
+
+  function updateDefaults(patch: Partial<AppPrefsDto["defaults"]>) {
+    void store.saveAppPrefs({
+      defaults: {
+        ...store.appPrefs.defaults,
+        ...patch,
+      },
+    });
+  }
+
+  function resetDefaultsSection() {
+    void store.saveAppPrefs({
+      defaults: { ...defaultAppPrefs().defaults },
+    });
+    store.showToast(isEn() ? "Defaults reset" : "Значения по умолчанию сброшены");
+  }
+
+  function formatReminderPresetLabel(preset: string): string {
+    const clean = preset.replace(/^TRIGGER:/, "");
+    if (clean === "PT0S") return t("onTime");
+    const mMin = clean.match(/^-PT(\d+)M$/);
+    if (mMin) return isEn() ? `${mMin[1]}m before` : `За ${mMin[1]} мин`;
+    const mHour = clean.match(/^-PT(\d+)H$/);
+    if (mHour) return isEn() ? `${mHour[1]}h before` : `За ${mHour[1]} ч`;
+    const mDay = clean.match(/^-P(\d+)D$/);
+    if (mDay) return isEn() ? `${mDay[1]}d before` : `За ${mDay[1]} д`;
+    return clean;
+  }
+
+  function addCustomReminderPreset() {
+    const val = Math.max(0, Math.min(365, Math.round(Number(remPresetNum) || 0)));
+    const token = val === 0 ? "PT0S" : remPresetUnit === "D" ? `-P${val}D` : `-PT${val}${remPresetUnit}`;
+    const cur = store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"];
+    if (cur.includes(token)) return;
+    updateDefaults({ reminder_presets: [...cur, token] });
+  }
+
+  function removeCustomReminderPreset(token: string) {
+    const cur = store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"];
+    const next = cur.filter((x) => x !== token);
+    if (next.length === 0) return;
+    updateDefaults({ reminder_presets: next });
+  }
+
+  async function saveNewAppLockPin(e?: Event) {
+    e?.preventDefault();
+    appLockMsg = null;
+    const clean = appLockPinDraft.trim();
+    if (clean.length < 3) {
+      appLockMsg = isEn() ? "Enter at least 3 characters for PIN/password" : "Введите минимум 3 символа для PIN/пароля";
+      return;
+    }
+    const ok = await api.setAppLockPin(clean);
+    store.hasAppLockPin = ok;
+    await store.saveAppPrefs({ app_lock_enabled: ok });
+    appLockPinDraft = "";
+    appLockMsg = platform.caps.is_desktop
+      ? (isEn() ? "Unlock password saved (Ctrl+Alt+L)" : "Пароль разблокировки сохранён (Ctrl+Alt+L)")
+      : (isEn() ? "Unlock PIN saved" : "PIN-код разблокировки сохранён");
+  }
+
+  async function removeAppLockPin() {
+    appLockMsg = null;
+    await api.setAppLockPin("");
+    store.hasAppLockPin = false;
+    store.appLocked = false;
+    await store.saveAppPrefs({ app_lock_enabled: false });
+    appLockMsg = isEn() ? "Password protection disabled" : "Защита паролем отключена";
+  }
+
+  async function saveNewTemplate(e: Event) {
+    e.preventDefault();
+    if (!tplTitle.trim()) return;
+    await api.saveTaskTemplate({
+      title: tplTitle.trim(),
+      content: tplContent.trim() || null,
+      priority: tplPriority,
+      tags: tplTagsStr.split(",").map((s) => s.trim()).filter(Boolean),
+      checklist: tplChkStr.split("\n").map((s) => s.trim()).filter(Boolean),
+    });
+    tplTitle = "";
+    tplContent = "";
+    tplTagsStr = "";
+    tplChkStr = "";
+    tplFormOpen = false;
+    await store.refreshTemplates();
+    onBusyMsg(isEn() ? "Task template saved" : "Шаблон задачи сохранён");
+  }
+</script>
+
+{#if platform.caps.is_mobile}
+  <div class="st-subhead" data-setting-id="mobile_gestures" class:setting-pulse={highlightedSettingId === "mobile_gestures"}>{isEn() ? "Swipe Gestures" : "Жесты (свайпы задач)"}</div>
+  <div class="st-card">
+    <div class="st-note">{isEn() ? "Configure quick actions revealed when swiping left or right on a task." : "Настройте быстрые действия при свайпе задачи влево и вправо."}</div>
+    <div class="card-title">{isEn() ? "Swipe Left" : "Свайп влево"}</div>
+    {#each [isEn() ? "Left" : "Влево", isEn() ? "Center" : "Центр", isEn() ? "Right" : "Справа"] as slotLbl, si}
+      <div class="st-row">
+        <span class="st-row-lbl">{slotLbl}</span>
+        <select
+          class="st-select"
+          value={store.appPrefs.mobile_swipes?.left?.[si] ?? "none"}
+          onchange={(e) => updateSwipeSlot("left", si, (e.currentTarget as HTMLSelectElement).value as MobileSwipeActionId)}
+        >
+          {#each SWIPE_ACTION_OPTIONS as opt (opt.id)}
+            <option value={opt.id}>{isEn() ? opt.labelEn : opt.labelRu}</option>
+          {/each}
+        </select>
+      </div>
+    {/each}
+    <div class="card-title" style="margin-top:8px;">{isEn() ? "Swipe Right" : "Свайп вправо"}</div>
+    {#each [isEn() ? "Left" : "Влево", isEn() ? "Right" : "Справа"] as slotLbl, si}
+      <div class="st-row">
+        <span class="st-row-lbl">{slotLbl}</span>
+        <select
+          class="st-select"
+          value={store.appPrefs.mobile_swipes?.right?.[si] ?? "none"}
+          onchange={(e) => updateSwipeSlot("right", si, (e.currentTarget as HTMLSelectElement).value as MobileSwipeActionId)}
+        >
+          {#each SWIPE_ACTION_OPTIONS as opt (opt.id)}
+            <option value={opt.id}>{isEn() ? opt.labelEn : opt.labelRu}</option>
+          {/each}
+        </select>
+      </div>
+    {/each}
+    <div class="btn-row end">
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => void store.saveAppPrefs({ mobile_swipes: { left: ["tags", "none", "move"], right: ["due", "delete"] } })}
+      >
+        {isEn() ? "Reset gestures" : "Сбросить настройки"}
+      </button>
+    </div>
+  </div>
+
+  <div class="st-subhead" data-setting-id="mobile_quick_add_cfg" class:setting-pulse={highlightedSettingId === "mobile_quick_add_cfg"}>{isEn() ? "Quick Add" : "Быстрое добавление задач"}</div>
+  <div class="st-group">
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Quick Add button (+)" : "Быстрое добавление (+)"}</div>
+        <div class="st-note">{isEn() ? "Floating + button inside task list." : "Плавающая кнопка «+» в списке задач."}</div>
+      </div>
+      <input type="checkbox" checked={store.appPrefs.mobile_quick_add_bar !== false} onchange={(e) => void store.saveAppPrefs({ mobile_quick_add_bar: (e.currentTarget as HTMLInputElement).checked })} />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Ongoing status-bar notification" : "Строка состояния (уведомление быстрого ввода)"}</div>
+        <div class="st-note">{isEn() ? "Persistent quick-add shortcut in Android notification shade." : "Постоянная строка быстрого добавления в шторке Android."}</div>
+      </div>
+      <input type="checkbox" checked={Boolean(store.appPrefs.mobile_ongoing_notif)} onchange={(e) => void store.saveAppPrefs({ mobile_ongoing_notif: (e.currentTarget as HTMLInputElement).checked })} />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">
+          {isEn() ? "Quick Ball (overlay bubble)" : "Быстрый мяч (поверх экрана)"}
+          {#if quickBallRunning !== null}
+            <span class="qb-pill" class:ok={quickBallRunning}>
+              {quickBallRunning ? (isEn() ? "Active" : "Активен") : (isEn() ? "Stopped" : "Остановлен")}
+            </span>
+          {/if}
+        </div>
+        <div class="st-note">
+          {isEn() ? "Draggable + bubble on desktop / other apps." : "Плавающий значок «+» поверх рабочего стола и приложений."}
+          {#if canDrawOverlays === false}
+            <span style="color:var(--warn);"> · {isEn() ? "Overlay permission required" : "Нужно разрешение «Поверх окон»"}</span>
+          {/if}
+        </div>
+      </div>
+      <input type="checkbox" checked={Boolean(store.appPrefs.mobile_quick_ball)} onchange={(e) => toggleQuickBall((e.currentTarget as HTMLInputElement).checked)} />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Text selection menu" : "Меню выбора текста"}</div>
+        <div class="st-note">{isEn() ? "Show TickLite in Android text selection actions." : "Показывать TickLite в меню выделенного текста Android."}</div>
+      </div>
+      <input type="checkbox" checked={store.appPrefs.mobile_process_text !== false} onchange={(e) => void store.saveAppPrefs({ mobile_process_text: (e.currentTarget as HTMLInputElement).checked })} />
+    </div>
+  </div>
+
+  <div class="st-subhead" data-setting-id="mobile_shortcuts_cfg" class:setting-pulse={highlightedSettingId === "mobile_shortcuts_cfg"}>
+    {isEn() ? "App Icon Shortcuts" : "Ярлыки иконки приложения"} ({(store.appPrefs.mobile_shortcuts ?? ["quick_add", "today", "focus", "search"]).length}/4)
+  </div>
+  <div class="st-card">
+    <div class="st-note">{isEn() ? "Long press the app icon for quick actions (up to 4)." : "Длинное нажатие на значок приложения (не более 4 опций)."}</div>
+    <div class="shortcut-pick-grid">
+      {#each SHORTCUT_OPTIONS as sc (sc.id)}
+        {@const active = (store.appPrefs.mobile_shortcuts ?? ["quick_add", "today", "focus", "search"]).includes(sc.id)}
+        <button type="button" class="sc-opt-btn" class:active onclick={() => toggleMobileShortcut(sc.id)}>
+          <span class="sc-opt-left">
+            <Icon name={sc.icon} size={15} color={active ? "var(--accent-text)" : "currentColor"} />
+            <span>{isEn() ? sc.labelEn : sc.labelRu}</span>
+          </span>
+          {#if active}<Icon name="check" size={14} color="var(--accent-text)" />{/if}
+        </button>
+      {/each}
+    </div>
+  </div>
+{/if}
+
+<div class="st-subhead">{t("smartRecognitionTitle")}</div>
+<div class="st-group">
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Parse date in quick add" : "Распознавание даты в быстром вводе"}</span>
+    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_date} onchange={(e) => updateSmartRecog({ parse_date: (e.currentTarget as HTMLInputElement).checked })} />
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Strip recognized date text" : "Удалять распознанный текст даты"}</span>
+    <input type="checkbox" checked={store.appPrefs.smart_recognition.strip_date_text} onchange={(e) => updateSmartRecog({ strip_date_text: (e.currentTarget as HTMLInputElement).checked })} />
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Parse #tags" : "Распознавание #меток"}</span>
+    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_tags} onchange={(e) => updateSmartRecog({ parse_tags: (e.currentTarget as HTMLInputElement).checked })} />
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Strip recognized tag text" : "Удалять текст распознанных меток"}</span>
+    <input type="checkbox" checked={store.appPrefs.smart_recognition.strip_tag_text} onchange={(e) => updateSmartRecog({ strip_tag_text: (e.currentTarget as HTMLInputElement).checked })} />
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Fetch title from URL" : "Разбор заголовка из URL"}</span>
+    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_url_title} onchange={(e) => updateSmartRecog({ parse_url_title: (e.currentTarget as HTMLInputElement).checked })} />
+  </div>
+</div>
+
+<div class="st-subhead" data-setting-id="defaults_more" class:setting-pulse={highlightedSettingId === "defaults_more"}>{t("defaultsTitle")}</div>
+<div class="st-group">
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Default date" : "Дата по умолчанию"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.default_date} onchange={(e) => updateDefaults({ default_date: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["defaults"]["default_date"] })}>
+      <option value="none">{t("priorityNone")}</option>
+      <option value="today">{t("today")}</option>
+      <option value="tomorrow">{t("tomorrow")}</option>
+    </select>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Date display format" : "Формат даты"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.date_format} onchange={(e) => updateDefaults({ date_format: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["defaults"]["date_format"] })}>
+      <option value="date">{isEn() ? "Date (Dec 18)" : "Дата (18 дек)"}</option>
+      <option value="relative">{isEn() ? "Relative (in 2d)" : "Относительная (через 2 дн)"}</option>
+    </select>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Default duration" : "Продолжительность по умолчанию"}</span>
+    <div class="st-ctrl">
+      <select
+        class="st-select"
+        value={[0, 15, 30, 45, 60, 90, 120].includes(store.appPrefs.defaults.duration_min) ? String(store.appPrefs.defaults.duration_min) : "custom"}
+        onchange={(e) => {
+          const v = (e.currentTarget as HTMLSelectElement).value;
+          if (v !== "custom") updateDefaults({ duration_min: Number(v) });
+        }}
+      >
+        <option value="0">{isEn() ? "Not set" : "Не задавать"}</option>
+        <option value="15">{isEn() ? "15 min" : "15 мин"}</option>
+        <option value="30">{isEn() ? "30 min" : "30 мин"}</option>
+        <option value="45">{isEn() ? "45 min" : "45 мин"}</option>
+        <option value="60">{isEn() ? "1 h" : "1 ч"}</option>
+        <option value="90">{isEn() ? "1.5 h" : "1.5 ч"}</option>
+        <option value="120">{isEn() ? "2 h" : "2 ч"}</option>
+        {#if ![0, 15, 30, 45, 60, 90, 120].includes(store.appPrefs.defaults.duration_min)}
+          <option value="custom">{isEn() ? `Custom (${store.appPrefs.defaults.duration_min} min)` : `Своя (${store.appPrefs.defaults.duration_min} мин)`}</option>
+        {/if}
+      </select>
+      <input
+        class="st-num"
+        type="number"
+        min="0"
+        max="480"
+        value={store.appPrefs.defaults.duration_min}
+        onchange={(e) => updateDefaults({ duration_min: Math.max(0, Math.min(480, Number((e.currentTarget as HTMLInputElement).value) || 0)) })}
+      />
+      <span class="unit">{t("minSuffix")}</span>
+    </div>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Timed reminder" : "Напоминание со временем"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.timed_reminder} onchange={(e) => updateDefaults({ timed_reminder: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["defaults"]["timed_reminder"] })}>
+      <option value="at_time">{t("onTime")}</option>
+      <option value="min_10">{isEn() ? "10 min before" : "За 10 минут"}</option>
+      <option value="min_30">{isEn() ? "30 min before" : "За 30 минут"}</option>
+      <option value="none">{t("priorityNone")}</option>
+    </select>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "All-day reminder" : "Напоминание на весь день"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.all_day_reminder} onchange={(e) => updateDefaults({ all_day_reminder: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["defaults"]["all_day_reminder"] })}>
+      <option value="none">{t("priorityNone")}</option>
+      <option value="morning_9">{isEn() ? "On the day at 09:00" : "В день события в 09:00"}</option>
+    </select>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Default priority" : "Приоритет по умолчанию"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.priority} onchange={(e) => updateDefaults({ priority: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["defaults"]["priority"] })}>
+      <option value="none">{t("priorityNone")}</option>
+      <option value="low">{t("priorityLow")}</option>
+      <option value="medium">{t("priorityMedium")}</option>
+      <option value="high">{t("priorityHigh")}</option>
+    </select>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "Default tag" : "Метка по умолчанию"}</span>
+    <select class="st-select" value={store.appPrefs.defaults.default_tag ?? ""} onchange={(e) => updateDefaults({ default_tag: (e.currentTarget as HTMLSelectElement).value || null })}>
+      <option value="">{t("priorityNone")}</option>
+      {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+        <option value={tg.label}>#{tg.label}</option>
+      {/each}
+    </select>
+  </div>
+  <div class="st-row" style="position:relative">
+    <span class="st-row-lbl">{isEn() ? "Default list" : "Список по умолчанию"}</span>
+    <div
+      class="def-list-wrap"
+      use:popoverScope={{
+        id: "settings-default-list",
+        open: defaultListOpen,
+        close: () => {
+          if (defaultListOpen) {
+            defaultListOpen = false;
+            onPopoverDismissed?.();
+          }
+        },
+      }}
+    >
+      <button
+        type="button"
+        class="st-select def-list-btn"
+        aria-expanded={defaultListOpen}
+        onclick={() => {
+          defaultListOpen = !defaultListOpen;
+          defaultListSearch = "";
+        }}
+      >
+        <span class="def-list-cur">
+          {#if defaultListCur?.color}
+            <span class="def-list-dot" style="background:{defaultListCur.color}"></span>
+          {/if}
+          <span>{defaultListCur ? defaultListCur.name : (isEn() ? "Inbox (contextual)" : "Входящие (по контексту)")}</span>
+        </span>
+        <span class="def-list-chev">▾</span>
+      </button>
+      {#if defaultListOpen}
+        <div class="def-list-menu">
+          <input
+            type="text"
+            class="def-list-search"
+            bind:value={defaultListSearch}
+            placeholder={isEn() ? "Search list..." : "Поиск списка..."}
+          />
+          <div class="def-list-scroll">
+            {#if !defaultListSearch.trim() || "входящие по контексту inbox contextual".includes(defaultListSearch.toLowerCase())}
+              <button
+                type="button"
+                class="btn sm def-list-opt"
+                class:selected={!store.appPrefs.defaults.default_list_uid}
+                onclick={() => {
+                  updateDefaults({ default_list_uid: null });
+                  defaultListOpen = false;
+                }}
+              >
+                {isEn() ? "Inbox (contextual)" : "Входящие (по контексту)"}
+              </button>
+            {/if}
+            {#each (store.sidebar?.lists ?? []).filter((l) => !defaultListSearch.trim() || l.name.toLowerCase().includes(defaultListSearch.trim().toLowerCase())) as lst (lst.uid)}
+              <button
+                type="button"
+                class="btn sm def-list-opt"
+                class:selected={store.appPrefs.defaults.default_list_uid === lst.uid}
+                onclick={() => {
+                  updateDefaults({ default_list_uid: lst.uid });
+                  defaultListOpen = false;
+                }}
+              >
+                <span class="def-list-dot" style="background:{lst.color || 'var(--accent-text)'}"></span>
+                <span class="def-list-name">{lst.name}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    </div>
+  </div>
+  <div class="st-row" style="flex-direction:column;align-items:stretch;gap:8px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <span class="st-row-lbl">{isEn() ? "Reminder presets in task card" : "Предустановки напоминаний в карточке задачи"}</span>
+      <div class="st-ctrl">
+        <input class="st-num" type="number" min="0" max="365" bind:value={remPresetNum} style="width:64px" />
+        <select class="st-select" bind:value={remPresetUnit}>
+          <option value="M">{t("minSuffix")}</option>
+          <option value="H">{t("focusHoursShort")}</option>
+          <option value="D">{t("daysShort")}</option>
+        </select>
+        <button type="button" class="btn sm" onclick={addCustomReminderPreset}>{isEn() ? "+ Preset" : "+ Пресет"}</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px">
+      {#each store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"] as rp (rp)}
+        <span class="qa-pill tabular">
+          <span>{formatReminderPresetLabel(rp)}</span>
+          <button type="button" onclick={() => removeCustomReminderPreset(rp)} title={isEn() ? "Remove preset" : "Удалить пресет"}>
+            <Icon name="close" size={11} />
+          </button>
+        </span>
+      {/each}
+    </div>
+  </div>
+  <div class="st-row">
+    <span class="st-row-lbl">{isEn() ? "When all checklist items are done" : "При выполнении всех пунктов чек-листа"}</span>
+    <select
+      class="st-select"
+      value={store.appPrefs.defaults.auto_complete_on_checklist_done ?? "prompt"}
+      onchange={(e) => updateDefaults({ auto_complete_on_checklist_done: (e.currentTarget as HTMLSelectElement).value as "prompt" | "auto" | "off" })}
+    >
+      <option value="prompt">{isEn() ? "Ask (banner in task)" : "Спрашивать (баннер в задаче)"}</option>
+      <option value="auto">{isEn() ? "Complete task automatically" : "Завершать задачу автоматически"}</option>
+      <option value="off">{isEn() ? "Do nothing" : "Не завершать"}</option>
+    </select>
+  </div>
+</div>
+
+<div class="btn-row end">
+  <button type="button" class="btn" onclick={resetDefaultsSection}>{t("resetDefaults")}</button>
+</div>
+
+<div class="st-subhead" data-setting-id="app_lock" class:setting-pulse={highlightedSettingId === "app_lock"}>{isEn() ? "App Options & Lock" : "Параметры приложения и блокировка"}</div>
+<div class="st-group">
+  {#if platform.caps.is_desktop}
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Launch TickLite with Windows" : "Запускать TickLite вместе с Windows"}</div>
+        <div class="st-note">{isEn() ? "Registers current-user startup (HKCU Run) with --autostart" : "Регистрация автозапуска текущего пользователя (HKCU Run) с флагом --autostart"}</div>
+      </div>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.launch_at_startup}
+        onchange={(e) => store.saveAppPrefs({ launch_at_startup: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Start minimized to tray" : "При автозапуске сворачивать в системный трей"}</span>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.start_minimized_to_tray}
+        onchange={(e) => store.saveAppPrefs({ start_minimized_to_tray: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+  {/if}
+  <div class="st-row" style="flex-direction:column;align-items:stretch;gap:8px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div>
+        <div class="st-row-lbl">
+          {platform.caps.is_desktop
+            ? (isEn() ? "Password / PIN lock on start & Ctrl+Alt+L" : "Защита паролем / PIN при запуске и по Ctrl+Alt+L")
+            : (isEn() ? "PIN lock on launch" : "Защита PIN-кодом при запуске")}
+        </div>
+        <div class="st-note">
+          {isEn() ? "Status:" : "Статус:"} {store.hasAppLockPin ? (isEn() ? "✓ Password set (salted SHA-256)" : "✓ Пароль установлен (хэш SHA-256 с солью)") : (isEn() ? "Not set" : "Не установлен")}
+        </div>
+      </div>
+      {#if store.hasAppLockPin}
+        <div class="btn-row">
+          <button type="button" class="btn sm" onclick={() => { store.appLocked = true; store.settingsModalOpen = false; }}>
+            {isEn() ? "Lock now" : "Заблокировать сейчас"}
+          </button>
+          <button type="button" class="btn sm danger" onclick={() => void removeAppLockPin()}>{isEn() ? "Disable" : "Отключить"}</button>
+        </div>
+      {/if}
+    </div>
+    <form class="st-ctrl" onsubmit={saveNewAppLockPin}>
+      <input
+        type="password"
+        class="pin-inp"
+        bind:value={appLockPinDraft}
+        placeholder={store.hasAppLockPin ? (isEn() ? "New PIN / password" : "Новый PIN / пароль (для смены)") : (isEn() ? "Enter PIN / password (3+ chars)" : "Введите PIN / пароль (от 3 символов)")}
+        style="flex:1"
+      />
+      <button type="submit" class="btn sm primary">
+        {store.hasAppLockPin ? (isEn() ? "Change PIN" : "Сменить PIN") : (isEn() ? "Set PIN" : "Установить PIN")}
+      </button>
+    </form>
+    {#if appLockMsg}
+      <div class="st-note">{appLockMsg}</div>
+    {/if}
+  </div>
+</div>
+
+<div class="tpl-head-row" data-setting-id="templates" class:setting-pulse={highlightedSettingId === "templates"}>
+  <div class="st-subhead">{t("templatesTitle")} ({store.taskTemplates.length})</div>
+  <button type="button" class="btn sm primary" onclick={() => (tplFormOpen = !tplFormOpen)}>{isEn() ? "+ New template" : "+ Создать шаблон"}</button>
+</div>
+{#if tplFormOpen}
+  <form class="st-card" onsubmit={saveNewTemplate}>
+    <label class="field"><span>{isEn() ? "Template name" : "Название шаблона"}</span><input type="text" bind:value={tplTitle} required /></label>
+    <label class="field"><span>{isEn() ? "Description (Markdown)" : "Описание (Markdown)"}</span><input type="text" bind:value={tplContent} /></label>
+    <div class="two-col">
+      <label class="field">
+        <span>{t("priority")}</span>
+        <select class="st-select" bind:value={tplPriority}>
+          <option value="none">{t("priorityNone")}</option>
+          <option value="low">{t("priorityLow")}</option>
+          <option value="medium">{t("priorityMedium")}</option>
+          <option value="high">{t("priorityHigh")}</option>
+        </select>
+      </label>
+      <label class="field"><span>{isEn() ? "Tags (comma-separated)" : "Метки (через запятую)"}</span><input type="text" bind:value={tplTagsStr} placeholder={isEn() ? "work, review" : "работа, обзор"} /></label>
+    </div>
+    <label class="field"><span>{isEn() ? "Checklist items (one per line)" : "Пункты чек-листа (по одному на строку)"}</span><textarea rows="3" bind:value={tplChkStr}></textarea></label>
+    <div class="btn-row end">
+      <button type="button" class="btn sm" onclick={() => (tplFormOpen = false)}>{t("cancel")}</button>
+      <button type="submit" class="btn sm primary">{isEn() ? "Save template" : "Сохранить шаблон"}</button>
+    </div>
+  </form>
+{/if}
+<div class="tpl-grid">
+  {#each store.taskTemplates as tpl (tpl.id)}
+    <div class="tpl-card">
+      <div class="tpl-title">{tpl.title}</div>
+      <div class="tpl-meta tabular">{tpl.priority} · {tpl.checklist.length} {isEn() ? "chk" : "чк"}</div>
+      <div class="tpl-acts">
+        <button
+          type="button"
+          class="btn sm"
+          onclick={async () => {
+            const created = await api.instantiateTemplate(tpl.id, null);
+            await store.refreshAfterMutation(created?.uid);
+            store.showToast(isEn() ? `Task created from template "${tpl.title}"` : `Задача по шаблону «${tpl.title}» создана`);
+          }}
+        >
+          {t("create")}
+        </button>
+        <button
+          type="button"
+          class="btn sm danger"
+          onclick={async () => {
+            await api.deleteTaskTemplate(tpl.id);
+            await store.refreshTemplates();
+          }}
+        >
+          {t("delete")}
+        </button>
+      </div>
+    </div>
+  {/each}
+</div>
+
+<style>
+  .qb-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    background: var(--bg-interactive);
+    color: var(--ink-muted);
+    border: 1px solid var(--border-subtle);
+  }
+  .qb-pill.ok {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.36);
+    color: var(--ok);
+  }
+  .shortcut-pick-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .sc-opt-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    font-size: var(--fs-base);
+    min-height: 42px;
+  }
+  .sc-opt-btn.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .sc-opt-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .def-list-wrap {
+    position: relative;
+    min-width: 230px;
+    max-width: 100%;
+  }
+  .def-list-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+  }
+  .def-list-cur {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .def-list-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .def-list-chev {
+    opacity: 0.6;
+    font-size: 11px;
+  }
+  .def-list-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 40;
+    width: min(260px, calc(100vw - 48px));
+    max-width: 100%;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    padding: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .def-list-search {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    color: var(--ink-primary);
+    font-size: var(--fs-sm);
+  }
+  .def-list-scroll {
+    max-height: 190px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .def-list-opt {
+    justify-content: flex-start;
+    text-align: left;
+    gap: 6px;
+    background: transparent;
+    border-color: transparent;
+  }
+  .def-list-opt.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+  .def-list-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pin-inp {
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: var(--fs-sm);
+    color: var(--ink-primary);
+  }
+  .tpl-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .tpl-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .tpl-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tpl-title {
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .tpl-meta {
+    font-size: var(--fs-xs);
+    color: var(--ink-muted);
+  }
+  .tpl-acts {
+    display: flex;
+    gap: 6px;
+    margin-top: auto;
+  }
+  :global(html.is-mobile-ui) .def-list-wrap {
+    width: 100%;
+    min-width: 0;
+  }
+  :global(html.is-mobile-ui) .tpl-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (max-width: 720px) {
+    .tpl-grid {
+      grid-template-columns: repeat(2, 1fr);
+    }
+  }
+</style>

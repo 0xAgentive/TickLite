@@ -1,0 +1,3509 @@
+<script lang="ts">
+  import {
+    api,
+    type HabitViewDto,
+    type ItemSummaryDto,
+    type MobileSwipeActionId,
+    type ParsedQuickAdd,
+  } from "../api";
+  import { formatDueBadgeText, isTaskOverdue } from "../dateFormat";
+  import { popoverScope } from "../popover.svelte";
+  import { formatRruleHuman } from "../recurrenceFormat";
+  import { isEn, localeCode, t } from "../i18n.svelte";
+  import { platform } from "../platform.svelte";
+  import { store } from "../store.svelte";
+  import { QUICK_ACTION_MAP, runQuickAction } from "../quickActions";
+  import ViewSortMenu from "./ViewSortMenu.svelte";
+  import ViewOptionsMenu from "./ViewOptionsMenu.svelte";
+  import KanbanBoard from "./KanbanBoard.svelte";
+  import InlineMetaPicker from "./InlineMetaPicker.svelte";
+  import RecurrencePicker from "./RecurrencePicker.svelte";
+  import HabitQuickModals from "./HabitQuickModals.svelte";
+  import Icon from "./Icon.svelte";
+
+  interface Props {
+    width?: number;
+    fluid?: boolean;
+    navCollapsed?: boolean;
+    onExpandNav?: () => void;
+    onOpenCompactDetail?: () => void;
+    compactDrawerMode?: boolean;
+    needsWcTop?: boolean;
+  }
+
+  let {
+    width,
+    fluid = false,
+    navCollapsed = false,
+    onExpandNav,
+    onOpenCompactDetail,
+    compactDrawerMode = false,
+    needsWcTop = false,
+  }: Props = $props();
+
+  let paneWidth = $state(440);
+  let useFlowLayout = $derived(platform.caps.is_mobile || paneWidth < 420);
+  let mobileQaInputEl: HTMLInputElement | undefined = $state();
+
+  // Touch interactions: pull-to-refresh, long-press action sheet, horizontal swipe (non-passive axis lock)
+  let pullDistance = $state(0);
+  let pullStartY = 0;
+  let pulling = false;
+  let longPressTimer: ReturnType<typeof setTimeout> | undefined;
+  let swipeUid = $state<string | null>(null);
+  let swipeDx = $state(0);
+  let swipeDeepArmed = $state(false);
+  let revealedSwipeUid = $state<string | null>(null);
+  let revealedSwipeSide = $state<"left" | "right" | null>(null);
+  let swipeStageIdx = $state(-1);
+  let suppressNextRowClickUid: string | null = null;
+  let suppressClickTimer: ReturnType<typeof setTimeout> | undefined;
+
+  let hasBottomSearch = $derived(
+    (store.appPrefs.mobile_bottom_tabs ?? ["tasks", "calendar", "pomodoro", "habits", "search"]).includes("search"),
+  );
+
+  const SWIPE_META: Record<Exclude<MobileSwipeActionId, "none">, { icon: string; bg: string; labelRu: string; labelEn: string }> = {
+    due: { icon: "calendar", bg: "#f59e0b", labelRu: "Срок", labelEn: "Due" },
+    tags: { icon: "tag", bg: "#0ea5e9", labelRu: "Метка", labelEn: "Tag" },
+    move: { icon: "folder", bg: "var(--accent)", labelRu: "Список", labelEn: "Move" },
+    priority: { icon: "flag", bg: "#fb923c", labelRu: "Приор.", labelEn: "Priority" },
+    complete: { icon: "check", bg: "#22c55e", labelRu: "Готово", labelEn: "Done" },
+    pin: { icon: "pin", bg: "var(--accent)", labelRu: "Закреп.", labelEn: "Pin" },
+    focus: { icon: "pomodoro", bg: "var(--accent)", labelRu: "Фокус", labelEn: "Focus" },
+    subtask: { icon: "subtask", bg: "#38bdf8", labelRu: "Подз.", labelEn: "Subtask" },
+    cancel: { icon: "ban", bg: "#64748b", labelRu: "Не буду", labelEn: "Won't Do" },
+    duplicate: { icon: "copy", bg: "#14b8a6", labelRu: "Копия", labelEn: "Copy" },
+    delete: { icon: "trash", bg: "#ff4d6d", labelRu: "Удалить", labelEn: "Delete" },
+  };
+
+  let swipeLeftActions = $derived(
+    (store.appPrefs.mobile_swipes?.left ?? ["tags", "none", "move"]).filter(
+      (a): a is Exclude<MobileSwipeActionId, "none"> => a !== "none" && a in SWIPE_META,
+    ).slice(0, 3),
+  );
+  let swipeRightActions = $derived(
+    (store.appPrefs.mobile_swipes?.right ?? ["due", "delete"]).filter(
+      (a): a is Exclude<MobileSwipeActionId, "none"> => a !== "none" && a in SWIPE_META,
+    ).slice(0, 2),
+  );
+
+  function closeRevealedSwipe() {
+    revealedSwipeUid = null;
+    revealedSwipeSide = null;
+  }
+
+  async function executeSwipeAction(action: Exclude<MobileSwipeActionId, "none">, item: ItemSummaryDto, e?: MouseEvent) {
+    e?.stopPropagation();
+    closeRevealedSwipe();
+    markSuppressRowClick(item.uid);
+    const x = e?.clientX ?? 24;
+    const y = e?.clientY ?? Math.round(window.innerHeight * 0.55);
+    switch (action) {
+      case "complete":
+        if (item.kind !== "note") await store.toggleComplete(item.uid);
+        break;
+      case "pin":
+        await api.toggleItemPin(item.uid);
+        await store.refreshAfterMutation(item.uid);
+        break;
+      case "cancel":
+        await api.setItemStatus(item.uid, item.status === "cancelled" ? "open" : "cancelled");
+        await store.refreshAfterMutation(item.uid);
+        break;
+      case "duplicate": {
+        const dup = await api.duplicateItem(item.uid);
+        await store.refreshAfterMutation(dup?.uid);
+        store.showToast(isEn() ? "Task duplicated" : "Создана копия задачи");
+        break;
+      }
+      case "delete": {
+        const prevStatus = item.status || "open";
+        await store.moveToTrash(item.uid);
+        store.showToast(
+          isEn() ? "Moved to Trash" : "Перемещено в корзину",
+          {
+            label: isEn() ? "Undo" : "Отменить",
+            onClick: async () => {
+              await api.setItemStatus(item.uid, prevStatus);
+              await store.refreshAfterMutation(item.uid);
+            },
+          },
+          5000,
+        );
+        break;
+      }
+      case "tags":
+        store.contextMenu = { x, y, item, initialSub: "tags" };
+        break;
+      case "move":
+        store.contextMenu = { x, y, item, initialSub: "move" };
+        break;
+      case "focus":
+        store.contextMenu = { x, y, item, initialSub: "focus" };
+        break;
+      case "subtask":
+        store.contextMenu = { x, y, item, initialSub: "subtask" };
+        break;
+      case "due":
+        store.contextMenu = { x, y, item, initialSub: "due" };
+        break;
+      case "priority":
+        store.contextMenu = { x, y, item, initialSub: "priority" };
+        break;
+    }
+  }
+
+  function markSuppressRowClick(uid: string) {
+    suppressNextRowClickUid = uid;
+    clearTimeout(suppressClickTimer);
+    suppressClickTimer = setTimeout(() => {
+      if (suppressNextRowClickUid === uid) suppressNextRowClickUid = null;
+    }, 320);
+  }
+
+  $effect(() => {
+    if (store.mobileQuickAddOpen) {
+      if (store.mobileQuickAddPrefill) {
+        quickInput = store.mobileQuickAddPrefill;
+        handleQuickInput();
+      }
+      setTimeout(() => mobileQaInputEl?.focus(), 60);
+    }
+  });
+
+  function onListTouchStart(e: TouchEvent) {
+    if (!scrollEl || scrollEl.scrollTop > 2 || e.touches.length !== 1) return;
+    pullStartY = e.touches[0].clientY;
+    pulling = true;
+  }
+
+  function onListTouchMove(e: TouchEvent) {
+    if (!pulling || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - pullStartY;
+    if (dy > 0 && (!scrollEl || scrollEl.scrollTop <= 2)) {
+      pullDistance = Math.min(92, dy * 0.6);
+    } else {
+      pullDistance = 0;
+    }
+  }
+
+  function onListTouchEnd() {
+    if (pulling && pullDistance >= 64) {
+      void store.runSyncNow(true);
+    }
+    pulling = false;
+    pullDistance = 0;
+  }
+
+  function swipeRow(node: HTMLElement, initialItem: ItemSummaryDto) {
+    let curItem = initialItem;
+    let startX = 0;
+    let startY = 0;
+    let baseOffset = 0;
+    let rawOffset = 0;
+    let moved = false;
+    let axisLock: "none" | "x" | "y" = "none";
+
+    const getRevealW = (side: "left" | "right") => {
+      const len = side === "right" ? swipeRightActions.length : swipeLeftActions.length;
+      return len > 0 ? len * 52 + 16 : 0;
+    };
+
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".ui-chk, .sub-chev-btn, .swipe-circle-btn, input, textarea, select, a")) return;
+      if (revealedSwipeUid && revealedSwipeUid !== curItem.uid) {
+        closeRevealedSwipe();
+      }
+      const t0 = e.touches[0];
+      startX = t0.clientX;
+      startY = t0.clientY;
+      baseOffset =
+        revealedSwipeUid === curItem.uid
+          ? revealedSwipeSide === "right"
+            ? getRevealW("right")
+            : -getRevealW("left")
+          : 0;
+      rawOffset = baseOffset;
+      moved = false;
+      axisLock = "none";
+      swipeDeepArmed = false;
+      swipeStageIdx = -1;
+      clearTimeout(longPressTimer);
+      longPressTimer = setTimeout(() => {
+        if (!moved && axisLock === "none") {
+          swipeDx = 0;
+          swipeUid = null;
+          swipeDeepArmed = false;
+          markSuppressRowClick(curItem.uid);
+          try {
+            navigator.vibrate?.(15);
+          } catch {
+            // ignore
+          }
+          store.contextMenu = { x: t0.clientX, y: t0.clientY, item: curItem };
+        }
+      }, 480);
+    };
+
+    const onMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t0 = e.touches[0];
+      const dx = t0.clientX - startX;
+      const dy = t0.clientY - startY;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= 8) {
+        moved = true;
+        clearTimeout(longPressTimer);
+      }
+      if (axisLock === "none" && dist >= 8) {
+        if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+          axisLock = "x";
+          swipeUid = curItem.uid;
+        } else {
+          axisLock = "y";
+          return;
+        }
+      }
+      if (axisLock !== "x" || swipeUid !== curItem.uid) return;
+      e.preventDefault();
+
+      const hasRight = swipeRightActions.length > 0;
+      const hasLeft = swipeLeftActions.length > 0;
+      let raw = baseOffset + dx;
+      if (raw > 0 && !hasRight) raw = 0;
+      if (raw < 0 && !hasLeft) raw = 0;
+      rawOffset = raw;
+
+      const rightRev = getRevealW("right");
+      const leftRev = getRevealW("left");
+      let visual = raw;
+      if (raw > rightRev) {
+        visual = rightRev + (raw - rightRev) * 0.35;
+      } else if (raw < -leftRev) {
+        visual = -leftRev + (raw + leftRev) * 0.35;
+      }
+      swipeDx = visual;
+
+      const deepThreshold = Math.max(210, Math.round((paneWidth || 390) * 0.58));
+      const absRaw = Math.abs(raw);
+      const slots = raw > 0 ? swipeRightActions : swipeLeftActions;
+      const nextDeep = slots.length > 0 && absRaw >= deepThreshold;
+      if (nextDeep && !swipeDeepArmed) {
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore
+        }
+      }
+      swipeDeepArmed = nextDeep;
+
+      const absVis = Math.abs(visual);
+      const nextStage = nextDeep
+        ? slots.length - 1
+        : absVis < 42
+          ? -1
+          : Math.min(slots.length - 1, Math.floor((absVis - 42) / 48));
+      if (nextStage !== swipeStageIdx && nextStage >= 0 && !nextDeep) {
+        try {
+          navigator.vibrate?.(12);
+        } catch {
+          // ignore
+        }
+      }
+      swipeStageIdx = nextStage;
+    };
+
+    const onEnd = () => {
+      clearTimeout(longPressTimer);
+      if (axisLock === "x" && swipeUid === curItem.uid) {
+        const absRaw = Math.abs(rawOffset);
+        if (absRaw > 10 || Math.abs(swipeDx) > 10) {
+          markSuppressRowClick(curItem.uid);
+        }
+        const isRight = rawOffset > 0;
+        const slots = isRight ? swipeRightActions : swipeLeftActions;
+        const deepThreshold = Math.max(210, Math.round((paneWidth || 390) * 0.58));
+        if (slots.length > 0 && (swipeDeepArmed || absRaw >= deepThreshold)) {
+          const picked = slots[slots.length - 1];
+          swipeUid = null;
+          swipeDx = 0;
+          swipeStageIdx = -1;
+          swipeDeepArmed = false;
+          axisLock = "none";
+          void executeSwipeAction(picked, curItem);
+          return;
+        }
+        if (slots.length > 0 && Math.abs(swipeDx) >= 42) {
+          revealedSwipeUid = curItem.uid;
+          revealedSwipeSide = isRight ? "right" : "left";
+        } else {
+          closeRevealedSwipe();
+        }
+      }
+      swipeUid = null;
+      swipeDx = 0;
+      swipeStageIdx = -1;
+      swipeDeepArmed = false;
+      axisLock = "none";
+    };
+
+    node.addEventListener("touchstart", onStart, { passive: true });
+    node.addEventListener("touchmove", onMove, { passive: false });
+    node.addEventListener("touchend", onEnd, { passive: true });
+    node.addEventListener("touchcancel", onEnd, { passive: true });
+
+    return {
+      update(nextItem: ItemSummaryDto) {
+        curItem = nextItem;
+      },
+      destroy() {
+        clearTimeout(longPressTimer);
+        node.removeEventListener("touchstart", onStart);
+        node.removeEventListener("touchmove", onMove);
+        node.removeEventListener("touchend", onEnd);
+        node.removeEventListener("touchcancel", onEnd);
+      },
+    };
+  }
+
+  const ROW_HEIGHT = 42;
+  const GROUP_HEIGHT = 32;
+  const OVERSCAN = 10;
+
+  let quickInput = $state("");
+  let nlpPreview = $state.raw<ParsedQuickAdd | null>(null);
+  let qaFocused = $state(false);
+  let qaDueAt = $state<string | null>(null);
+  let qaAllDay = $state(true);
+  let qaPriority = $state<string>("none");
+  let qaTags = $state<string[]>([]);
+  let qaListUid = $state<string | null>(null);
+  let qaRepeatRrule = $state<string | null>(null);
+  let qaPicker = $state<"date" | "prio" | "tags" | "list" | "repeat" | "tpl" | null>(null);
+  let qaCustomDate = $state("");
+  let effectiveRowHeight = $derived(store.appPrefs.display_density === "comfortable" ? 50 : ROW_HEIGHT);
+
+  let scrollEl: HTMLDivElement | undefined = $state();
+  let scrollTop = $state(0);
+  let viewportHeight = $state(600);
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewSeq = 0;
+
+  let sortMenuOpen = $state(false);
+  let optsMenuOpen = $state(false);
+  let subtaskTreeMap = $state.raw<Record<string, ItemSummaryDto[]>>({});
+  let collapsedParents = $state<Record<string, boolean>>({});
+  let subtaskFetchSeq = 0;
+
+  function toggleParentCollapse(uid: string, e: MouseEvent) {
+    e.stopPropagation();
+    collapsedParents = { ...collapsedParents, [uid]: !collapsedParents[uid] };
+  }
+
+  function localDateKey(d: Date): string {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function isSubtaskVisibleInDateView(sub: ItemSummaryDto): boolean {
+    const vk = store.currentView.kind;
+    if (vk !== "today" && vk !== "tomorrow" && vk !== "next7_days") return true;
+    if (!sub.due_at) return true;
+    const dueDt = new Date(sub.due_at);
+    if (Number.isNaN(dueDt.getTime())) return true;
+    const subKey = localDateKey(dueDt);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (vk === "today") {
+      return subKey <= localDateKey(today);
+    }
+    if (vk === "tomorrow") {
+      const tom = new Date(today);
+      tom.setDate(tom.getDate() + 1);
+      return subKey === localDateKey(tom);
+    }
+    const plus7 = new Date(today);
+    plus7.setDate(plus7.getDate() + 7);
+    return subKey <= localDateKey(plus7);
+  }
+
+  $effect(() => {
+    const showSubs = store.viewPrefs.show_subtasks;
+    const _ver = store.dataVersion;
+    const _vk = store.currentView.kind;
+    void _vk;
+    const parentIds = mergedItems.filter((x) => x.subtask_total > 0).map((x) => x.uid);
+    if (!showSubs || parentIds.length === 0) {
+      subtaskTreeMap = {};
+      return;
+    }
+    const seq = ++subtaskFetchSeq;
+    void api.listSubtasksTree(parentIds).then((subs) => {
+      if (seq !== subtaskFetchSeq) return;
+      const map: Record<string, ItemSummaryDto[]> = {};
+      for (const s of subs) {
+        if (!s.parent_uid) continue;
+        if (!store.viewPrefs.show_completed && (s.status === "completed" || s.status === "cancelled")) continue;
+        if (!isSubtaskVisibleInDateView(s)) continue;
+        if (!map[s.parent_uid]) map[s.parent_uid] = [];
+        map[s.parent_uid].push(s);
+      }
+      subtaskTreeMap = map;
+    });
+  });
+  let collapsedGroups = $state<Record<string, boolean>>({});
+  let habitsCollapsed = $state(false);
+  let habitEditorOpen = $state(false);
+  let editingHabit = $state<HabitViewDto | null>(null);
+  let habitJournalOpen = $state(false);
+  let journalHabit = $state<HabitViewDto | null>(null);
+  let habitCtx = $state<{ x: number; y: number; habit: HabitViewDto } | null>(null);
+
+  function todayStampNum(): number {
+    const n = new Date();
+    return Number(`${n.getFullYear()}${String(n.getMonth() + 1).padStart(2, "0")}${String(n.getDate()).padStart(2, "0")}`);
+  }
+
+  async function stepHabitValue(h: HabitViewDto, delta: number, e?: MouseEvent) {
+    e?.stopPropagation();
+    const nextVal = Math.max(0, Math.round((Number(h.today_value || 0) + delta) * 100) / 100);
+    store.habits = await api.setHabitCheckinValue(h.uid, todayStampNum(), nextVal);
+    await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+  }
+
+  async function resetHabitToday(h: HabitViewDto) {
+    habitCtx = null;
+    store.habits = await api.setHabitCheckinValue(h.uid, todayStampNum(), 0);
+    await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+  }
+
+  function openHabitEdit(h: HabitViewDto, e?: MouseEvent) {
+    e?.stopPropagation();
+    habitCtx = null;
+    editingHabit = h;
+    habitEditorOpen = true;
+  }
+
+  function openHabitCreate(e?: MouseEvent) {
+    e?.stopPropagation();
+    habitCtx = null;
+    editingHabit = null;
+    habitEditorOpen = true;
+  }
+
+  function openHabitJournal(h: HabitViewDto, e?: MouseEvent) {
+    e?.stopPropagation();
+    habitCtx = null;
+    journalHabit = h;
+    habitJournalOpen = true;
+  }
+
+  function openHabitCtxMenu(e: MouseEvent, h: HabitViewDto) {
+    e.preventDefault();
+    e.stopPropagation();
+    habitCtx = {
+      x: Math.min(e.clientX, window.innerWidth - 220),
+      y: Math.min(e.clientY, window.innerHeight - 280),
+      habit: h,
+    };
+  }
+
+  let selectedUids = $state<Record<string, boolean>>({});
+  let lastClickedUid = $state<string | null>(null);
+  let metaPicker = $state<{ mode: "list" | "tag"; item: ItemSummaryDto; x: number; y: number } | null>(null);
+  let bulkSubMode = $state<"none" | "move" | "tag">("none");
+
+  $effect(() => {
+    if (!habitCtx) return;
+    return store.pushBackHandler(() => {
+      if (!habitCtx) return false;
+      habitCtx = null;
+      return true;
+    });
+  });
+
+  $effect(() => {
+    if (!metaPicker) return;
+    return store.pushBackHandler(() => {
+      if (!metaPicker) return false;
+      metaPicker = null;
+      return true;
+    });
+  });
+
+  let lastViewSig = "";
+  $effect(() => {
+    const v = store.currentView;
+    const sig = v.kind === "list" ? `l:${v.uid}` : v.kind === "tag" ? `t:${v.uid}` : v.kind === "filter" ? `f:${v.id}` : v.kind;
+    if (sig !== lastViewSig) {
+      lastViewSig = sig;
+      selectedUids = {};
+      lastClickedUid = null;
+      bulkSubMode = "none";
+    }
+  });
+
+  $effect(() => {
+    const present = new Set(
+      flatRows.rows
+        .filter((r): r is Extract<FlatRow, { kind: "item" }> => r.kind === "item")
+        .map((r) => r.item.uid),
+    );
+    const cur = selectedUids;
+    const keys = Object.keys(cur);
+    if (keys.some((k) => !present.has(k))) {
+      const next: Record<string, boolean> = {};
+      for (const k of keys) {
+        if (cur[k] && present.has(k)) next[k] = true;
+      }
+      selectedUids = next;
+    }
+  });
+
+  let selectedList = $derived(Object.keys(selectedUids).filter((k) => selectedUids[k]));
+  let selectedCount = $derived(selectedList.length);
+
+  let pinnedActions = $derived(
+    (store.appPrefs.pinned_quick_actions ?? [])
+      .map((id) => QUICK_ACTION_MAP.get(id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .slice(0, 5),
+  );
+
+  let contextTagLabel = $derived.by(() => {
+    if (store.currentView.kind !== "tag") return null;
+    const uid = store.currentView.uid;
+    return store.sidebar?.tags.find((t) => t.uid === uid)?.label ?? uid;
+  });
+
+  let viewCtx = $derived(store.deriveQuickAddContext());
+  let ignoreViewContext = $state(false);
+
+  $effect(() => {
+    void store.currentView;
+    ignoreViewContext = false;
+  });
+
+  let mergedItems = $derived(store.items);
+
+  function dateBucket(dueAt: string | null, allDay?: boolean, status?: string): string {
+    if (!dueAt) return t("noDate");
+    const d = new Date(dueAt);
+    if (Number.isNaN(d.getTime())) return t("noDate");
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startTom = new Date(startToday);
+    startTom.setDate(startTom.getDate() + 1);
+    const startDayAfter = new Date(startTom);
+    startDayAfter.setDate(startDayAfter.getDate() + 1);
+    if (isTaskOverdue(dueAt, allDay, status, now)) return isEn() ? "Overdue" : "Просрочено";
+    if (d < startToday) return isEn() ? "Earlier" : "Ранее";
+    if (d < startTom) return t("today");
+    if (d < startDayAfter) return t("tomorrow");
+    return d.toLocaleDateString(localeCode(), { day: "2-digit", month: "short", weekday: "short" });
+  }
+
+  function prioRank(p: string): number {
+    if (p === "high") return 3;
+    if (p === "medium") return 2;
+    if (p === "low") return 1;
+    return 0;
+  }
+
+  function prioGroupLabel(p: string): string {
+    if (p === "high") return isEn() ? "High priority" : "Высокий приоритет";
+    if (p === "medium") return isEn() ? "Medium priority" : "Средний приоритет";
+    if (p === "low") return isEn() ? "Low priority" : "Низкий приоритет";
+    return isEn() ? "No priority" : "Без приоритета";
+  }
+
+  function isItemOverdue(item: ItemSummaryDto): boolean {
+    return isTaskOverdue(item.due_at, item.all_day, item.status);
+  }
+
+  function compareTaskItems(a: ItemSummaryDto, b: ItemSummaryDto, sort_by: string, sort_dir: string): number {
+    const mul = sort_dir === "desc" ? -1 : 1;
+    const loc = localeCode();
+    if (sort_by === "date") {
+      const da = a.due_at ? Date.parse(a.due_at) : Number.MAX_SAFE_INTEGER;
+      const db = b.due_at ? Date.parse(b.due_at) : Number.MAX_SAFE_INTEGER;
+      return (da - db) * mul;
+    }
+    if (sort_by === "priority") {
+      return (prioRank(a.priority) - prioRank(b.priority)) * mul;
+    }
+    if (sort_by === "title") {
+      return a.title.localeCompare(b.title, loc) * mul;
+    }
+    if (sort_by === "tag") {
+      const fallback = loc === "en-US" ? "zzz" : "яяя";
+      return (a.tags[0] ?? fallback).localeCompare(b.tags[0] ?? fallback, loc) * mul;
+    }
+    if (sort_by === "created_at") {
+      const ca = a.created_at ? Date.parse(a.created_at) : 0;
+      const cb = b.created_at ? Date.parse(b.created_at) : 0;
+      return (ca - cb) * mul;
+    }
+    return 0;
+  }
+
+  let sortedItems = $derived.by(() => {
+    const visibleIds = new Set(mergedItems.map((x) => x.uid));
+    let base = [...mergedItems];
+    if (!store.viewPrefs.show_subtasks) {
+      base = base.filter((x) => !x.parent_uid);
+    } else {
+      // Deduplicate subtasks whose parent is already a root row in this view
+      base = base.filter((x) => !x.parent_uid || !visibleIds.has(x.parent_uid));
+    }
+    const { sort_by, sort_dir } = store.viewPrefs;
+    if (sort_by === "default") {
+      if (store.appPrefs.defaults.overdue_position === "bottom") {
+        const normal: ItemSummaryDto[] = [];
+        const overdue: ItemSummaryDto[] = [];
+        for (const item of base) {
+          if (isItemOverdue(item)) overdue.push(item);
+          else normal.push(item);
+        }
+        return [...normal, ...overdue];
+      }
+      return base;
+    }
+    return base.sort((a, b) => compareTaskItems(a, b, sort_by, sort_dir));
+  });
+
+  type FlatRow =
+    | { kind: "group"; key: string; title: string; count: number; color?: string | null; itemUids: string[]; offsetTop: number; height: number }
+    | { kind: "item"; key: string; item: ItemSummaryDto; depth: number; hasTreeChildren: boolean; offsetTop: number; height: number };
+
+  let flatRows = $derived.by((): { rows: FlatRow[]; totalHeight: number } => {
+    const groupBy = store.viewPrefs.group_by;
+    const rows: FlatRow[] = [];
+    let y = 0;
+
+    const rowH = effectiveRowHeight;
+    const pushItemWithTree = (item: ItemSummaryDto, depth: number, visited: Set<string>) => {
+      if (visited.has(item.uid) || depth > 8) return;
+      visited.add(item.uid);
+      const rawKids = store.viewPrefs.show_subtasks ? (subtaskTreeMap[item.uid] ?? []) : [];
+      const kids =
+        store.viewPrefs.sort_subtasks && store.viewPrefs.sort_by !== "default" && rawKids.length > 1
+          ? [...rawKids].sort((a, b) => compareTaskItems(a, b, store.viewPrefs.sort_by, store.viewPrefs.sort_dir))
+          : rawKids;
+      rows.push({
+        kind: "item",
+        key: depth > 0 ? `sub:${item.uid}` : item.uid,
+        item,
+        depth,
+        hasTreeChildren: kids.length > 0,
+        offsetTop: y,
+        height: rowH,
+      });
+      y += rowH;
+      if (store.viewPrefs.show_subtasks && kids.length > 0 && !collapsedParents[item.uid]) {
+        for (const child of kids) {
+          pushItemWithTree(child, depth + 1, visited);
+        }
+      }
+    };
+
+    if (groupBy === "none") {
+      const visited = new Set<string>();
+      for (const item of sortedItems) {
+        pushItemWithTree(item, 0, visited);
+      }
+      return { rows, totalHeight: y };
+    }
+
+    const groups = new Map<string, { title: string; color?: string | null; items: ItemSummaryDto[] }>();
+    for (const item of sortedItems) {
+      let gKey = "other";
+      let gTitle = t("otherGroup");
+      let gColor: string | null = null;
+      if (groupBy === "list") {
+        gKey = item.list_uid;
+        gTitle = item.list_name ?? t("list");
+        gColor = store.sidebar?.lists.find((l) => l.uid === item.list_uid)?.color ?? null;
+      } else if (groupBy === "date") {
+        gTitle = dateBucket(item.due_at, item.all_day, item.status);
+        gKey = gTitle;
+      } else if (groupBy === "priority") {
+        gKey = item.priority;
+        gTitle = prioGroupLabel(item.priority);
+        gColor = item.priority === "high" ? "var(--danger)" : item.priority === "medium" ? "var(--warn)" : item.priority === "low" ? "var(--info)" : null;
+      } else if (groupBy === "tag") {
+        gTitle = item.tags[0] ? `#${item.tags[0]}` : t("noTag");
+        gKey = gTitle;
+      } else if (groupBy === "section") {
+        gTitle = item.section_name ?? t("noSection");
+        gKey = item.section_uid ?? "none";
+      }
+      const grp = groups.get(gKey) ?? { title: gTitle, color: gColor, items: [] };
+      grp.items.push(item);
+      groups.set(gKey, grp);
+    }
+
+    let orderedGroups = Array.from(groups.entries());
+    if (groupBy === "date") {
+      const ovKey = t("overdueBucket");
+      const overdueEntry = orderedGroups.filter(([k]) => k === ovKey || k === "Просрочено" || k === "Overdue");
+      const others = orderedGroups.filter(([k]) => k !== ovKey && k !== "Просрочено" && k !== "Overdue");
+      orderedGroups =
+        store.appPrefs.defaults.overdue_position === "bottom"
+          ? [...others, ...overdueEntry]
+          : [...overdueEntry, ...others];
+    }
+
+    for (const [gKey, grp] of orderedGroups) {
+      rows.push({
+        kind: "group",
+        key: `grp:${gKey}`,
+        title: grp.title,
+        count: grp.items.length,
+        color: grp.color,
+        itemUids: grp.items.map((x) => x.uid),
+        offsetTop: y,
+        height: GROUP_HEIGHT,
+      });
+      y += GROUP_HEIGHT;
+      if (!collapsedGroups[gKey]) {
+        const visited = new Set<string>();
+        for (const item of grp.items) {
+          pushItemWithTree(item, 0, visited);
+        }
+      }
+    }
+    return { rows, totalHeight: y };
+  });
+
+  // Binary search over variable-height flat rows so virtualization works with collapsible groups
+  let visibleRows = $derived.by(() => {
+    const all = flatRows.rows;
+    if (all.length === 0) return [];
+    const minY = Math.max(0, scrollTop - OVERSCAN * ROW_HEIGHT);
+    const maxY = scrollTop + viewportHeight + OVERSCAN * ROW_HEIGHT;
+
+    let lo = 0;
+    let hi = all.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (all[mid].offsetTop + all[mid].height < minY) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: FlatRow[] = [];
+    for (let i = lo; i < all.length; i++) {
+      const r = all[i];
+      if (r.offsetTop > maxY) break;
+      out.push(r);
+    }
+    return out;
+  });
+
+  function toggleGroup(groupKey: string) {
+    const clean = groupKey.replace(/^grp:/, "");
+    collapsedGroups = { ...collapsedGroups, [clean]: !collapsedGroups[clean] };
+  }
+
+  let allGroupKeys = $derived(
+    flatRows.rows
+      .filter((r): r is Extract<FlatRow, { kind: "group" }> => r.kind === "group")
+      .map((r) => r.key.replace(/^grp:/, "")),
+  );
+  let allGroupsCollapsed = $derived(
+    allGroupKeys.length > 0 && allGroupKeys.every((k) => Boolean(collapsedGroups[k])),
+  );
+  let hasExpandedGroups = $derived(allGroupKeys.length > 0 && !allGroupsCollapsed);
+
+  function toggleAllGroups() {
+    const target = !allGroupsCollapsed;
+    const next: Record<string, boolean> = {};
+    for (const k of allGroupKeys) {
+      next[k] = target;
+    }
+    collapsedGroups = next;
+  }
+
+  let allSubtaskParentKeys = $derived(Object.keys(subtaskTreeMap).filter((k) => (subtaskTreeMap[k]?.length ?? 0) > 0));
+  let allSubtasksCollapsed = $derived(
+    allSubtaskParentKeys.length > 0 && allSubtaskParentKeys.every((k) => Boolean(collapsedParents[k])),
+  );
+  let hasExpandedSubtasks = $derived(allSubtaskParentKeys.length > 0 && !allSubtasksCollapsed);
+
+  function toggleAllSubtasks() {
+    const target = !allSubtasksCollapsed;
+    const next: Record<string, boolean> = {};
+    for (const k of allSubtaskParentKeys) {
+      next[k] = target;
+    }
+    collapsedParents = next;
+  }
+
+  function formatCreatedShort(iso: string | null): string {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit", year: "2-digit" });
+  }
+
+  function openAiForCurrentView() {
+    const v = store.currentView;
+    const title = store.viewTitle();
+    const en = isEn();
+    if (v.kind === "inbox") {
+      store.openAiPanel(
+        "inbox",
+        null,
+        en ? `Inbox (${title})` : `Входящие (${title})`,
+        en
+          ? "Triage Inbox: suggest lists, priorities, tags, and realistic dates."
+          : "Разбери Входящие: предложи списки, приоритеты, теги и реалистичные сроки.",
+      );
+    } else if (v.kind === "today") {
+      store.openAiPanel("today", null, title);
+    } else if (v.kind === "tomorrow") {
+      store.openAiPanel("tomorrow", null, title);
+    } else if (v.kind === "next7_days") {
+      store.openAiPanel("next7_days", null, title);
+    } else if (
+      v.kind === "filter" &&
+      store.customFilters.find((f) => f.id === v.id)?.date_scope === "overdue"
+    ) {
+      store.openAiPanel("overdue", null, title);
+    } else if (v.kind === "notes") {
+      store.openAiPanel("notes", null, title);
+    } else if (v.kind === "list") {
+      store.openAiPanel("list", v.uid, title);
+    } else if (v.kind === "tag") {
+      store.openAiPanel("tag", v.uid, `#${title}`);
+    } else {
+      store.openAiPanel("all", null, title);
+    }
+  }
+
+  function handleQuickInput() {
+    clearTimeout(previewTimer);
+    const seq = ++previewSeq;
+    const raw = quickInput;
+    if (!raw.trim()) {
+      nlpPreview = null;
+      return;
+    }
+    previewTimer = setTimeout(async () => {
+      try {
+        const parsed = await api.previewQuickAdd(raw);
+        if (seq === previewSeq) {
+          nlpPreview = parsed;
+        }
+      } catch {
+        if (seq === previewSeq) {
+          nlpPreview = null;
+        }
+      }
+    }, 80);
+  }
+
+  function applyQaDayOffset(days: number, hour?: number) {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    if (hour !== undefined) {
+      d.setHours(hour, 0, 0, 0);
+      qaAllDay = false;
+    } else {
+      d.setHours(0, 0, 0, 0);
+      qaAllDay = true;
+    }
+    qaDueAt = d.toISOString();
+    qaPicker = null;
+  }
+
+  function toggleQaTag(label: string) {
+    const exists = qaTags.some((t) => t.toLowerCase() === label.toLowerCase());
+    qaTags = exists ? qaTags.filter((t) => t.toLowerCase() !== label.toLowerCase()) : [...qaTags, label];
+  }
+
+  function repeatLabel(rrule: string | null): string {
+    return formatRruleHuman(rrule) || t("repeat");
+  }
+
+  async function submitQuickAdd(e: Event) {
+    e.preventDefault();
+    clearTimeout(previewTimer);
+    previewSeq += 1;
+    const txt = quickInput.trim();
+    if (!txt) return;
+    const opts = {
+      listUid: qaListUid ?? undefined,
+      dueAt: qaDueAt ?? undefined,
+      allDay: qaDueAt ? qaAllDay : undefined,
+      priority: qaPriority !== "none" ? qaPriority : undefined,
+      tags: qaTags.length > 0 ? [...qaTags] : undefined,
+      repeatRrule: qaRepeatRrule ?? undefined,
+      ignoreViewContext: ignoreViewContext || undefined,
+    };
+    quickInput = "";
+    nlpPreview = null;
+    qaDueAt = null;
+    qaAllDay = true;
+    qaPriority = "none";
+    qaTags = [];
+    qaListUid = null;
+    qaRepeatRrule = null;
+    qaPicker = null;
+    ignoreViewContext = false;
+    store.closeMobileQuickAdd();
+    await store.quickAdd(txt, opts);
+  }
+
+  function groupCheckState(uids: string[]): "all" | "partial" | "none" {
+    if (uids.length === 0) return "none";
+    let cnt = 0;
+    for (const uid of uids) {
+      if (selectedUids[uid]) cnt++;
+    }
+    if (cnt === 0) return "none";
+    if (cnt === uids.length) return "all";
+    return "partial";
+  }
+
+  function toggleGroupSelection(uids: string[], e: MouseEvent) {
+    e.stopPropagation();
+    const state = groupCheckState(uids);
+    const next = { ...selectedUids };
+    if (state === "all") {
+      for (const uid of uids) delete next[uid];
+    } else {
+      for (const uid of uids) next[uid] = true;
+    }
+    selectedUids = next;
+  }
+
+  function handleRowClick(e: MouseEvent, item: ItemSummaryDto) {
+    if (suppressNextRowClickUid === item.uid) {
+      suppressNextRowClickUid = null;
+      return;
+    }
+    if (e.shiftKey) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      const orderedUids = flatRows.rows.filter((r): r is Extract<FlatRow, { kind: "item" }> => r.kind === "item").map((r) => r.item.uid);
+      const anchorUid = lastClickedUid ?? store.selectedUid;
+      const idxA = anchorUid ? orderedUids.indexOf(anchorUid) : -1;
+      const idxB = orderedUids.indexOf(item.uid);
+      if (idxA !== -1 && idxB !== -1) {
+        const lo = Math.min(idxA, idxB);
+        const hi = Math.max(idxA, idxB);
+        const next = { ...selectedUids };
+        for (let i = lo; i <= hi; i++) {
+          next[orderedUids[i]] = true;
+        }
+        selectedUids = next;
+      } else {
+        selectedUids = { ...selectedUids, [item.uid]: true };
+      }
+      lastClickedUid = item.uid;
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const next = { ...selectedUids };
+      if (Object.keys(next).length === 0 && store.selectedUid && store.selectedUid !== item.uid) {
+        next[store.selectedUid] = true;
+      }
+      if (next[item.uid]) delete next[item.uid];
+      else next[item.uid] = true;
+      selectedUids = next;
+      lastClickedUid = item.uid;
+      return;
+    }
+    selectedUids = {};
+    bulkSubMode = "none";
+    lastClickedUid = item.uid;
+    store.selectItem(item.uid);
+    if (compactDrawerMode && onOpenCompactDetail) {
+      onOpenCompactDetail();
+    }
+  }
+
+  async function runBulk(
+    action: "set_due" | "move_list" | "set_priority" | "add_tag" | "remove_tag" | "complete" | "reopen" | "cancel" | "trash",
+    extra?: { due_at?: string | null; all_day?: boolean | null; list_uid?: string | null; priority?: string | null; tag?: string | null },
+  ) {
+    const uids = [...selectedList];
+    if (uids.length === 0) return;
+    await api.bulkUpdateItems({ uids, action, ...extra });
+    bulkSubMode = "none";
+    if (action === "complete" || action === "cancel" || action === "trash") {
+      selectedUids = {};
+    }
+    await store.refreshAfterMutation();
+  }
+
+  function formatDueBadge(iso: string | null, allDay: boolean, status?: string): { text: string; overdue: boolean } {
+    return formatDueBadgeText(iso, allDay, store.appPrefs.date_time, status);
+  }
+
+  function prioColor(prio: string): string {
+    if (prio === "high") return "var(--danger)";
+    if (prio === "medium") return "var(--warn)";
+    if (prio === "low") return "var(--info)";
+    return "var(--ink-muted)";
+  }
+
+  let activeHabits = $derived(store.habits.filter((h) => h.status === "active"));
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && selectedCount > 0) {
+      selectedUids = {};
+      bulkSubMode = "none";
+    }
+  }}
+/>
+
+<section
+  class="task-pane"
+  class:fluid
+  class:wrap-rows={useFlowLayout}
+  bind:clientWidth={paneWidth}
+  style={!fluid && width ? `width: ${width}px; flex: 0 0 ${width}px;` : ""}
+>
+  <header class="pane-header" class:with-wc={needsWcTop && platform.caps.is_desktop} data-tauri-drag-region>
+    <div class="header-left" data-tauri-drag-region>
+      <button
+        class="mobile-menu-btn"
+        onclick={() => (store.mobileDrawerOpen = !store.mobileDrawerOpen)}
+        aria-label={t("openMenu")}
+        title={t("openMenu")}
+      >
+        <Icon name="menu" size={20} />
+      </button>
+      {#if navCollapsed && onExpandNav}
+        <button
+          type="button"
+          class="hdr-icon-btn expand-sidebar-btn"
+          onclick={onExpandNav}
+          title={isEn() ? "Expand lists and categories" : "Развернуть списки и категории"}
+        >
+          <Icon name="chevrons-right" size={16} />
+        </button>
+      {/if}
+      <h2>{store.viewTitle()}</h2>
+      <span class="badge tabular">{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
+    </div>
+
+    <div class="header-actions" role="presentation" onclick={(e) => e.stopPropagation()}>
+      {#if !hasBottomSearch}
+        <button
+          type="button"
+          class="hdr-icon-btn mobile-search-btn"
+          onclick={() => (store.commandPaletteOpen = true)}
+          aria-label={t("search")}
+          title={t("search")}
+        >
+          <Icon name="search" size={17} />
+        </button>
+      {/if}
+      {#if store.viewPrefs.group_by !== "none" && allGroupKeys.length > 0}
+        <button
+          type="button"
+          class="hdr-icon-btn mobile-fold-btn"
+          class:active={hasExpandedGroups}
+          aria-pressed={hasExpandedGroups}
+          onclick={(e) => {
+            (e.currentTarget as HTMLButtonElement).blur();
+            toggleAllGroups();
+          }}
+          aria-label={hasExpandedGroups ? (isEn() ? "Collapse all groups" : "Свернуть все группы") : (isEn() ? "Expand all groups" : "Развернуть все группы")}
+          title={hasExpandedGroups ? (isEn() ? "Collapse all groups" : "Свернуть все группы") : (isEn() ? "Expand all groups" : "Развернуть все группы")}
+        >
+          <Icon name={hasExpandedGroups ? "collapse-all" : "expand-all"} size={16} />
+        </button>
+      {/if}
+      {#if allSubtaskParentKeys.length > 0}
+        <button
+          type="button"
+          class="hdr-icon-btn mobile-fold-btn"
+          class:active={hasExpandedSubtasks}
+          aria-pressed={hasExpandedSubtasks}
+          onclick={(e) => {
+            (e.currentTarget as HTMLButtonElement).blur();
+            toggleAllSubtasks();
+          }}
+          aria-label={hasExpandedSubtasks ? t("collapseAll") : t("expandAll")}
+          title={hasExpandedSubtasks ? t("collapseAll") : t("expandAll")}
+        >
+          <Icon name="subtask" size={16} />
+        </button>
+      {/if}
+      {#if store.appPrefs.enabled_modules.ai_agent}
+        <button
+          class="hdr-icon-btn ai-hdr-btn"
+          onclick={openAiForCurrentView}
+          title={isEn() ? "✨ AI review of current list (Proposal-First)" : "✨ ИИ-разбор текущего списка (Proposal-First)"}
+        >
+          <Icon name="sparkles" size={15} />
+        </button>
+      {/if}
+      {#if (store.viewPrefs.group_by !== "none" && allGroupKeys.length > 0) || allSubtaskParentKeys.length > 0}
+        <div class="bulk-fold-bar" role="group" aria-label={isEn() ? "Collapse groups and subtasks" : "Сворачивание групп и подзадач"}>
+          {#if store.viewPrefs.group_by !== "none" && allGroupKeys.length > 0}
+            <button
+              type="button"
+              class="fold-pill-btn"
+              class:active={hasExpandedGroups}
+              aria-pressed={hasExpandedGroups}
+              onclick={(e) => {
+                (e.currentTarget as HTMLButtonElement).blur();
+                toggleAllGroups();
+              }}
+              title={hasExpandedGroups ? (isEn() ? "Collapse all groups" : "Свернуть все группы") : (isEn() ? "Expand all groups" : "Развернуть все группы")}
+            >
+              <Icon name={hasExpandedGroups ? "collapse-all" : "expand-all"} size={13} />
+              <span class="fold-lbl">{t("groups")}</span>
+            </button>
+          {/if}
+          {#if allSubtaskParentKeys.length > 0}
+            <button
+              type="button"
+              class="fold-pill-btn"
+              class:active={hasExpandedSubtasks}
+              aria-pressed={hasExpandedSubtasks}
+              onclick={(e) => {
+                (e.currentTarget as HTMLButtonElement).blur();
+                toggleAllSubtasks();
+              }}
+              title={hasExpandedSubtasks ? t("collapseAll") : t("expandAll")}
+            >
+              <Icon name="subtask" size={13} />
+              <span class="fold-lbl">{t("subtasksShort")}</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+      <button
+        class="hdr-icon-btn"
+        class:active={sortMenuOpen}
+        data-popover-id="view-sort-menu"
+        onclick={() => {
+          optsMenuOpen = false;
+          sortMenuOpen = !sortMenuOpen;
+        }}
+        title={isEn() ? "Group and sort" : "Группировать и сортировать"}
+      >
+        <Icon name="sort" size={16} />
+      </button>
+      <button
+        class="hdr-icon-btn"
+        class:active={optsMenuOpen}
+        data-popover-id="view-options-menu"
+        onclick={() => {
+          sortMenuOpen = false;
+          optsMenuOpen = !optsMenuOpen;
+        }}
+        title={isEn() ? "View options & export to Markdown" : "Параметры просмотра и экспорт в Markdown"}
+      >
+        <Icon name="more-horizontal" size={16} />
+      </button>
+      <ViewSortMenu
+        open={sortMenuOpen}
+        onClose={() => (sortMenuOpen = false)}
+        hasGroups={allGroupKeys.length > 0}
+        {allGroupsCollapsed}
+        onToggleAllGroups={toggleAllGroups}
+        hasSubtasks={allSubtaskParentKeys.length > 0}
+        {allSubtasksCollapsed}
+        onToggleAllSubtasks={toggleAllSubtasks}
+      />
+      <ViewOptionsMenu open={optsMenuOpen} onClose={() => (optsMenuOpen = false)} />
+    </div>
+  </header>
+
+  <div
+    class="quick-wrap"
+    role="presentation"
+    use:popoverScope={{ id: "qa-picker-pop", open: Boolean(qaPicker), close: () => (qaPicker = null) }}
+    onclick={(e) => e.stopPropagation()}
+  >
+    <form class="quick-card" class:focused={qaFocused} onsubmit={submitQuickAdd}>
+      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaListUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+        <div class="qa-chips">
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
+            <span class="qa-chip ctx-chip" title={isEn() ? "Current view context (click × to add without binding)" : "Контекст текущего раздела (нажмите ×, чтобы добавить без привязки)"}>
+              <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "sparkles"} size={11} />
+              <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
+              <button
+                type="button"
+                class="chip-x"
+                onclick={() => (ignoreViewContext = true)}
+                title={isEn() ? "Clear current view binding" : "Отключить привязку к текущему разделу"}
+              >
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          {/if}
+          {#if qaListUid}
+            {@const lst = store.sidebar?.lists.find((l) => l.uid === qaListUid)}
+            <span class="qa-chip">
+              <Icon name="folder" size={11} />
+              <span>{lst?.name ?? (isEn() ? "List" : "Список")}</span>
+              <button type="button" class="chip-x" onclick={() => (qaListUid = null)}><Icon name="close" size={10} /></button>
+            </span>
+          {/if}
+          {#if qaDueAt}
+            <span class="qa-chip accent">
+              <Icon name="clock" size={11} />
+              <span>{formatDueBadge(qaDueAt, qaAllDay).text}</span>
+              <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
+            </span>
+          {:else if nlpPreview?.due_at}
+            <span class="qa-chip accent">
+              <Icon name="clock" size={11} />
+              <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatDueBadge(nlpPreview.due_at, nlpPreview.all_day).text}</span>
+            </span>
+          {/if}
+          {#if qaPriority !== "none"}
+            <span class="qa-chip">
+              <Icon name="flag" size={11} color={prioColor(qaPriority)} filled={true} />
+              <span>{qaPriority}</span>
+              <button type="button" class="chip-x" onclick={() => (qaPriority = "none")}><Icon name="close" size={10} /></button>
+            </span>
+          {:else if nlpPreview && nlpPreview.priority !== "none"}
+            <span class="qa-chip"><Icon name="flag" size={11} color={prioColor(nlpPreview.priority)} filled={true} /> {nlpPreview.priority}</span>
+          {/if}
+          {#if qaRepeatRrule || nlpPreview?.repeat_rrule}
+            <span class="qa-chip">
+              <Icon name="repeat" size={11} />
+              <span>{repeatLabel(qaRepeatRrule ?? nlpPreview?.repeat_rrule ?? null)}</span>
+              {#if qaRepeatRrule}
+                <button type="button" class="chip-x" onclick={() => (qaRepeatRrule = null)}><Icon name="close" size={10} /></button>
+              {/if}
+            </span>
+          {/if}
+          {#each qaTags as tg}
+            <span class="qa-chip">
+              <span>#{tg}</span>
+              <button type="button" class="chip-x" onclick={() => toggleQaTag(tg)}><Icon name="close" size={10} /></button>
+            </span>
+          {/each}
+          {#each nlpPreview?.tags ?? [] as ntg}
+            {#if !qaTags.some((t) => t.toLowerCase() === ntg.toLowerCase())}
+              <span class="qa-chip">#{ntg}</span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      <div class="qa-input-row">
+        <input
+          id="quick-add-input"
+          type="text"
+          bind:value={quickInput}
+          oninput={handleQuickInput}
+          onfocus={() => (qaFocused = true)}
+          onblur={() => (qaFocused = false)}
+          placeholder={t("addTaskPlaceholder")}
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="qa-toolbar">
+        <div class="qa-tools">
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "date" || !!qaDueAt || !!nlpPreview?.due_at}
+            onclick={() => (qaPicker = qaPicker === "date" ? null : "date")}
+            title={isEn() ? "Date & time" : "Дата и время"}
+          >
+            <Icon name="calendar-plus" size={15} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "prio" || qaPriority !== "none"}
+            onclick={() => (qaPicker = qaPicker === "prio" ? null : "prio")}
+            title={isEn() ? "Priority" : "Приоритет"}
+          >
+            <Icon name="flag" size={15} color={qaPriority !== "none" ? prioColor(qaPriority) : "currentColor"} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "tags" || qaTags.length > 0 || !!contextTagLabel}
+            onclick={() => (qaPicker = qaPicker === "tags" ? null : "tags")}
+            title={isEn() ? "Tags" : "Метки"}
+          >
+            <Icon name="tag" size={15} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "list" || !!qaListUid}
+            onclick={() => (qaPicker = qaPicker === "list" ? null : "list")}
+            title={isEn() ? "List" : "Список"}
+          >
+            <Icon name="folder" size={15} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "repeat" || !!qaRepeatRrule}
+            onclick={() => (qaPicker = qaPicker === "repeat" ? null : "repeat")}
+            title={isEn() ? "Repeat" : "Повтор"}
+          >
+            <Icon name="repeat" size={15} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "tpl"}
+            onclick={() => (qaPicker = qaPicker === "tpl" ? null : "tpl")}
+            title={t("fromTemplate")}
+          >
+            <Icon name="file-text" size={15} />
+          </button>
+        </div>
+        <button type="submit" class="add-btn">{t("add")}</button>
+      </div>
+    </form>
+
+    {#if qaPicker}
+      <div class="qa-popover hairline-panel">
+        {#if qaPicker === "date"}
+          <div class="qa-pop-row">
+            <button type="button" onclick={() => applyQaDayOffset(0)}>{isEn() ? "Today" : "Сегодня"}</button>
+            <button type="button" onclick={() => applyQaDayOffset(0, 19)}>{isEn() ? "Evening 19:00" : "Вечер 19:00"}</button>
+            <button type="button" onclick={() => applyQaDayOffset(1)}>{isEn() ? "Tomorrow" : "Завтра"}</button>
+            <button type="button" onclick={() => applyQaDayOffset(7)}>{isEn() ? "+7 days" : "+7 дней"}</button>
+          </div>
+          <div class="qa-pop-custom">
+            <input type="datetime-local" bind:value={qaCustomDate} />
+            <button
+              type="button"
+              class="qa-pop-ok"
+              onclick={() => {
+                if (qaCustomDate) {
+                  const d = new Date(qaCustomDate);
+                  if (!Number.isNaN(d.getTime())) {
+                    qaDueAt = d.toISOString();
+                    qaAllDay = false;
+                  }
+                }
+                qaPicker = null;
+              }}
+            >
+              OK
+            </button>
+            <button type="button" onclick={() => { qaDueAt = null; qaPicker = null; }}>{isEn() ? "Reset" : "Сброс"}</button>
+          </div>
+        {:else if qaPicker === "prio"}
+          <div class="qa-pop-list">
+            <button type="button" onclick={() => { qaPriority = "high"; qaPicker = null; }}><Icon name="flag" size={13} color="var(--danger)" filled={true} /> {isEn() ? "High" : "Высокий"}</button>
+            <button type="button" onclick={() => { qaPriority = "medium"; qaPicker = null; }}><Icon name="flag" size={13} color="var(--warn)" filled={true} /> {isEn() ? "Medium" : "Средний"}</button>
+            <button type="button" onclick={() => { qaPriority = "low"; qaPicker = null; }}><Icon name="flag" size={13} color="var(--info)" filled={true} /> {isEn() ? "Low" : "Низкий"}</button>
+            <button type="button" onclick={() => { qaPriority = "none"; qaPicker = null; }}><Icon name="flag" size={13} /> {isEn() ? "None" : "Нет"}</button>
+          </div>
+        {:else if qaPicker === "tags"}
+          <div class="qa-pop-list scroll">
+            {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+              {@const checked = qaTags.some((t) => t.toLowerCase() === tg.label.toLowerCase())}
+              <button type="button" onclick={() => toggleQaTag(tg.label)}>
+                <span>#{tg.label}</span>
+                {#if checked}<Icon name="check" size={13} color="var(--accent)" />{/if}
+              </button>
+            {/each}
+          </div>
+        {:else if qaPicker === "list"}
+          <div class="qa-pop-list scroll">
+            {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
+              <button type="button" onclick={() => { qaListUid = lst.uid; qaPicker = null; }}>
+                <span>{lst.name}</span>
+                {#if qaListUid === lst.uid}<Icon name="check" size={13} color="var(--accent)" />{/if}
+              </button>
+            {/each}
+          </div>
+        {:else if qaPicker === "repeat"}
+          <RecurrencePicker
+            value={qaRepeatRrule}
+            baseDate={qaDueAt}
+            onApply={(r) => {
+              qaRepeatRrule = r;
+            }}
+            onClose={() => (qaPicker = null)}
+          />
+        {:else if qaPicker === "tpl"}
+          <div class="qa-pop-list scroll">
+            {#if store.taskTemplates.length === 0}
+              <button
+                type="button"
+                onclick={() => {
+                  qaPicker = null;
+                  store.settingsSection = "more";
+                  store.settingsModalOpen = true;
+                }}
+              >
+                <span>{isEn() ? "No templates yet — create one in Settings" : "Шаблонов пока нет — создать в Настройках"}</span>
+              </button>
+            {:else}
+              {#each store.taskTemplates as tpl (tpl.id)}
+                <button
+                  type="button"
+                  onclick={async () => {
+                    qaPicker = null;
+                    const listId = store.currentView.kind === "list" ? store.currentView.uid : qaListUid;
+                    const created = await api.instantiateTemplate(tpl.id, listId);
+                    await store.refreshAfterMutation(created?.uid);
+                    store.showToast(isEn() ? `Created from template "${tpl.title}"` : `Создано из шаблона «${tpl.title}»`);
+                  }}
+                >
+                  <span class="truncate">{tpl.title}</span>
+                  <span class="grp-cnt tabular">{tpl.checklist.length} {isEn() ? "chk" : "чк"}</span>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if store.viewPrefs.view_mode === "kanban"}
+    <KanbanBoard items={sortedItems} />
+  {:else}
+    <div
+      class="virtual-scroll"
+      class:has-bulk-bar={selectedCount > 0}
+      bind:this={scrollEl}
+      bind:clientHeight={viewportHeight}
+      onscroll={() => {
+        scrollTop = scrollEl?.scrollTop ?? 0;
+        if (revealedSwipeUid) closeRevealedSwipe();
+      }}
+      ontouchstart={onListTouchStart}
+      ontouchmove={onListTouchMove}
+      ontouchend={onListTouchEnd}
+    >
+      {#if pullDistance > 8 || store.syncing}
+        <div class="pull-sync-bar" style={pullDistance > 8 ? `height:${Math.max(28, pullDistance)}px;` : "height:28px;"}>
+          <Icon name="refresh" size={14} color="var(--accent)" />
+          <span>{store.syncing ? t("syncing") : pullDistance >= 64 ? t("releaseToSync") : t("pullToRefresh")}</span>
+        </div>
+      {/if}
+      {#if store.loadError}
+        <div class="load-err-banner" role="alert">
+          <span>{isEn() ? `Failed to load tasks: ${store.loadError}` : `Не удалось загрузить задачи: ${store.loadError}`}</span>
+          <button type="button" onclick={() => void store.loadView(store.currentView, false, true)}>
+            {isEn() ? "Retry" : "Повторить"}
+          </button>
+        </div>
+      {/if}
+      {#if sortedItems.length === 0 && !store.loadingItems && !store.loadError}
+        <div class="empty-state">{t("emptyTasks")}</div>
+      {:else}
+        <div class={useFlowLayout ? "flow-list" : "virtual-spacer"} style={useFlowLayout ? undefined : `height: ${flatRows.totalHeight}px;`}>
+          {#each useFlowLayout ? flatRows.rows : visibleRows as row (row.key)}
+            {#if row.kind === "group"}
+              {@const gState = groupCheckState(row.itemUids)}
+              <div
+                class="group-row"
+                role="button"
+                tabindex="0"
+                style={useFlowLayout ? undefined : `top: ${row.offsetTop}px; height: ${row.height}px;`}
+                onmousedown={(e) => {
+                  if (e.shiftKey) e.preventDefault();
+                }}
+                onclick={() => toggleGroup(row.key)}
+                onkeydown={(e) => e.key === "Enter" && toggleGroup(row.key)}
+              >
+                <span class="grp-left">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={gState === "all" ? "true" : gState === "partial" ? "mixed" : "false"}
+                    class="ui-chk grp-chk"
+                    class:checked={gState === "all"}
+                    class:partial={gState === "partial"}
+                    onclick={(e) => toggleGroupSelection(row.itemUids, e)}
+                    title={isEn() ? "Select all tasks in group" : "Выбрать все задачи группы"}
+                  >
+                    {#if gState === "all"}
+                      <Icon name="check" size={11} strokeWidth={2.8} color="var(--accent-text)" />
+                    {:else if gState === "partial"}
+                      <span class="chk-dash"></span>
+                    {/if}
+                  </button>
+                  <span class="grp-arrow">
+                    <Icon name={collapsedGroups[row.key.replace(/^grp:/, "")] ? "chevron-right" : "chevron-down"} size={17} strokeWidth={2.1} />
+                  </span>
+                  {#if row.color}
+                    <span class="grp-dot" style="background: {row.color}"></span>
+                  {/if}
+                  <span class="grp-title">{row.title}</span>
+                  <span class="grp-cnt tabular">{row.count}</span>
+                </span>
+              </div>
+            {:else}
+              {@const item = row.item}
+              {@const due = formatDueBadge(item.due_at, item.all_day, item.status)}
+              {@const isMultiSel = Boolean(selectedUids[item.uid])}
+              {@const isRevealed = revealedSwipeUid === item.uid}
+              {@const activeSide = swipeUid === item.uid && Math.abs(swipeDx) > 16 ? (swipeDx > 0 ? "right" : "left") : isRevealed ? revealedSwipeSide : null}
+              {@const revealWidthRight = swipeRightActions.length * 52 + 16}
+              {@const revealWidthLeft = swipeLeftActions.length * 52 + 16}
+              {@const effectiveDx = swipeUid === item.uid ? swipeDx : isRevealed ? (revealedSwipeSide === "right" ? revealWidthRight : -revealWidthLeft) : 0}
+              <div
+                class="task-row-swipe-wrap"
+                class:is-flow={useFlowLayout}
+                style={useFlowLayout ? undefined : `position: absolute; top: ${row.offsetTop}px; left: 0; right: 0; height: ${row.height}px;`}
+              >
+                {#if activeSide === "right" && swipeRightActions.length > 0}
+                  <div class="swipe-tray left">
+                    {#each swipeRightActions as actId, si (actId)}
+                      {@const meta = SWIPE_META[actId]}
+                      <button
+                        type="button"
+                        class="swipe-circle-btn"
+                        class:armed={swipeUid === item.uid && swipeStageIdx === si}
+                        class:deep-armed={swipeUid === item.uid && swipeDeepArmed && si === swipeRightActions.length - 1}
+                        style="background: {meta.bg};"
+                        aria-label={isEn() ? meta.labelEn : meta.labelRu}
+                        onclick={(e) => void executeSwipeAction(actId, item, e)}
+                      >
+                        <Icon name={meta.icon} size={17} color="#ffffff" />
+                      </button>
+                    {/each}
+                  </div>
+                {:else if activeSide === "left" && swipeLeftActions.length > 0}
+                  <div class="swipe-tray right">
+                    {#each swipeLeftActions as actId, si (actId)}
+                      {@const meta = SWIPE_META[actId]}
+                      <button
+                        type="button"
+                        class="swipe-circle-btn"
+                        class:armed={swipeUid === item.uid && swipeStageIdx === si}
+                        class:deep-armed={swipeUid === item.uid && swipeDeepArmed && si === swipeLeftActions.length - 1}
+                        style="background: {meta.bg};"
+                        aria-label={isEn() ? meta.labelEn : meta.labelRu}
+                        onclick={(e) => void executeSwipeAction(actId, item, e)}
+                      >
+                        <Icon name={meta.icon} size={17} color="#ffffff" />
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              <div
+                class="task-row"
+                class:selected={store.selectedUid === item.uid}
+                class:multi-selected={isMultiSel}
+                class:completed={item.status === "completed"}
+                class:cancelled={item.status === "cancelled"}
+                class:is-subtask={row.depth > 0}
+                class:is-overdue={due.overdue && item.status === "open"}
+                class:swiping-active={swipeUid === item.uid}
+                style="{useFlowLayout ? '' : `height: ${row.height}px;`} padding-left: {10 + row.depth * 22}px;{effectiveDx ? ` transform: translateX(${effectiveDx}px);` : ''}"
+                role="button"
+                tabindex="0"
+                use:swipeRow={item}
+                onmousedown={(e) => {
+                  if (e.shiftKey) e.preventDefault();
+                }}
+                onclick={(e) => {
+                  if (revealedSwipeUid === item.uid) {
+                    closeRevealedSwipe();
+                    return;
+                  }
+                  handleRowClick(e, item);
+                }}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  const bulkUids = selectedUids[item.uid] && selectedCount > 1 ? selectedList : undefined;
+                  store.contextMenu = { x: e.clientX, y: e.clientY, item, bulkUids };
+                }}
+                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+              >
+                {#if row.depth > 0}
+                  <span class="tree-guide" style="left: {10 + (row.depth - 1) * 22 + 8}px;"></span>
+                {/if}
+                <span class="sub-chev-slot">
+                  {#if row.hasTreeChildren}
+                    <button
+                      type="button"
+                      class="sub-chev-btn"
+                      class:collapsed={Boolean(collapsedParents[item.uid])}
+                      onclick={(e) => toggleParentCollapse(item.uid, e)}
+                      title={collapsedParents[item.uid] ? (isEn() ? "Expand subtasks" : "Развернуть подзадачи") : (isEn() ? "Collapse subtasks" : "Свернуть подзадачи")}
+                    >
+                      <Icon name="chevron-down" size={17} strokeWidth={2.1} />
+                    </button>
+                  {/if}
+                </span>
+                {#if item.kind === "note"}
+                  <span class="note-chk-spacer" title={isEn() ? "Note" : "Заметка"}>
+                    <Icon name="note" size={14} color="var(--accent-text)" />
+                  </span>
+                {:else}
+                  <button
+                    type="button"
+                    class="ui-chk chk"
+                    class:checked={item.status === "completed"}
+                    style="border-color: {item.status === 'completed' ? 'var(--chk-done-border)' : prioColor(item.priority)};"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      store.toggleComplete(item.uid);
+                    }}
+                    title={isEn() ? "Complete (Ctrl+M)" : "Завершить (Ctrl+M)"}
+                  >
+                    {#if item.status === "completed"}
+                      <Icon name="check" size={11} strokeWidth={2.8} color="var(--accent-text)" />
+                    {:else if item.status === "cancelled"}
+                      <Icon name="ban" size={11} />
+                    {/if}
+                  </button>
+                {/if}
+
+                <div class="row-main">
+                  <div class="row-title">
+                    {#if item.pinned}<span class="pin"><Icon name="pin" size={12} color="var(--accent)" /></span>{/if}
+                    {#if item.ai_protected}<span class="pin" title={isEn() ? "Protected by AI shield" : "Защищено щитом AI"}><Icon name="shield" size={11} color="var(--accent)" /></span>{/if}
+                    {#if item.kind === "note"}<span class="kind-pill"><Icon name="note" size={12} color="var(--accent-text)" /></span>{/if}
+                    <span class="title-text">{item.title}</span>
+                  </div>
+                  {#if store.viewPrefs.show_details || !platform.caps.is_desktop}
+                    <div class="row-meta tabular">
+                      {#if item.list_name}
+                        <button
+                          type="button"
+                          class="meta-list meta-btn"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            if (suppressNextRowClickUid === item.uid) {
+                              suppressNextRowClickUid = null;
+                              return;
+                            }
+                            metaPicker = { mode: "list", item, x: e.clientX, y: e.clientY };
+                          }}
+                          title={isEn() ? "Move to another list" : "Переместить в другой список"}
+                        >
+                          {item.list_name}
+                        </button>
+                      {/if}
+                      {#if due.text}
+                        <span class="meta-due" class:overdue={due.overdue}>{due.text}</span>
+                      {/if}
+                      {#if (item.kind === "note" || store.currentView.kind === "notes" || store.viewPrefs.sort_by === "created_at") && item.created_at}
+                        <span class="meta-created tabular" title={isEn() ? "Created date" : "Дата создания"}>{isEn() ? "Cr:" : "Созд:"} {formatCreatedShort(item.created_at)}</span>
+                      {/if}
+                      {#if item.repeat_rrule}
+                        <span class="meta-repeat"><Icon name="repeat" size={11} /></span>
+                      {/if}
+                      {#if item.subtask_total > 0}
+                        <span class="meta-chk"><Icon name="subtask" size={11} /> {item.subtask_done}/{item.subtask_total}</span>
+                      {/if}
+                      {#if item.checklist_total > 0}
+                        <span class="meta-chk"><Icon name="check-square" size={11} /> {item.checklist_done}/{item.checklist_total}</span>
+                      {/if}
+                      {#if item.attachment_count > 0}
+                        <span class="meta-att"><Icon name="paperclip" size={11} /> {item.attachment_count}</span>
+                      {/if}
+                      {#each item.tags.slice(0, 3) as tg}
+                        <button
+                          type="button"
+                          class="meta-tag meta-btn"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            if (suppressNextRowClickUid === item.uid) {
+                              suppressNextRowClickUid = null;
+                              return;
+                            }
+                            metaPicker = { mode: "tag", item, x: e.clientX, y: e.clientY };
+                          }}
+                          title={isEn() ? "Edit tags" : "Изменить метки"}
+                        >
+                          #{tg}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                {#if pinnedActions.length > 0}
+                  <div class="row-actions" role="presentation" onclick={(e) => e.stopPropagation()}>
+                    {#each pinnedActions as qa (qa.id)}
+                      <button
+                        class="qa-hover-btn"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          runQuickAction(qa.id, item, e);
+                        }}
+                        title={qa.label}
+                      >
+                        <Icon name={qa.icon} size={21} strokeWidth={1.6} color={qa.color ?? "currentColor"} />
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              </div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      {#if store.currentView.kind === "today" && activeHabits.length > 0}
+        <div class="today-habits">
+          <div class="today-habits-head-row">
+            <button type="button" class="today-habits-head" onclick={() => (habitsCollapsed = !habitsCollapsed)}>
+              <Icon name={habitsCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+              <span>{t("todayHabit")}</span>
+              <span class="grp-cnt tabular">{activeHabits.length}</span>
+            </button>
+            <div class="th-head-acts">
+              <button type="button" class="th-icon-btn" onclick={openHabitCreate} title={isEn() ? "Create habit" : "Создать привычку"}>
+                <Icon name="plus" size={13} />
+              </button>
+              <button
+                type="button"
+                class="th-icon-btn"
+                onclick={() => {
+                  store.activeTab = "habits";
+                  void store.refreshHabits();
+                }}
+                title={isEn() ? "Open Habits tab" : "Открыть раздел «Привычки»"}
+              >
+                <Icon name="external-link" size={12} />
+              </button>
+            </div>
+          </div>
+          {#if !habitsCollapsed}
+            <div class="today-habits-list">
+              {#each activeHabits as h (h.uid)}
+                {@const hColor = h.color || "var(--accent-solid)"}
+                <div
+                  class="habit-mini-row"
+                  class:done={h.checked_today}
+                  role="button"
+                  tabindex="0"
+                  onclick={async () => {
+                    store.habits = await api.toggleHabitToday(h.uid);
+                    await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+                  }}
+                  oncontextmenu={(e) => openHabitCtxMenu(e, h)}
+                  onkeydown={async (e) => {
+                    if (e.key === "Enter") {
+                      store.habits = await api.toggleHabitToday(h.uid);
+                      await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+                    }
+                  }}
+                >
+                  <button
+                    type="button"
+                    class="ui-chk habit-chk-mini"
+                    class:checked={h.checked_today}
+                    style="border-color: {h.checked_today ? hColor : h.color || 'var(--ok)'}; {h.checked_today ? `background: ${hColor};` : ''}"
+                    onclick={async (e) => {
+                      e.stopPropagation();
+                      store.habits = await api.toggleHabitToday(h.uid);
+                      await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+                    }}
+                    title={isEn() ? "Check in today" : "Отметить за сегодня"}
+                  >
+                    {#if h.checked_today}<Icon name="check" size={11} strokeWidth={2.8} color="#fff" />{/if}
+                  </button>
+                  <span class="habit-mini-title truncate">{h.name}</span>
+                  <div class="habit-row-right" role="presentation" onclick={(e) => e.stopPropagation()}>
+                    {#if h.goal > 1}
+                      <div class="habit-stepper tabular">
+                        <button type="button" class="hs-btn" onclick={(e) => void stepHabitValue(h, -1, e)} title={isEn() ? "Decrease" : "Уменьшить"}>−</button>
+                        <span class="hs-val">{h.today_value}/{h.goal}</span>
+                        <button type="button" class="hs-btn" onclick={(e) => void stepHabitValue(h, 1, e)} title={isEn() ? "Add +1" : "Добавить +1"}>+</button>
+                      </div>
+                    {:else}
+                      <span class="habit-cnt tabular">{h.today_value}/{h.goal}</span>
+                    {/if}
+                    <div class="habit-hover-acts">
+                      <button type="button" class="th-icon-btn" onclick={(e) => openHabitJournal(h, e)} title={isEn() ? "Daily journal" : "Дневник дня"}>
+                        <Icon name="book-open" size={12} />
+                      </button>
+                      <button type="button" class="th-icon-btn" onclick={(e) => openHabitEdit(h, e)} title={isEn() ? "Edit habit" : "Редактировать привычку"}>
+                        <Icon name="edit" size={12} />
+                      </button>
+                      <button type="button" class="th-icon-btn" onclick={(e) => openHabitCtxMenu(e, h)} title={isEn() ? "More actions" : "Ещё действия"}>
+                        <Icon name="more-horizontal" size={12} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if store.hasMoreItems}
+        <div class="load-more-wrap">
+          <button class="load-more-btn" onclick={() => store.loadView(store.currentView, true)}>
+            {t("loadMore")}
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if selectedCount > 0}
+    <div
+      class="bulk-bar hairline-panel"
+      role="region"
+      aria-label={isEn() ? "Bulk actions" : "Массовые действия"}
+      onclick={(e) => e.stopPropagation()}
+    >
+      <span class="bulk-cnt tabular">{isEn() ? "Selected:" : "Выбрано:"} {selectedCount}</span>
+      <button type="button" onclick={() => { const d = new Date(); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for today" : "На сегодня"}>
+        <Icon name="sun" size={13} /> {isEn() ? "Today" : "Сегодня"}
+      </button>
+      <button type="button" onclick={() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for tomorrow" : "На завтра"}>
+        <Icon name="sunrise" size={13} /> {isEn() ? "Tomorrow" : "Завтра"}
+      </button>
+      <button type="button" onclick={() => void runBulk("set_due", { due_at: null, all_day: false })} title={isEn() ? "Clear date" : "Убрать дату"}>
+        <Icon name="ban" size={13} /> {isEn() ? "No date" : "Без даты"}
+      </button>
+      <button type="button" onclick={() => void runBulk("set_priority", { priority: "high" })} title={isEn() ? "High priority" : "Высокий приоритет"}>
+        <Icon name="flag" size={13} color="var(--danger)" filled={true} /> {isEn() ? "High" : "Важно"}
+      </button>
+      <div class="bulk-pop-wrap">
+        <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "move" ? "none" : "move")}>
+          <Icon name="folder" size={13} /> {isEn() ? "List" : "Список"}
+        </button>
+        {#if bulkSubMode === "move"}
+          <div class="bulk-pop hairline-panel" use:popoverScope={{ id: "bulk-move-pop", open: bulkSubMode === "move", close: () => (bulkSubMode = "none") }}>
+            {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
+              <button type="button" onclick={() => void runBulk("move_list", { list_uid: lst.uid })}>{lst.name}</button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      <div class="bulk-pop-wrap">
+        <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "tag" ? "none" : "tag")}>
+          <Icon name="tag" size={13} /> {isEn() ? "Tag" : "Метка"}
+        </button>
+        {#if bulkSubMode === "tag"}
+          <div class="bulk-pop hairline-panel" use:popoverScope={{ id: "bulk-tag-pop", open: bulkSubMode === "tag", close: () => (bulkSubMode = "none") }}>
+            {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+              <button type="button" onclick={() => void runBulk("add_tag", { tag: tg.label })}>#{tg.label}</button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      <button type="button" class="ok" onclick={() => void runBulk("complete")} title={isEn() ? "Complete selected" : "Завершить выбранные"}>
+        <Icon name="check" size={13} /> {isEn() ? "Complete" : "Завершить"}
+      </button>
+      <button type="button" class="danger" onclick={() => void runBulk("trash")} title={isEn() ? "Move to Trash" : "В корзину"}>
+        <Icon name="trash" size={13} /> {isEn() ? "Delete" : "Удалить"}
+      </button>
+      <button type="button" class="clear-btn" onclick={() => { selectedUids = {}; bulkSubMode = "none"; }} title={isEn() ? "Clear selection (Esc)" : "Снять выделение (Esc)"}>
+        <Icon name="close" size={13} />
+      </button>
+    </div>
+  {/if}
+
+  {#if metaPicker}
+    <InlineMetaPicker
+      open={true}
+      mode={metaPicker.mode}
+      anchorX={metaPicker.x}
+      anchorY={metaPicker.y}
+      itemUid={metaPicker.item.uid}
+      currentListUid={metaPicker.item.list_uid}
+      currentTags={metaPicker.item.tags}
+      onClose={() => (metaPicker = null)}
+    />
+  {/if}
+  {#if habitCtx}
+    <div
+      class="habit-ctx-backdrop"
+      role="presentation"
+      onclick={() => (habitCtx = null)}
+      oncontextmenu={(e) => {
+        e.preventDefault();
+        habitCtx = null;
+      }}
+    >
+      <div
+        class="habit-ctx hairline-panel"
+        style="left: {habitCtx.x}px; top: {habitCtx.y}px;"
+        onclick={(e) => e.stopPropagation()}
+      >
+        <div class="hc-title truncate">{habitCtx.habit.icon || "✨"} {habitCtx.habit.name}</div>
+        <button type="button" onclick={async () => { const h = habitCtx!.habit; habitCtx = null; await stepHabitValue(h, 1); }}>
+          <Icon name="plus" size={13} /> <span>{isEn() ? "+1 step today" : "+1 шаг за сегодня"}</span>
+        </button>
+        {#if habitCtx.habit.today_value > 0}
+          <button type="button" onclick={async () => { const h = habitCtx!.habit; habitCtx = null; await stepHabitValue(h, -1); }}>
+            <span>−</span> <span>{isEn() ? "−1 step" : "−1 шаг"}</span>
+          </button>
+          <button type="button" onclick={() => void resetHabitToday(habitCtx!.habit)}>
+            <Icon name="refresh" size={12} /> <span>{isEn() ? "Reset today" : "Сбросить за сегодня"}</span>
+          </button>
+        {/if}
+        <div class="hc-sep"></div>
+        <button type="button" onclick={() => openHabitJournal(habitCtx!.habit)}>
+          <Icon name="book-open" size={13} /> <span>{isEn() ? "Note / daily journal" : "Заметка / дневник дня"}</span>
+        </button>
+        <button type="button" onclick={() => openHabitEdit(habitCtx!.habit)}>
+          <Icon name="edit" size={13} /> <span>{isEn() ? "Edit habit" : "Редактировать привычку"}</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            habitCtx = null;
+            store.activeTab = "habits";
+            void store.refreshHabits();
+          }}
+        >
+          <Icon name="calendar" size={13} /> <span>{isEn() ? "Open habits calendar" : "Открыть календарь привычек"}</span>
+        </button>
+        <div class="hc-sep"></div>
+        <button
+          type="button"
+          onclick={async () => {
+            const h = habitCtx!.habit;
+            habitCtx = null;
+            await api.archiveHabit(h.uid, true);
+            await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+            store.showToast(isEn() ? `Habit "${h.name}" archived` : `Привычка «${h.name}» перенесена в архив`);
+          }}
+        >
+          <Icon name="archive" size={13} /> <span>{isEn() ? "Archive" : "Архивировать"}</span>
+        </button>
+        <button
+          type="button"
+          class="danger"
+          onclick={async () => {
+            const h = habitCtx!.habit;
+            habitCtx = null;
+            await api.deleteHabit(h.uid);
+            await store.notifyMutated({ habits: true, sidebar: false, sync: true });
+            store.showToast(isEn() ? `Habit "${h.name}" deleted` : `Привычка «${h.name}» удалена`);
+          }}
+        >
+          <Icon name="trash" size={13} color="var(--danger)" /> <span>{isEn() ? "Delete" : "Удалить"}</span>
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <HabitQuickModals
+    bind:editorOpen={habitEditorOpen}
+    {editingHabit}
+    bind:journalOpen={habitJournalOpen}
+    {journalHabit}
+  />
+
+  {#if store.appPrefs.mobile_quick_add_bar !== false}
+  <button
+    type="button"
+    class="mobile-fab"
+    onclick={() => store.openMobileQuickAdd()}
+    aria-label={t("add")}
+    title={t("add")}
+  >
+    <Icon name="plus" size={26} strokeWidth={2.4} color="#FFFFFF" />
+  </button>
+  {/if}
+
+  {#if store.mobileQuickAddOpen}
+    <div class="mqa-scrim" role="presentation" onclick={() => store.closeMobileQuickAdd()}></div>
+    <form class="mqa-sheet" onsubmit={submitQuickAdd}>
+      <div class="mqa-handle" aria-hidden="true"></div>
+      <div class="mqa-input-wrap">
+        <input
+          bind:this={mobileQaInputEl}
+          type="text"
+          bind:value={quickInput}
+          oninput={handleQuickInput}
+          placeholder={t("mobileQuickAddPlaceholder")}
+          autocomplete="off"
+        />
+      </div>
+      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaListUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+        <div class="qa-chips mqa-chips">
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
+            <span class="qa-chip ctx-chip">
+              <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "calendar"} size={11} />
+              <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
+              <button type="button" class="chip-x" onclick={() => (ignoreViewContext = true)}><Icon name="close" size={10} /></button>
+            </span>
+          {/if}
+          {#if qaDueAt}
+            <span class="qa-chip accent">
+              <Icon name="clock" size={11} />
+              <span>{formatDueBadge(qaDueAt, qaAllDay).text}</span>
+              <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
+            </span>
+          {:else if nlpPreview?.due_at}
+            <span class="qa-chip accent">
+              <Icon name="clock" size={11} />
+              <span>{nlpPreview.matched_text || formatDueBadge(nlpPreview.due_at, nlpPreview.all_day).text}</span>
+            </span>
+          {/if}
+          {#if qaPriority !== "none" || (nlpPreview && nlpPreview.priority !== "none")}
+            {@const p = qaPriority !== "none" ? qaPriority : nlpPreview?.priority ?? "none"}
+            <span class="qa-chip" style="border-color: {prioColor(p)}; color: {prioColor(p)}">
+              <Icon name="flag" size={11} color={prioColor(p)} filled={true} />
+              <span>!{p}</span>
+            </span>
+          {/if}
+          {#if qaRepeatRrule || nlpPreview?.repeat_rrule}
+            <span class="qa-chip">
+              <Icon name="repeat" size={11} />
+              <span>{repeatLabel(qaRepeatRrule ?? nlpPreview?.repeat_rrule ?? null)}</span>
+              {#if qaRepeatRrule}
+                <button type="button" class="chip-x" onclick={() => (qaRepeatRrule = null)}><Icon name="close" size={10} /></button>
+              {/if}
+            </span>
+          {/if}
+          {#each qaTags as tg}
+            <span class="qa-chip">#{tg}</span>
+          {/each}
+          {#each nlpPreview?.tags ?? [] as ntg}
+            {#if !qaTags.some((x) => x.toLowerCase() === ntg.toLowerCase())}
+              <span class="qa-chip">#{ntg}</span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      <div class="mqa-tools">
+        <button type="button" class="mqa-tool" class:active={qaPicker === "date" || !!qaDueAt} onclick={() => (qaPicker = qaPicker === "date" ? null : "date")} aria-label={t("dueDate")}><Icon name="calendar" size={18} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "prio" || qaPriority !== "none"} onclick={() => (qaPicker = qaPicker === "prio" ? null : "prio")} aria-label={t("priority")}><Icon name="flag" size={18} color={qaPriority !== "none" ? prioColor(qaPriority) : "currentColor"} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "list" || !!qaListUid} onclick={() => (qaPicker = qaPicker === "list" ? null : "list")} aria-label={t("list")}><Icon name="folder" size={18} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "tags" || qaTags.length > 0} onclick={() => (qaPicker = qaPicker === "tags" ? null : "tags")} aria-label={t("tags")}><Icon name="tag" size={18} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "repeat" || !!qaRepeatRrule} onclick={() => (qaPicker = qaPicker === "repeat" ? null : "repeat")} aria-label={t("repeat")}><Icon name="repeat" size={18} /></button>
+      </div>
+      {#if qaPicker === "date"}
+        <div class="mqa-sub mqa-date-sub">
+          <div class="mqa-date-row">
+            <input type="datetime-local" bind:value={qaCustomDate} />
+            <button
+              type="button"
+              class="qa-pop-ok"
+              onclick={() => {
+                if (qaCustomDate) {
+                  const d = new Date(qaCustomDate);
+                  if (!Number.isNaN(d.getTime())) {
+                    qaDueAt = d.toISOString();
+                    qaAllDay = false;
+                  }
+                }
+                qaPicker = null;
+              }}
+            >
+              OK
+            </button>
+          </div>
+          <div class="mqa-date-chips">
+            <button type="button" onclick={() => applyQaDayOffset(0)}>{t("today")}</button>
+            <button type="button" onclick={() => applyQaDayOffset(1)}>{t("tomorrow")}</button>
+            <button type="button" onclick={() => { qaDueAt = null; qaCustomDate = ""; qaPicker = null; }}>{isEn() ? "Clear" : "Сброс"}</button>
+          </div>
+        </div>
+      {:else if qaPicker === "repeat"}
+        <div class="mqa-sub mqa-rec-sub">
+          <RecurrencePicker
+            value={qaRepeatRrule}
+            baseDate={qaDueAt}
+            onApply={(r) => {
+              qaRepeatRrule = r;
+            }}
+            onClose={() => (qaPicker = null)}
+          />
+        </div>
+      {:else if qaPicker === "prio"}
+        <div class="mqa-sub">
+          <button type="button" onclick={() => { qaPriority = "high"; qaPicker = null; }}><Icon name="flag" size={14} color="var(--danger)" filled={true} /> {t("priorityHigh")}</button>
+          <button type="button" onclick={() => { qaPriority = "medium"; qaPicker = null; }}><Icon name="flag" size={14} color="var(--warn)" filled={true} /> {t("priorityMedium")}</button>
+          <button type="button" onclick={() => { qaPriority = "low"; qaPicker = null; }}><Icon name="flag" size={14} color="var(--info)" filled={true} /> {t("priorityLow")}</button>
+          <button type="button" onclick={() => { qaPriority = "none"; qaPicker = null; }}>{t("priorityNone")}</button>
+        </div>
+      {:else if qaPicker === "list"}
+        <div class="mqa-sub scroll">
+          {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
+            <button type="button" class:active={qaListUid === lst.uid} onclick={() => { qaListUid = lst.uid; qaPicker = null; }}>
+              <span class="grp-dot" style="background: {lst.color || 'var(--ink-muted)'}"></span>
+              <span>{lst.name}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if qaPicker === "tags"}
+        <div class="mqa-sub scroll">
+          {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+            <button type="button" class:active={qaTags.some((x) => x.toLowerCase() === tg.label.toLowerCase())} onclick={() => toggleQaTag(tg.label)}>#{tg.label}</button>
+          {/each}
+        </div>
+      {/if}
+      <div class="mqa-presets">
+        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(0)}>{t("today")}</button>
+        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(0, 19)}>{t("eveningPreset")}</button>
+        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(1)}>{t("tomorrow")}</button>
+        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(7)}>{t("plus7d")}</button>
+      </div>
+      <div class="mqa-footer">
+        <button type="button" class="mqa-cancel" onclick={() => store.closeMobileQuickAdd()}>{t("cancel")}</button>
+        <button type="submit" class="mqa-submit">
+          <Icon name="plus" size={16} strokeWidth={2.4} color="#FFFFFF" />
+          <span>{t("add")}</span>
+        </button>
+      </div>
+    </form>
+  {/if}
+</section>
+
+<style>
+  .task-pane {
+    flex: 1;
+    min-width: 280px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-canvas);
+    height: 100%;
+    position: relative;
+  }
+  .task-pane.fluid {
+    flex: 1 1 0%;
+    width: auto;
+    min-width: 0;
+  }
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 13px 16px 8px;
+    position: relative;
+  }
+  .pane-header.with-wc {
+    padding-top: 34px;
+  }
+  .expand-sidebar-btn {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+  .flow-list {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+  }
+  .task-pane.wrap-rows .group-row {
+    position: relative;
+    height: auto;
+    min-height: 30px;
+    padding: 5px 12px;
+  }
+  .task-pane.wrap-rows .task-row {
+    position: relative;
+    height: auto;
+    min-height: 40px;
+    padding: 7px 12px;
+    align-items: flex-start;
+  }
+  .task-pane.wrap-rows .title-text {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: unset;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    line-height: 1.32;
+  }
+  .task-pane.wrap-rows .row-meta {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    white-space: normal;
+    overflow: visible;
+  }
+  .task-pane.fluid .quick-wrap {
+    padding: 4px 10px 8px;
+  }
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+  .mobile-menu-btn,
+  .mobile-search-btn {
+    display: none;
+  }
+  .mobile-menu-btn {
+    font-size: 17px;
+    color: var(--ink-secondary);
+    padding: 2px 6px;
+  }
+  .pane-header h2 {
+    margin: 0;
+    font-size: var(--fs-title);
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    font-size: 11px;
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 8px;
+    border-radius: 99px;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+  }
+  .hdr-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    font-size: 15px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .hdr-icon-btn:focus {
+    outline: none;
+  }
+  .hdr-icon-btn:focus-visible {
+    box-shadow: 0 0 0 2px var(--accent-border);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .hdr-icon-btn:hover {
+      background: var(--bg-interactive);
+      color: var(--ink-primary);
+      border-color: var(--border-default);
+    }
+  }
+  .hdr-icon-btn.active {
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+  }
+  .ai-hdr-btn {
+    color: var(--accent-text);
+  }
+  .meta-created {
+    color: var(--ink-secondary);
+    opacity: 0.85;
+  }
+  .quick-wrap {
+    padding: 4px 14px 8px;
+    position: relative;
+  }
+  .quick-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    padding: 8px 10px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 0.14s, box-shadow 0.14s;
+  }
+  .quick-card.focused {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+  .qa-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .qa-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+  }
+  .qa-chip.accent,
+  .qa-chip.ctx-chip {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .chip-x {
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-muted);
+    margin-left: 2px;
+  }
+  .chip-x:hover {
+    color: var(--ink-primary);
+  }
+  .qa-input-row {
+    display: flex;
+  }
+  .qa-input-row input {
+    width: 100%;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 13.5px;
+    color: var(--ink-primary);
+    padding: 2px 2px;
+  }
+  .qa-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .qa-tools {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .qa-tool-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-muted);
+  }
+  .qa-tool-btn:hover,
+  .qa-tool-btn.active {
+    background: var(--bg-interactive);
+    color: var(--accent-text);
+  }
+  .add-btn {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+    border-radius: 7px;
+    padding: 4px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .add-btn:hover {
+    background: var(--btn-primary-hover);
+    border-color: var(--accent-border);
+  }
+  .qa-popover {
+    position: absolute;
+    left: 14px;
+    top: calc(100% - 2px);
+    z-index: 65;
+    background: var(--bg-overlay);
+    border-radius: 10px;
+    padding: 8px;
+    min-width: 240px;
+    max-width: 340px;
+  }
+  .qa-pop-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .qa-pop-row button,
+  .qa-pop-custom button {
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--bg-interactive);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .qa-pop-row button:hover,
+  .qa-pop-custom button:hover {
+    color: var(--ink-primary);
+  }
+  .qa-pop-custom {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+  .qa-pop-custom input {
+    flex: 1;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    padding: 4px 6px;
+    font-size: 11.5px;
+    min-width: 0;
+  }
+  .qa-pop-ok {
+    background: var(--btn-primary-bg) !important;
+    border: 1px solid var(--btn-primary-border) !important;
+    color: var(--btn-primary-fg, #fff) !important;
+    font-weight: 600;
+  }
+  .qa-pop-ok:hover {
+    background: var(--btn-primary-hover) !important;
+  }
+  .qa-pop-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .qa-pop-list.scroll {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .qa-pop-list button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    text-align: left;
+  }
+  .qa-pop-list button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .virtual-scroll {
+    flex: 1;
+    overflow-y: auto;
+    position: relative;
+    overscroll-behavior-y: contain;
+  }
+  .virtual-scroll.has-bulk-bar {
+    padding-bottom: 84px;
+  }
+  .virtual-spacer {
+    position: relative;
+    width: 100%;
+  }
+  .group-row {
+    position: absolute;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    background: color-mix(in srgb, var(--bg-canvas) 94%, transparent);
+    border-bottom: 1px solid var(--border-subtle);
+    text-align: left;
+  }
+  .grp-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .grp-arrow {
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+  .grp-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+  .grp-cnt {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+  .task-row-swipe-wrap {
+    position: relative;
+    overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 54px;
+  }
+  .task-row-swipe-wrap.is-flow {
+    width: 100%;
+    border-radius: 11px;
+  }
+  .swipe-tray {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    z-index: 1;
+  }
+  .swipe-tray.left {
+    left: 0;
+  }
+  .swipe-tray.right {
+    right: 0;
+  }
+  .swipe-circle-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    transition: transform 0.14s ease;
+    flex-shrink: 0;
+  }
+  .swipe-circle-btn.armed {
+    transform: scale(1.16);
+  }
+  .swipe-circle-btn.deep-armed {
+    transform: scale(1.26);
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.5), 0 6px 20px rgba(0, 0, 0, 0.65);
+  }
+  .mobile-fold-btn {
+    display: none;
+  }
+  .task-row {
+    position: relative;
+    z-index: 2;
+    left: 0;
+    right: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 14px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-subtle);
+    cursor: pointer;
+  }
+  .task-row:hover {
+    background: var(--bg-interactive);
+  }
+  .task-row:hover .row-actions,
+  .task-row:focus-within .row-actions {
+    display: flex;
+  }
+  .row-actions {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 2px 2px 2px 10px;
+    border-radius: 7px;
+    background: var(--bg-interactive);
+    z-index: 3;
+  }
+  .load-err-banner {
+    margin: 10px 14px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: rgba(255, 77, 109, 0.14);
+    border: 1px solid rgba(255, 77, 109, 0.4);
+    color: var(--ink-primary);
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .load-err-banner button {
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+    font-size: 12px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .qa-hover-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .qa-hover-btn:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--bg-card);
+  }
+  .task-row.selected {
+    background: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .task-row.multi-selected {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .grp-chk {
+    width: 14px;
+    height: 14px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .meta-btn {
+    cursor: pointer;
+  }
+  .meta-list.meta-btn {
+    padding: 0 4px;
+    border-radius: 4px;
+  }
+  .meta-list.meta-btn:hover,
+  .meta-tag.meta-btn:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .bulk-bar {
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    bottom: 14px;
+    z-index: 45;
+    background: var(--bg-overlay);
+    border-color: var(--accent-border);
+    border-radius: 10px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .bulk-cnt {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--accent-text);
+    margin-right: 4px;
+  }
+  .bulk-bar > button,
+  .bulk-pop-wrap > button {
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .bulk-bar > button:hover,
+  .bulk-pop-wrap > button:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+  }
+  .bulk-bar > button.ok {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .bulk-bar > button.danger:hover {
+    color: var(--danger);
+    border-color: rgba(255, 77, 109, 0.45);
+  }
+  .bulk-pop-wrap {
+    position: relative;
+  }
+  .bulk-pop {
+    position: absolute;
+    bottom: 32px;
+    left: 0;
+    width: 190px;
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--bg-overlay);
+    border-radius: 8px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 50;
+  }
+  .bulk-pop button {
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .bulk-pop button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .task-row.completed .title-text,
+  .task-row.cancelled .title-text {
+    text-decoration: line-through;
+    color: var(--ink-muted);
+  }
+  .task-row.completed .meta-due,
+  .task-row.cancelled .meta-due {
+    color: var(--ink-muted);
+  }
+  .bulk-fold-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .fold-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+  }
+  .fold-pill-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .fold-pill-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .ui-chk {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1.5px solid var(--ink-muted);
+    background: transparent;
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    padding: 0;
+    transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+  }
+  .ui-chk:hover {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .ui-chk.checked {
+    background: var(--chk-done-bg);
+    border-color: var(--chk-done-border);
+    color: var(--accent-text);
+  }
+  .ui-chk.partial {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .chk-dash {
+    width: 8px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .chk {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    flex-shrink: 0;
+  }
+  .note-chk-spacer {
+    width: 16px;
+    height: 16px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .sub-chev-slot {
+    width: 20px;
+    height: 20px;
+    flex: 0 0 20px;
+    display: grid;
+    place-items: center;
+    margin-right: 0;
+  }
+  .sub-chev-btn {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    border-radius: 5px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    transition: transform 0.15s ease, color 0.12s;
+  }
+  .sub-chev-btn.collapsed {
+    transform: rotate(-90deg);
+  }
+  .sub-chev-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .tree-guide {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--border-subtle);
+    pointer-events: none;
+  }
+  .row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .row-title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .title-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13.5px;
+  }
+  .row-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .meta-due {
+    color: var(--due-color);
+  }
+  .meta-due.overdue {
+    color: var(--danger);
+  }
+  .meta-tag {
+    color: var(--ink-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+  .pin,
+  .kind-pill,
+  .meta-repeat,
+  .meta-chk,
+  .meta-att {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .today-habits {
+    margin: 10px 14px 16px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .today-habits-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-right: 8px;
+  }
+  .today-habits-head {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    text-align: left;
+  }
+  .th-head-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .th-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-muted);
+  }
+  .th-icon-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .today-habits-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .habit-mini-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px;
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  }
+  .habit-mini-row:last-child {
+    border-bottom: none;
+  }
+  .habit-mini-row:hover {
+    background: var(--bg-interactive);
+  }
+  .habit-mini-row.done .habit-mini-title {
+    color: var(--ink-muted);
+    text-decoration: line-through;
+  }
+  .habit-mini-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .habit-row-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .habit-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px;
+    border-radius: 6px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+  }
+  .hs-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    display: grid;
+    place-items: center;
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }
+  .hs-btn:hover {
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .hs-val {
+    min-width: 28px;
+    text-align: center;
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+  .habit-hover-acts {
+    display: none;
+    align-items: center;
+    gap: 1px;
+  }
+  .habit-mini-row:hover .habit-hover-acts {
+    display: inline-flex;
+  }
+  .habit-chk-mini {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+  }
+  .habit-cnt {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  .habit-ctx-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 250;
+  }
+  .habit-ctx {
+    position: fixed;
+    width: 215px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--bg-overlay);
+    border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .hc-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    margin-bottom: 2px;
+  }
+  .habit-ctx button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    text-align: left;
+  }
+  .habit-ctx button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .habit-ctx button.danger:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .hc-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 3px 2px;
+  }
+  .empty-state {
+    padding: 40px 16px;
+    text-align: center;
+    color: var(--ink-muted);
+  }
+  .load-more-wrap {
+    padding: 12px 16px;
+    display: flex;
+    justify-content: center;
+  }
+  .load-more-btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    font-size: 12px;
+  }
+  .mobile-fab,
+  .pull-sync-bar {
+    display: none;
+  }
+  .mqa-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 79;
+    background: rgba(4, 4, 6, 0.72);
+  }
+  .mqa-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 80;
+    background: var(--bg-elevated);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 20px 20px 0 0;
+    padding: 10px 16px calc(16px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 -16px 46px rgba(0, 0, 0, 0.82), 0 -1px 0 rgba(var(--accent-rgb), 0.35);
+  }
+  .mqa-handle {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.22);
+    align-self: center;
+  }
+  .mqa-input-wrap input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+    font-size: 16px;
+  }
+  .mqa-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mqa-tool {
+    width: 44px;
+    height: 40px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    background: var(--bg-interactive);
+  }
+  .mqa-tool.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+  .mqa-sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .mqa-sub button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }
+  .mqa-sub button.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .mqa-presets {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+  }
+  .mqa-pill {
+    flex-shrink: 0;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+  .mqa-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .mqa-cancel {
+    min-height: 42px;
+    padding: 0 14px;
+    border-radius: 10px;
+    color: var(--ink-secondary);
+    font-size: 14px;
+  }
+  .mqa-sub.mqa-date-sub {
+    flex-direction: column;
+    max-height: none;
+  }
+  .mqa-date-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+  .mqa-date-row input {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-void);
+    color: var(--ink-primary);
+    font-size: 13px;
+  }
+  .mqa-date-row .qa-pop-ok {
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: 8px;
+  }
+  .mqa-date-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mqa-sub.mqa-rec-sub {
+    max-height: 340px;
+    justify-content: center;
+  }
+  .mqa-submit {
+    min-height: 44px;
+    padding: 0 22px;
+    border-radius: 999px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    box-shadow: none;
+    color: var(--btn-primary-fg, #fff);
+    font-weight: 600;
+    font-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mqa-submit:hover,
+  .mqa-submit:active {
+    background: var(--btn-primary-hover);
+  }
+  :global(html.is-mobile-ui) .task-pane {
+    width: 100% !important;
+    flex: 1 !important;
+    background: var(--bg-canvas);
+  }
+  :global(html.is-mobile-ui) .mobile-menu-btn {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+  :global(html.is-mobile-ui) .mobile-search-btn,
+  :global(html.is-mobile-ui) .mobile-fold-btn {
+    display: grid;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  :global(html.is-mobile-ui) .pane-header {
+    padding: 6px 10px;
+    min-height: 50px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background: var(--bg-canvas);
+  }
+  :global(html.is-mobile-ui) .pane-header h2 {
+    font-size: var(--fs-title-mobile);
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink-primary);
+  }
+  :global(html.is-mobile-ui) .pane-header .badge {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    box-shadow: none;
+    border-radius: 6px;
+    min-width: 22px;
+    padding: 1px 7px;
+    font-weight: 700;
+  }
+  :global(html.is-mobile-ui) .quick-wrap,
+  :global(html.is-mobile-ui) .bulk-fold-bar,
+  :global(html.is-mobile-ui) .expand-sidebar-btn,
+  :global(html.is-mobile-ui) .row-actions,
+  :global(html.is-mobile-ui) .habit-hover-acts {
+    display: none !important;
+  }
+  :global(html.is-mobile-ui) .group-row {
+    padding: 10px 14px 4px;
+  }
+  :global(html.is-mobile-ui) .flow-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 4px 10px 0;
+  }
+  :global(html.is-mobile-ui) .flow-list .task-row {
+    position: relative;
+    top: auto;
+    left: auto;
+    right: auto;
+    height: auto;
+    min-height: 48px;
+    padding: 9px 11px;
+    margin: 0;
+    gap: 8px;
+    align-items: flex-start;
+    border-radius: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  :global(html.is-mobile-ui) .flow-list .task-row.selected {
+    background: rgba(var(--accent-rgb), 0.14);
+    border-color: rgba(var(--accent-rgb), 0.55);
+  }
+  :global(html.is-mobile-ui) .flow-list .task-row.is-overdue {
+    background: rgba(255, 77, 109, 0.10);
+    border: 1px solid rgba(255, 77, 109, 0.5);
+    box-shadow: inset 0 0 12px rgba(255, 77, 109, 0.08);
+    margin: 0;
+  }
+  :global(html.is-mobile-ui) .flow-list .group-row {
+    position: relative;
+    top: auto;
+    left: auto;
+    right: auto;
+    height: auto;
+    padding: 10px 4px 2px;
+  }
+  :global(html.is-mobile-ui) .task-row {
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.14s ease;
+    touch-action: pan-y;
+  }
+  :global(html.is-mobile-ui) .task-row.swiping-active,
+  .task-row.swiping-active {
+    transition: none !important;
+    will-change: transform;
+  }
+  :global(html.is-mobile-ui) .task-row .title-text {
+    font-size: 14px;
+    color: #ffffff;
+    white-space: normal;
+    line-height: 1.3;
+  }
+  :global(html.is-mobile-ui) .row-meta {
+    margin-top: 3px;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  :global(html.is-mobile-ui) .sub-chev-slot {
+    width: 20px;
+    height: 20px;
+    flex: 0 0 20px;
+    margin-left: -2px;
+    margin-right: 0;
+    margin-top: 1px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  :global(html.is-mobile-ui) .sub-chev-btn {
+    width: 20px;
+    height: 20px;
+  }
+  :global(html.is-mobile-ui) .grp-arrow {
+    width: 20px;
+    height: 20px;
+  }
+  :global(html.is-mobile-ui) .meta-tag {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.09);
+    color: var(--ink-secondary);
+    padding: 1px 7px;
+    border-radius: 6px;
+  }
+  :global(html.is-mobile-ui) .today-habits {
+    margin: 12px 10px 16px;
+    background: var(--bg-elevated);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+  }
+  :global(html.is-mobile-ui) .ui-chk.chk {
+    width: 17px;
+    height: 17px;
+    min-width: 17px;
+    min-height: 17px;
+    margin: 2px 2px 0 0;
+    border-radius: 5px;
+    flex: 0 0 17px;
+  }
+  :global(html.is-mobile-ui) .ui-chk.grp-chk {
+    width: 17px;
+    height: 17px;
+    min-width: 17px;
+    min-height: 17px;
+    border-radius: 5px;
+    flex: 0 0 17px;
+  }
+  :global(html.is-mobile-ui) .virtual-scroll {
+    padding-bottom: 98px;
+  }
+  :global(html.is-mobile-ui) .virtual-scroll.has-bulk-bar {
+    padding-bottom: 164px;
+  }
+  :global(html.is-mobile-ui) .mobile-fab {
+    display: grid;
+    place-items: center;
+    position: fixed;
+    right: 16px;
+    bottom: calc(74px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    width: 58px;
+    height: 58px;
+    border-radius: 999px;
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg, #fff);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65);
+    z-index: 58;
+  }
+  :global(html.is-mobile-ui) .pull-sync-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    overflow: hidden;
+  }
+  @media (max-width: 768px) and (pointer: coarse) {
+    .task-pane {
+      width: 100% !important;
+      flex: 1 !important;
+    }
+    .mobile-menu-btn {
+      display: inline-flex;
+      min-width: 44px;
+      min-height: 44px;
+      align-items: center;
+      justify-content: center;
+    }
+    .mobile-search-btn,
+    .mobile-fold-btn {
+      display: grid;
+      min-width: 34px;
+      min-height: 34px;
+    }
+    .quick-wrap,
+    .bulk-fold-bar,
+    .row-actions {
+      display: none !important;
+    }
+    .mobile-fab {
+      display: grid;
+      place-items: center;
+      position: fixed;
+      right: 16px;
+      bottom: calc(74px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+      width: 58px;
+      height: 58px;
+      border-radius: 999px;
+      background: var(--btn-primary-bg);
+      border: 1px solid var(--btn-primary-border);
+      color: var(--btn-primary-fg, #fff);
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65);
+      z-index: 58;
+    }
+  }
+</style>

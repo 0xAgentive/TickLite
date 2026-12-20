@@ -1,0 +1,319 @@
+:root,
+:root[data-theme="obsidian-neon"] {
+  color-scheme: dark;
+
+  /* Antigravity Neon (#070708 / #121116 / #8A04ED / #FFFFFF) — Default OLED Spec */
+  --bg-void: #040405;
+  --bg-rail: #070708;
+  --bg-canvas: #070708;
+  --bg-sidebar: #0b0b0f;
+  --bg-modal: #0d0d12;
+  --bg-elevated: #121116;
+  --bg-card: #121116;
+  --bg-interactive: #1a1922;
+  --bg-overlay: #14131a;
+
+  --bg-root: var(--bg-canvas);
+  --bg-panel: var(--bg-elevated);
+  --bg-hover: var(--bg-interactive);
+  --bg-active: rgba(138, 4, 237, 0.16);
+
+  /* Crisp 1px Hairlines */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border: var(--border-default);
+
+  /* High-Contrast OLED Ink */
+  --ink-primary: #ffffff;
+  --ink-secondary: #a1a1aa;
+  --ink-muted: #6e6e7a;
+  --text-primary: var(--ink-primary);
+  --text-secondary: var(--ink-secondary);
+  --text-muted: var(--ink-muted);
+
+  /* Antigravity Neon Single-Hue Accent (Harmonized 1A) */
+  --accent: #8a04ed;
+  --accent-rgb: 138, 4, 237;
+  --accent-solid: #321c4d;
+  --accent-hover: #412566;
+  --accent-pressed: #27153d;
+  --accent-soft: rgba(138, 4, 237, 0.16);
+  --accent-border: rgba(199, 139, 255, 0.42);
+  --accent-text: #e0c2ff;
+  --accent-btn-grad: linear-gradient(135deg, #3f2461, #2e1947);
+  --accent-glow: 0 0 10px rgba(138, 4, 237, 0.18);
+  --accent-glow-sm: 0 0 6px rgba(var(--accent-rgb), 0.18);
+  --accent-glow-md: 0 0 12px rgba(var(--accent-rgb), 0.22);
+  --focus-ring: 0 0 0 2px rgba(138, 4, 237, 0.34);
+
+  /* Charts & Heatmap Levels */
+  --chart-l1: rgba(138, 4, 237, 0.22);
+  --chart-l2: rgba(138, 4, 237, 0.38);
+  --chart-l3: rgba(168, 85, 247, 0.56);
+  --chart-l4: rgba(199, 139, 255, 0.78);
+  --chart-cyan: #00d2ff;
+
+  /* Semantic Header Pills & Rail Progress */
+  --pill-date-bg: rgba(138, 4, 237, 0.15);
+  --pill-date-fg: #e0c2ff;
+  --pill-date-border: rgba(199, 139, 255, 0.38);
+  --pomo-focus-bg: rgba(138, 4, 237, 0.16);
+  --pomo-focus-border: rgba(199, 139, 255, 0.44);
+  --pomo-focus-fg: #ffffff;
+  --pomo-break-bg: rgba(139, 126, 184, 0.16);
+  --pomo-break-border: rgba(139, 126, 184, 0.38);
+  --pomo-break-fg: #d4ceeb;
+  --rail-ring-track: rgba(199, 139, 255, 0.20);
+  --rail-ring-fill: #c78bff;
+  --rail-badge-bg: #321c4d;
+  --rail-badge-border: rgba(199, 139, 255, 0.48);
+  --rail-badge-fg: #e4ccff;
+
+  /* Harmonized Task Tokens (neutral non-overdue dates, muted completed) */
+  --due-color: #9e9eab;
+  --btn-primary-bg: #321c4d;
+  --btn-primary-hover: #412566;
+  --btn-primary-border: rgba(199, 139, 255, 0.48);
+  --btn-primary-fg: #ffffff;
+  --chk-done-bg: rgba(161, 161, 170, 0.16);
+  --chk-done-border: rgba(161, 161, 170, 0.42);
+
+  --specular-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.55);
+  --panel-glow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+
+  /* Semantic Status & Priority (P5 exact hex spec) */
+  --danger: #ff4d6d;
+  --warn: #e5a94c;
+  --info: #00d2ff;
+  --ok: #22c55e;
+
+  /* Unified Typography Scale */
+  --font-sans: "Segoe UI Variable", "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-base: 13.5px;
+  --fs-md: 14.5px;
+  --fs-modal-title: 16px;
+  --fs-title: 17px;
+  --fs-title-mobile: 18px;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 11px;
+  --radius-xl: 14px;
+}
+
+:root[data-theme="plum"],
+:root[data-theme="ticktick-plum"] {
+  color-scheme: dark;
+
+  /* Alternate Theme: Plum Charcoal */
+  --bg-rail: #372c57;
+  --bg-sidebar: #211e29;
+  --bg-canvas: #1b191c;
+  --bg-modal: #201e21;
+  --bg-void: #161419;
+  --bg-elevated: #26242a;
+  --bg-card: #29262f;
+  --bg-interactive: #2e2b35;
+  --bg-overlay: #29262f;
+
+  --bg-root: var(--bg-canvas);
+  --bg-panel: var(--bg-elevated);
+  --bg-hover: var(--bg-interactive);
+  --bg-active: rgba(155, 126, 217, 0.16);
+
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border: var(--border-default);
+
+  --ink-primary: #e5e5ea;
+  --ink-secondary: #a1a0ac;
+  --ink-muted: #6e6d7a;
+  --text-primary: var(--ink-primary);
+  --text-secondary: var(--ink-secondary);
+  --text-muted: var(--ink-muted);
+
+  --accent: #9b7ed9;
+  --accent-rgb: 155, 126, 217;
+  --accent-solid: #352b4f;
+  --accent-hover: #423564;
+  --accent-pressed: #2b2242;
+  --accent-soft: rgba(155, 126, 217, 0.16);
+  --accent-border: rgba(155, 126, 217, 0.40);
+  --accent-text: #d3c2f7;
+  --accent-btn-grad: linear-gradient(135deg, #423564, #32274a);
+  --accent-glow: 0 0 10px rgba(155, 126, 217, 0.18);
+  --accent-glow-sm: 0 0 6px rgba(var(--accent-rgb), 0.18);
+  --accent-glow-md: 0 0 12px rgba(var(--accent-rgb), 0.22);
+  --focus-ring: 0 0 0 2px rgba(155, 126, 217, 0.32);
+
+  --chart-l1: rgba(155, 126, 217, 0.20);
+  --chart-l2: rgba(155, 126, 217, 0.38);
+  --chart-l3: rgba(155, 126, 217, 0.56);
+  --chart-l4: rgba(196, 176, 242, 0.78);
+  --chart-cyan: #4b9ce2;
+
+  --pill-date-bg: rgba(155, 126, 217, 0.14);
+  --pill-date-fg: #d3c2f7;
+  --pill-date-border: rgba(155, 126, 217, 0.32);
+  --pomo-focus-bg: rgba(155, 126, 217, 0.16);
+  --pomo-focus-border: rgba(155, 126, 217, 0.40);
+  --pomo-focus-fg: #e5e5ea;
+  --pomo-break-bg: rgba(139, 126, 184, 0.16);
+  --pomo-break-border: rgba(139, 126, 184, 0.36);
+  --pomo-break-fg: #d4ceeb;
+  --rail-ring-track: rgba(155, 126, 217, 0.22);
+  --rail-ring-fill: #c4b0f2;
+  --rail-badge-bg: #352b4f;
+  --rail-badge-border: rgba(155, 126, 217, 0.48);
+  --rail-badge-fg: #e5e5ea;
+
+  --due-color: #9c9ba8;
+  --btn-primary-bg: #352b4f;
+  --btn-primary-hover: #423564;
+  --btn-primary-border: rgba(155, 126, 217, 0.48);
+  --btn-primary-fg: #ffffff;
+  --chk-done-bg: rgba(161, 160, 172, 0.16);
+  --chk-done-border: rgba(161, 160, 172, 0.40);
+
+  --danger: #e05263;
+  --warn: #e5a93c;
+  --info: #4b9ce2;
+  --ok: #38b87c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  line-height: 1.42;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+.cm-editor,
+.cm-content,
+.md-read-view,
+.selectable,
+pre,
+code {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+:root[data-font-scale="large"] {
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-base: 15px;
+  --fs-md: 16px;
+  --fs-modal-title: 17.5px;
+  --fs-title: 18.5px;
+  --fs-title-mobile: 19.5px;
+}
+
+:root[data-font-scale="large"],
+:root[data-font-scale="large"] body,
+:root[data-font-scale="large"] #app {
+  font-size: var(--fs-base);
+}
+
+:root {
+  --row-height: 42px;
+}
+
+:root[data-density="comfortable"] {
+  --row-height: 50px;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+.kbd-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  background: var(--bg-void);
+  border: 1px solid var(--border-default);
+  line-height: 1.3;
+}
+
+.hairline-panel {
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--specular-shadow);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent-border);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (max-width: 768px) {
+  input:not([type="datetime-local"]):not([type="checkbox"]):not([type="range"]),
+  textarea,
+  select:not(.dur-select):not(.tz-select) {
+    font-size: 16px !important;
+  }
+}

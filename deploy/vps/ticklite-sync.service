@@ -1,0 +1,27 @@
+[Unit]
+Description=TickLite Stateless Delta Sync Server (Rust Axum + SQLite WAL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ticklite
+Group=ticklite
+WorkingDirectory=/var/lib/ticklite
+ExecStart=/opt/ticklite/bin/ticklite-sync-server
+EnvironmentFile=/etc/ticklite/sync.env
+Restart=always
+RestartSec=3
+
+# Strict memory & filesystem hardening for 2 GB RAM multi-tenant VPS
+MemoryHigh=48M
+MemoryMax=96M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ticklite
+ReadOnlyPaths=-/etc/ticklite
+
+[Install]
+WantedBy=multi-user.target
