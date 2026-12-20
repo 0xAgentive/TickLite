@@ -1,117 +1,127 @@
-# TickLite — Быстрый старт и требования (Desktop + Android + VPS Sync)
+**🇬🇧 English** | [🇷🇺 Русский](ru/QUICKSTART.md) | [← README.md](../README.md)
 
-Пошаговая инструкция для самостоятельного развёртывания **TickLite** с нуля.  
-Если хотите поручить всю установку локальному ИИ-агенту (Claude Code, Codex, Antigravity, Cursor, Windsurf, Aider), используйте готовый документ-промпт [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md).
+# TickLite — Quick Start & System Requirements (Desktop + Android + VPS Sync)
+
+Step-by-step guide for deploying **TickLite** from scratch (using prebuilt [Release v0.1.0](https://github.com/0xAgentive/TickLite/releases/latest) binaries or building from source).  
+If you want a local AI coding agent (Claude Code, Codex, Antigravity, Cursor, Windsurf, Aider) to deploy everything for you safely, use the ready-to-paste prompt in [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md).
 
 ---
 
-## 1. Системные требования
+## 1. System Requirements
 
-| Компонент | Минимум | Рекомендуемо |
+| Component | Minimum | Recommended |
 |---|---|---|
-| **Desktop ПК** | Windows 10/11 (x64), 2 ГБ свободной RAM (само приложение: ~40 МБ) | Windows 11 x64 + WebView2 Runtime |
-| **Android** | Android 9.0 (API 28+), arm64-v8a | Android 12–15 (поддержка тематических иконок, точных будильников) |
-| **VPS Sync (опционально)** | Linux x86_64, 512 МБ RAM, 1 ГБ диска (сервер ограничен `48M/96M`), любой обратный прокси с TLS | Ubuntu 22.04/24.04 LTS + Caddy / Nginx |
+| **Desktop PC** | Windows 10/11 (x64), 2 GB free RAM (app background footprint: ~40 MB) | Windows 11 x64 + WebView2 Runtime |
+| **Android** | Android 9.0 (API 28+), `arm64-v8a` | Android 12–15 (themed icons, exact alarms) |
+| **VPS Sync (optional)** | Linux `x86_64`, 512 MB RAM, 1 GB disk (service capped at `48M/96M`), any TLS reverse proxy | Ubuntu 22.04/24.04 LTS + Caddy / Nginx |
 
-### Инструменты для сборки из исходников
+### Build Toolchain (only needed when compiling from source)
 - **Git**
 - **Rust** (`rustup`, stable toolchain `>= 1.82`)
-- **Node.js** (`>= 20 LTS`) и `npm`
-- **Для Desktop (Windows):** Visual Studio Build Tools (C++ workload) + Microsoft Edge WebView2 (встроен в Windows 11)
-- **Для Android APK:** JDK 17+, Android SDK (`build-tools;36.0.0`, `platforms;android-36`), Android NDK `27.x`, цель Rust `rustup target add aarch64-linux-android`
-- **Для VPS Sync Server:** цель `x86_64-unknown-linux-musl` (или сборка прямо на Linux VPS с Rust)
+- **Node.js** (`>= 20 LTS`) and `npm`
+- **Desktop (Windows):** Visual Studio Build Tools (C++ workload) + Microsoft Edge WebView2 (preinstalled on Windows 11)
+- **Android APK:** JDK 17+, Android SDK (`build-tools;36.0.0`, `platforms;android-36`), Android NDK `27.x`, Rust target `rustup target add aarch64-linux-android`
+- **VPS Sync Server:** target `x86_64-unknown-linux-musl` (or native build on the Linux VPS with Rust)
 
 ---
 
-## 2. Шаг 1 — Клонирование и сборка Desktop (Windows)
+## 2. Step 1 — Desktop (Windows)
 
+### Option A — Prebuilt Binary (Fastest)
+Download `TickLite-0.1.0-windows-x64-setup.exe` (or `TickLite-0.1.0-windows-x64-portable.zip` containing `ticklite.exe` + `ticklite-cli.exe`) from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest) and verify its SHA-256 against `SHA256SUMS.txt`.
+
+### Option B — Build from Source
 ```powershell
 git clone https://github.com/0xAgentive/TickLite.git
 cd TickLite
 
-# 1. Сборка интерфейса Svelte 5
+# 1. Build the Svelte 5 frontend
 npm --prefix ui ci
 npm --prefix ui run build
 
-# 2. Сборка Desktop-приложения и CLI (для MCP stdio и миграции)
+# 2. Build the Desktop app and CLI (MCP stdio + migration utilities)
 cargo build --release -p ticklite -p ticklite-cli
 ```
 
-Готовые бинарники:
-- `target\release\ticklite.exe` — настольное приложение (~25 МБ)
-- `target\release\ticklite-cli.exe` — CLI-утилита и локальный MCP `stdio`-сервер
+Outputs:
+- `target\release\ticklite.exe` — desktop application (~25 MB)
+- `target\release\ticklite-cli.exe` — CLI utility and local MCP `stdio` server
 
-> **Где хранится локальная БД:** `%LOCALAPPDATA%\app.ticklite.client\ticklite.db` (Windows), `~/.local/share/app.ticklite.client/ticklite.db` (Linux).
+> **Local database location:** `%LOCALAPPDATA%\app.ticklite.client\ticklite.db` (Windows), `~/.local/share/app.ticklite.client/ticklite.db` (Linux).
 
-Запустите `target\release\ticklite.exe` — при первом запуске откроется 5-шаговый **Мастер настройки (`OnboardingWizard`)**.
+Launch `ticklite.exe` — on first run, the 5-step **Onboarding Wizard** guides you through language, theme, sync, TickTick migration, and AI setup.
 
 ---
 
-## 3. Шаг 2 — Сборка, подпись и установка Android APK
+## 3. Step 2 — Android APK (`arm64-v8a`)
 
+### Option A — Prebuilt Signed APK
+Download `TickLite-0.1.0-android-arm64.apk` from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest), verify its checksum in `SHA256SUMS.txt`, and install either directly on-device or via ADB:
 ```powershell
-# Добавить цель Android для Rust
+adb install -r TickLite-0.1.0-android-arm64.apk
+```
+
+### Option B — Build & Sign from Source
+```powershell
+# Add the Android Rust target
 rustup target add aarch64-linux-android
 
-# Проверить, что заданы JAVA_HOME, ANDROID_HOME и NDK_HOME
-# Собрать интерфейс (если ещё не собран)
+# Ensure JAVA_HOME, ANDROID_HOME, and NDK_HOME are set
 npm --prefix ui run build
 
-# Сгенерировать локальные Tauri/Gradle файлы и собрать arm64 APK
+# Generate local Tauri/Gradle glue and build arm64 APK
 npx --prefix ui tauri android build --apk --target aarch64
 ```
 
-> **Примечание:** сгенерированные локальные файлы `src-tauri/gen/android/tauri.settings.gradle` и `jniLibs/` намеренно не хранятся в Git, так как содержат пути вашей машины — они создаются автоматически командой `tauri android build`.
+> **Note:** generated local files (`src-tauri/gen/android/tauri.settings.gradle` and `jniLibs/`) are intentionally ignored in Git because they contain machine-specific paths. `tauri android build` regenerates them automatically.
 
-### Подпись release APK (если получен `*-unsigned.apk`)
-
+If you receive an `*-unsigned.apk`:
 ```powershell
-# 1. Однократно создать собственный keystore (храните его в секрете, НЕ коммитьте!)
+# 1. Create your own keystore once (keep it secret, never commit it!)
 keytool -genkeypair -v -keystore ticklite-release.jks `
   -alias ticklite -keyalg RSA -keysize 2048 -validity 10000 `
   -dname "CN=TickLite,O=Personal,C=US"
 
-# 2. Выровнять и подписать APK (схемы v2 + v3)
+# 2. Align and sign (v2 + v3 schemes)
 $bt = "$env:ANDROID_HOME\build-tools\36.0.0"
 & "$bt\zipalign.exe" -p -f 4 app-arm64-release-unsigned.apk ticklite-aligned.apk
 & "$bt\apksigner.bat" sign --ks ticklite-release.jks --ks-key-alias ticklite `
   --out ticklite-arm64.apk ticklite-aligned.apk
 & "$bt\apksigner.bat" verify --verbose ticklite-arm64.apk
 
-# 3. Установить на телефон по USB (отладка по USB должна быть включена)
+# 3. Install over USB debugging
 adb install -r ticklite-arm64.apk
 ```
 
 ---
 
-## 4. Шаг 3 — Опциональный собственный VPS Sync Server (Multi-Account)
+## 4. Step 3 — Optional Self-Hosted VPS Sync Server (Multi-Account)
 
-TickLite полностью работает **100% офлайн (Local-First)**. Собственный сервер нужен только для:
-- синхронизации между ПК и телефоном (и нескольких изолированных пар пользователей `1..10`),
-- удалённого запуска локального PC CLI AI-агента с телефона (**PC Relay**),
-- облачных отчётов статистики, вложений и публичных share-ссылок.
+TickLite runs **100% offline (Local-First)**. A self-hosted VPS server is only needed for:
+- real-time delta sync between PC and phone (and up to `1..10` isolated user pairs),
+- triggering your local PC CLI AI agent from your phone (**PC Relay**),
+- cloud statistics reports, attachments, and public Markdown share links.
 
-### 4.1 Сборка бинарника сервера
-На самом Linux VPS (или кросс-компиляцией под `x86_64-unknown-linux-musl`):
+### 4.1 Obtain or Build the Server Binary
+Either extract `TickLite-0.1.0-linux-x86_64-vps-sync.tar.gz` from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest) or build directly on the Linux VPS:
 ```bash
 cargo build --release -p ticklite-sync-server
 ```
 
-### 4.2 Проверка свободного порта и ресурсов (Preflight)
+### 4.2 Preflight Check (Free Port & Disk)
 ```bash
 free -h && df -h /var/lib
 ss -tulpn | grep -E ':3202\b' || echo "Port 3202 is free"
 ```
 
-### 4.3 Установка сервиса systemd
+### 4.3 Install the `systemd` Service
 ```bash
 sudo useradd --system --home /var/lib/ticklite --shell /usr/sbin/nologin ticklite || true
 sudo mkdir -p /opt/ticklite/bin /var/lib/ticklite/tenants /etc/ticklite
-sudo cp target/release/ticklite-sync-server /opt/ticklite/bin/ticklite-sync-server
+sudo cp ticklite-sync-server /opt/ticklite/bin/ticklite-sync-server
 sudo chmod 0755 /opt/ticklite/bin/ticklite-sync-server
 sudo chown -R ticklite:ticklite /var/lib/ticklite
 
-# Создать /etc/ticklite/sync.env (подберите свои значения)
 sudo tee /etc/ticklite/sync.env >/dev/null <<'EOF'
 TICKLITE_BIND=127.0.0.1:3202
 TICKLITE_DB_PATH=/var/lib/ticklite/sync.db
@@ -130,10 +140,10 @@ sudo systemctl enable --now ticklite-sync.service
 curl -fsS http://127.0.0.1:3202/health
 ```
 
-### 4.4 Подключение HTTPS через Caddy
-См. шаблон [deploy/vps/Caddyfile.snippet](../deploy/vps/Caddyfile.snippet). После добавления блока обязательно выполните валидацию (`caddy validate --config /etc/caddy/Caddyfile`) перед reload!
+### 4.4 Enable HTTPS with Caddy
+See [deploy/vps/Caddyfile.snippet](../deploy/vps/Caddyfile.snippet). Always validate (`caddy validate --config /etc/caddy/Caddyfile`) before reloading Caddy!
 
-### 4.5 Создание первого аккаунта (или 2–10 аккаунтов)
+### 4.5 Create Your First Account (Supports 1–10 Pairs)
 ```bash
 sudo /opt/ticklite/bin/ticklite-sync-server accounts init \
   --config /etc/ticklite/tenants.json --max-tenants 2 --global-quota-mb 1000
@@ -147,27 +157,27 @@ sudo chmod 0640 /etc/ticklite/tenants.json
 sudo systemctl restart ticklite-sync.service
 ```
 
-> **Windows PowerShell автоматизация:** можно использовать готовый безопасный скрипт `deploy/vps/provision_ticklite_vps.ps1` (`-Action preflight`, `deploy`, `add-account`, `list-accounts`), передав `-VpsHost`, `-SshKey`, `-Endpoint` и `-BinaryPath` (или переменные окружения `TICKLITE_VPS_HOST`, `TICKLITE_VPS_SSH_KEY`, `TICKLITE_VPS_URL`).
+> **Windows PowerShell automation:** use `deploy/vps/provision_ticklite_vps.ps1` (`-Action preflight`, `deploy`, `add-account`, `list-accounts`) with `-VpsHost`, `-SshKey`, `-Endpoint`, and `-BinaryPath` (or env vars `TICKLITE_VPS_HOST`, `TICKLITE_VPS_SSH_KEY`, `TICKLITE_VPS_URL`).
 
 ---
 
-## 5. Шаг 4 — Первый вход и связка ПК ↔ Телефон
+## 5. Step 4 — First Sign-In & PC ↔ Phone Pairing
 
-1. **На Desktop:**
-   - В Мастере настройки выберите язык (`Русский` / `English`) и тему (`Obsidian Neon` / `Plum`).
-   - Войдите в свой VPS-аккаунт (`URL`, `username`, `password`) или пропустите шаг для чистого Local-First режима.
-   - При необходимости импортируйте данные из TickTick — подробности в [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
-   - На шаге **AI** выберите провайдер (`Claude Code CLI`, `agy CLI`, `Custom CLI`, `OpenAI-compat`, `Anthropic`, `Gemini`, `Ollama`) и оставьте включённым **Удалённый AI-релей для мобильного**.
-2. **На Android:**
-   - Выберите язык и тему.
-   - На шаге подключения отсканируйте **QR-код** из Desktop (`Настройки → Интеграции и импорт`) или вставьте `ticklite://pair?...` URI (либо войдите по логину и паролю).
-   - На шаге **Уведомления и комфорт** выдайте разрешения: уведомления, точные будильники (`Exact Alarms`), исключение из оптимизации батареи (Doze whitelist) и, при желании, наложение поверх окон для плавающего шара `QuickBall`.
-3. **Готово:** создайте задачу на телефоне — она появится на ПК за секунду, а из панели ИИ на телефоне можно запускать CLI-агента прямо на вашем ПК!
+1. **Desktop:**
+   - Choose your language (`English` / `Русский`) and theme (`Obsidian Neon` / `Plum`) in the Onboarding Wizard.
+   - Sign in to your VPS account (`URL`, `username`, `password`) or skip for pure Local-First mode.
+   - Optionally import your existing TickTick data — see [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
+   - On the **AI** step, pick a provider (`Claude Code CLI`, `agy CLI`, `Custom CLI`, `OpenAI-compat`, `Anthropic`, `Gemini`, `Ollama`) and keep **Remote AI relay for mobile** enabled.
+2. **Android:**
+   - Choose your language and theme.
+   - Scan the **QR code** from Desktop (`Settings → Integrations & Import`) or paste the `ticklite://pair?...` URI (or sign in with username & password).
+   - On the **Notifications & Comfort** step, grant notifications, Exact Alarms, Doze battery exemption, and optionally overlay permission for `QuickBall`.
+3. **Done:** add a task on your phone — it syncs to your PC within seconds, and you can trigger your desktop CLI agent straight from your mobile AI panel!
 
 ---
 
-## 6. Проверка работоспособности
+## 6. Verification Checklist
 
-- Desktop: проверьте `Настройки → О приложении и диагностика` (`ticklite-errors.jsonl` пуст).
-- Sync Server: `curl -fsS https://sync.yourdomain.com/health` возвращает `200`, а `GET /v1/sync/pull` без токена возвращает `401`.
-- Android: кнопка **Тест уведомления** в `Настройки → Уведомления` показывает уведомление с действиями «Выполнить» / «Отложить».
+- Desktop: open `Settings → About & Diagnostics` and verify `ticklite-errors.jsonl` has no errors.
+- Sync Server: `curl -fsS https://sync.yourdomain.com/health` returns `200`, and unauthenticated `GET /v1/sync/pull` returns `401`.
+- Android: tap **Test notification** in `Settings → Notifications` and verify action buttons (`Complete` / `Snooze`).

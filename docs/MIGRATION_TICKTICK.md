@@ -1,117 +1,119 @@
-# Переезд с TickTick на TickLite (полный перенос данных)
+**🇬🇧 English** | [🇷🇺 Русский](ru/MIGRATION_TICKTICK.md) | [← README.md](../README.md)
 
-TickLite поддерживает **три способа** миграции данных из TickTick. Рекомендуется **Способ 1** — прямой импорт локальной базы Desktop-клиента `TickTick.db`, так как он переносит **полный граф метаданных**, включая вложения, привычки, журнал привычек, историю Помодоро, фильтры, шаблоны и историю поиска.
+# Migrating from TickTick to TickLite (Full Data Transfer)
+
+TickLite supports **three migration methods**. **Method 1** (direct import of the Desktop client's local `TickTick.db`) is strongly recommended because it preserves the **complete metadata graph**, including attachments, habits, habit journals, Pomodoro history, custom filters, task templates, and search history.
 
 ---
 
-## Сравнение способов миграции
+## Comparison of Migration Methods
 
-| Данные | Способ 1: `TickTick.db` (Рекомендуется) | Способ 2: CSV из Web | Способ 3: Focus JSON |
+| Data Layer | Method 1: `TickTick.db` (Recommended) | Method 2: Web CSV | Method 3: Focus JSON |
 |---|:---:|:---:|:---:|
-| Списки и папки проектов (`ProjectGroup` / `Project`) | Да | Частично | Нет |
-| Секции / колонки Канбана (`Column`) | Да | Нет | Нет |
-| Задачи, заметки, подзадачи, приоритеты, теги | Да | Да | Нет |
-| Чек-листы и их статусы / напоминания | Да | Частично | Нет |
-| Правила повторов (`RRULE` / `ERULE`) и точное время | Да | Частично | Нет |
-| Вложения (`Attachment`) | Да (метаданные + пути) | Нет | Нет |
-| Привычки, секции, чекины и дневник привычек | Да | Нет | Нет |
-| Сводки и сессии Помодоро (`PomodoroSummary` / `Pomodoro`) | Да | Нет | Да (полный экспорт) |
-| Шаблоны задач, фильтры и история поиска | Да | Нет | Нет |
+| Lists & project folders (`ProjectGroup` / `Project`) | Yes | Partial | No |
+| Sections / Kanban columns (`Column`) | Yes | No | No |
+| Tasks, notes, subtasks, priorities, tags | Yes | Yes | No |
+| Checklists & item statuses / reminders | Yes | Partial | No |
+| Recurrence rules (`RRULE` / `ERULE`) & exact timestamps | Yes | Partial | No |
+| Attachments (`Attachment`) | Yes (metadata + paths) | No | No |
+| Habits, sections, check-ins & journals | Yes | No | No |
+| Pomodoro summaries & focus logs (`PomodoroSummary` / `Pomodoro`) | Yes | No | Yes (full export) |
+| Task templates, custom filters & search history | Yes | No | No |
 
 ---
 
-## Способ 1 (рекомендуемый): прямой импорт `TickTick.db`
+## Method 1 (Recommended): Direct `TickTick.db` Import
 
-### 1. Найдите и скопируйте `TickTick.db`
-На Windows десктопный клиент TickTick хранит локальную SQLite-базу обычно здесь:
+### 1. Locate and Copy `TickTick.db`
+On Windows, the TickTick Desktop client typically stores its SQLite database at:
 ```text
 %APPDATA%\TickTick\TickTick.db
 ```
-*(или в подпапке аккаунта внутри `%LOCALAPPDATA%\TickTick\` / `%APPDATA%\TickTick\`).*
+*(or inside an account subfolder under `%LOCALAPPDATA%\TickTick\` / `%APPDATA%\TickTick\`).*
 
-> **Важно:** перед импортом **полностью закройте TickTick** (в том числе из трея) и **скопируйте** `TickTick.db` в отдельную временную папку — работайте с копией, чтобы не затронуть оригинал! (TickLite читает файл в безопасном режиме, не модифицируя источник.)
+> **Important:** **fully close TickTick** (including the system tray icon) and **copy** `TickTick.db` to a temporary folder before importing. Work on the copy to keep the original untouched (TickLite also reads the source safely without mutating it).
 
-### 2. Импортируйте базу (в UI или через CLI)
+### 2. Import (UI or CLI)
 
-**Вариант A — через интерфейс TickLite (в 1 клик):**
-1. Откройте **Мастер настройки (`OnboardingWizard`, шаг 3)** или **Настройки → Интеграции и импорт**.
-2. Нажмите **Автопоиск TickTick.db** (вызывает `detect_ticktick_desktop_db`) или выберите копию файла вручную.
-3. Нажмите **Импортировать**. После завершения приложение автоматически обновит все счётчики, списки, привычки, фокус-статистику и перестроит очередь напоминаний (`reminder_queue`).
+**Option A — One-Click UI:**
+1. Open the **Onboarding Wizard (Step 3)** or **Settings → Integrations & Import**.
+2. Click **Auto-detect TickTick.db** (`detect_ticktick_desktop_db`) or browse to your copied file.
+3. Click **Import**. TickLite refreshes lists, counts, habits, focus statistics, and rebuilds `reminder_queue` automatically.
 
-**Вариант B — через `ticklite-cli`:**
+**Option B — Via `ticklite-cli`:**
 ```powershell
 .\target\release\ticklite-cli.exe import-desktop-db "C:\path\to\copy\TickTick.db"
 ```
-*(если `--db` не указан, данные импортируются в боевую `%LOCALAPPDATA%\app.ticklite.client\ticklite.db`)*
+*(when `--db` is omitted, data imports into `%LOCALAPPDATA%\app.ticklite.client\ticklite.db`)*
 
-### Что именно переносится (17 исходных таблиц `TickTick.db`)
-В `crates/ticklite-core/src/vault.rs` поддержаны:
-1. `ProjectGroupModel` — папки проектов
-2. `ProjectModel` — списки задач и заметок (цвета, `viewMode`, порядок, `Isinbox`, `Ishide`, архив)
-3. `ColumnModel` — секции/колонки внутри списков
-4. `TagModel` — иерархические метки (родитель, цвет, порядок)
-5. `TaskModel` — задачи и заметки (заголовок, `desc`, `content`, даты, `isAllDay`, `timeZone`, `repeatFlag`, приоритет, статус, закрепление, `childrenString`, `parentId`)
-6. `TaskDetailItemModel` — пункты чек-листов и их время завершения / snooze
-7. `TaskReminderModel` — напоминания
-8. `AttachmentModel` — метаданные и локальные пути вложений
-9. `PomodoroSummaryModel` — накопленная сводка Помодоро по задачам
-10. `PomodoroModel` — отдельные сессии фокуса (с учётом пауз)
-11. `PomoTask` — привязка фокус-сессий к задачам
-12. `TaskTemplateModel` — шаблоны задач
-13. `FilterModel` — пользовательские фильтры
-14. `SearchHistoryModel` — история поиска
-15. `HabitSectionModel` — секции привычек
-16. `HabitModel` — определения привычек (цель, шаг, единица, `RepeatRule`, напоминания, цвет, иконка)
-17. `HabitCheckInModel` и `HabitRecordModel` — все исторические чекины и журнал привычек
+### Imported Tables (17 Source Tables in `TickTick.db`)
+Handled in `crates/ticklite-core/src/vault.rs`:
+1. `ProjectGroupModel` — project folders
+2. `ProjectModel` — task and note lists (colors, `viewMode`, order, `Isinbox`, `Ishide`, archived)
+3. `ColumnModel` — sections / Kanban columns
+4. `TagModel` — hierarchical tags (parent, color, sort order)
+5. `TaskModel` — tasks and notes (title, `desc`, `content`, dates, `isAllDay`, `timeZone`, `repeatFlag`, priority, status, pin, `childrenString`, `parentId`)
+6. `TaskDetailItemModel` — checklist items, completion times, snooze
+7. `TaskReminderModel` — reminders
+8. `AttachmentModel` — attachment metadata and local paths
+9. `PomodoroSummaryModel` — cumulative Pomodoro summaries per task
+10. `PomodoroModel` — individual focus sessions (accounting for pauses)
+11. `PomoTask` — links between focus sessions and tasks
+12. `TaskTemplateModel` — task templates
+13. `FilterModel` — custom filters
+14. `SearchHistoryModel` — search history
+15. `HabitSectionModel` — habit sections
+16. `HabitModel` — habit definitions (goal, step, unit, `RepeatRule`, reminders, color, icon)
+17. `HabitCheckInModel` & `HabitRecordModel` — full check-in history and habit journal
 
-*(Также поддерживается упрощённый формат старых дампов `TickTick.db` и устойчивый парсинг `NULL`-значений.)*
-
----
-
-## Способ 2: Официальный CSV-бэкап (если нет Desktop-клиента)
-
-1. В веб-версии TickTick откройте **Настройки → Импорт и резервное копирование → Создать резервную копию (CSV)**.
-2. В TickLite перейдите в **Настройки → Интеграции и импорт → Импорт TickTick CSV** (команда `import_ticktick_csv`).
-3. Выберите скачанный `.csv`. Существующие задачи сохраняются (режим безопасного слияния).
-
-> **Ограничение:** CSV-формат самого TickTick не содержит привычек, вложений, истории Помодоро, шаблонов и фильтров. Если нужен полный перенос — установите на 5 минут Desktop-клиент TickTick, дождитесь синхронизации и используйте Способ 1.
+*(Also supports older simplified `TickTick.db` schemas and resilient `NULL` handling.)*
 
 ---
 
-## Способ 3: Импорт полной истории фокуса / Помодоро (JSON)
+## Method 2: Official CSV Backup (Web / No Desktop Client)
 
-Если у вас есть JSON-выгрузка сессий Помодоро (из веб-инспектора или экспорта):
-- **Через UI:** `Настройки → Интеграции и импорт` → **Импорт истории фокуса (JSON)** (`import_focus_history_file`).
-- **Через CLI:**
+1. In TickTick Web, open **Settings → Import & Backup → Generate Backup (CSV)**.
+2. In TickLite, open **Settings → Integrations & Import → Import TickTick CSV** (`import_ticktick_csv`).
+3. Select the downloaded `.csv`. Existing tasks are preserved (safe merge mode).
+
+> **Limitation:** TickTick's CSV format excludes habits, attachments, Pomodoro logs, templates, and custom filters. For a lossless transfer, install TickTick Desktop briefly, let it sync, and use Method 1.
+
+---
+
+## Method 3: Focus / Pomodoro History Import (JSON)
+
+If you have a JSON export of Pomodoro sessions:
+- **UI:** `Settings → Integrations & Import` → **Import focus history (JSON)** (`import_focus_history_file`).
+- **CLI:**
   ```powershell
   .\target\release\ticklite-cli.exe import-focus-json "C:\path\to\focus_history.json"
   ```
-Импортер корректно учитывает `pauseDuration`, повторные дубликаты пропускает идемпотентно и автоматически пересчитывает `focus_stats_baseline` без двойного счёта.
+Correctly handles `pauseDuration`, skips duplicates idempotently, and recalculates `focus_stats_baseline` without double-counting.
 
 ---
 
-## Перенос мигрированной базы на Android-телефон
+## Transferring Your Migrated Database to Android
 
-### Вариант A — через ваш VPS Sync Server (рекомендуемый)
-1. На **Desktop** (после завершения импорта) откройте **Настройки → Интеграции и импорт → VPS Синхронизация** и нажмите **Отправить полный снимок (Push Full Snapshot)**.
-2. На **Android** войдите в тот же аккаунт (или отсканируйте QR-код с Desktop) — при первом холодном входе приложение автоматически скачает снимок (`Pull Full Snapshot`).
+### Option A — Via Your VPS Sync Server (Recommended)
+1. On **Desktop** (after importing), open **Settings → Integrations & Import → VPS Sync** and click **Push Full Snapshot**.
+2. On **Android**, sign in to the same account (or scan the Desktop QR code) — cold sign-in automatically downloads the snapshot (`Pull Full Snapshot`).
 
-### Вариант B — полностью офлайн (без VPS)
+### Option B — Fully Offline (No VPS)
 ```powershell
-# На Desktop — упаковать полный gzip-снимок
+# Export compressed full snapshot on Desktop
 .\target\release\ticklite-cli.exe export-snapshot-gz ".\ticklite_backup.json.gz"
 
-# На целевом устройстве / другой установке — импортировать снимок
+# Import snapshot on another device / installation
 .\target\release\ticklite-cli.exe import-snapshot-gz ".\ticklite_backup.json.gz"
 ```
 
 ---
 
-## Чек-лист проверки после переезда
-- [ ] Совпадают количества задач в **Сегодня**, **Входящие** и ключевых списках.
-- [ ] Открыты и корректно отображаются подзадачи и чек-листы.
-- [ ] Повторяющиеся задачи сохранили свои правила `RRULE` / `ERULE`.
-- [ ] На вкладке **Привычки** видны все активные привычки, серии (`streak`) и прошлые отметки.
-- [ ] На вкладке **Статистика** отображаются исторические сессии Помодоро и минуты фокуса.
-- [ ] После `Push Full Snapshot` + `Pull` данные совпадают на Desktop и Android.
-- [ ] Создан резервный снимок `export-snapshot-gz` или `export-vault` (Markdown) в безопасном месте.
+## Post-Migration Verification Checklist
+- [ ] Task counts match in **Today**, **Inbox**, and key lists.
+- [ ] Subtasks and checklists render properly.
+- [ ] Recurring tasks preserved `RRULE` / `ERULE` rules.
+- [ ] **Habits** tab shows all active habits, streaks, and past check-ins.
+- [ ] **Statistics** tab reflects historical Pomodoro sessions and focus minutes.
+- [ ] After `Push Full Snapshot` + `Pull`, Desktop and Android match.
+- [ ] You saved an offline backup via `export-snapshot-gz` or `export-vault` (Markdown).
