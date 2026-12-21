@@ -492,13 +492,34 @@ fn fallback_agy_models() -> Vec<AiModelDto> {
 }
 
 #[cfg(desktop)]
+fn build_agy_mcp_add_args(mcp_url: &str, bearer_token: Option<&str>) -> Vec<String> {
+    let mut args = vec!["mcp".into(), "add".into(), "--type".into(), "http".into()];
+    if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        args.push("--header".into());
+        args.push(format!("Authorization: Bearer {tok}"));
+    }
+    args.push("ticklite".into());
+    args.push(mcp_url.into());
+    args
+}
+
+#[cfg(desktop)]
+fn build_claude_mcp_add_args(mcp_url: &str, bearer_token: Option<&str>) -> Vec<String> {
+    let mut args = vec!["mcp".into(), "add".into(), "--transport".into(), "http".into()];
+    if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        args.push("--header".into());
+        args.push(format!("Authorization: Bearer {tok}"));
+    }
+    args.push("ticklite".into());
+    args.push(mcp_url.into());
+    args
+}
+
+#[cfg(desktop)]
 pub fn register_mcp_in_agy(mcp_url: &str, bearer_token: Option<&str>) -> Result<String, String> {
     let bin = detect_agy_binary().ok_or_else(|| "agy CLI не найден в системе".to_string())?;
     let mut cmd = spawn_hidden_cmd(&bin);
-    cmd.args(["mcp", "add", "--transport", "http", "ticklite", mcp_url]);
-    if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
-        cmd.args(["--header", &format!("Authorization: Bearer {tok}")]);
-    }
+    cmd.args(build_agy_mcp_add_args(mcp_url, bearer_token));
     let out = cmd.output().map_err(|e| format!("Ошибка запуска agy mcp add: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -517,10 +538,7 @@ pub fn register_mcp_in_agy(mcp_url: &str, bearer_token: Option<&str>) -> Result<
 pub fn register_mcp_in_claude(mcp_url: &str, bearer_token: Option<&str>) -> Result<String, String> {
     let bin = detect_claude_binary().ok_or_else(|| "Claude Code CLI не найден в системе".to_string())?;
     let mut cmd = spawn_hidden_cmd(&bin);
-    cmd.args(["mcp", "add", "--transport", "http", "ticklite", mcp_url]);
-    if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
-        cmd.args(["--header", &format!("Authorization: Bearer {tok}")]);
-    }
+    cmd.args(build_claude_mcp_add_args(mcp_url, bearer_token));
     let out = cmd.output().map_err(|e| format!("Ошибка запуска claude mcp add: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -1162,7 +1180,10 @@ pub fn launch_tui_session(
 
 #[cfg(all(test, desktop))]
 mod tests {
-    use super::{detect_agy_binary, model_has_effort_suffix};
+    use super::{
+        build_agy_mcp_add_args, build_claude_mcp_add_args, detect_agy_binary,
+        model_has_effort_suffix,
+    };
 
     #[test]
     fn detects_model_effort_suffix_variants() {
@@ -1180,5 +1201,60 @@ mod tests {
         let detected = detect_agy_binary();
         std::env::remove_var("TICKLITE_AGY_PATH");
         assert_eq!(detected.as_deref(), Some(exe.as_path()));
+    }
+
+    #[test]
+    fn build_agy_mcp_add_args_places_flags_before_name() {
+        let without_tok = build_agy_mcp_add_args("http://127.0.0.1:38451/mcp", None);
+        assert_eq!(
+            without_tok,
+            vec!["mcp", "add", "--type", "http", "ticklite", "http://127.0.0.1:38451/mcp"]
+        );
+
+        let with_tok = build_agy_mcp_add_args("http://127.0.0.1:38451/mcp", Some("secret123"));
+        assert_eq!(
+            with_tok,
+            vec![
+                "mcp",
+                "add",
+                "--type",
+                "http",
+                "--header",
+                "Authorization: Bearer secret123",
+                "ticklite",
+                "http://127.0.0.1:38451/mcp",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_claude_mcp_add_args_places_flags_before_name() {
+        let without_tok = build_claude_mcp_add_args("http://127.0.0.1:38451/mcp", Some("   "));
+        assert_eq!(
+            without_tok,
+            vec![
+                "mcp",
+                "add",
+                "--transport",
+                "http",
+                "ticklite",
+                "http://127.0.0.1:38451/mcp"
+            ]
+        );
+
+        let with_tok = build_claude_mcp_add_args("http://127.0.0.1:38451/mcp", Some("tok-abc"));
+        assert_eq!(
+            with_tok,
+            vec![
+                "mcp",
+                "add",
+                "--transport",
+                "http",
+                "--header",
+                "Authorization: Bearer tok-abc",
+                "ticklite",
+                "http://127.0.0.1:38451/mcp",
+            ]
+        );
     }
 }

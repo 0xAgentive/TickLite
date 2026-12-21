@@ -381,6 +381,8 @@
   let qaPriority = $state<string>("none");
   let qaTags = $state<string[]>([]);
   let qaListUid = $state<string | null>(null);
+  let qaSectionUid = $state<string | null>(null);
+  let qaGroupChipLabel = $state<string | null>(null);
   let qaRepeatRrule = $state<string | null>(null);
   let qaPicker = $state<"date" | "prio" | "tags" | "list" | "repeat" | "tpl" | null>(null);
   let qaCustomDate = $state("");
@@ -469,6 +471,9 @@
   async function stepHabitValue(h: HabitViewDto, delta: number, e?: MouseEvent) {
     e?.stopPropagation();
     const nextVal = Math.max(0, Math.round((Number(h.today_value || 0) + delta) * 100) / 100);
+    if (delta > 0 && h.today_value < h.goal && nextVal >= h.goal) {
+      store.playDoneSound();
+    }
     store.habits = await api.setHabitCheckinValue(h.uid, todayStampNum(), nextVal);
     await store.notifyMutated({ habits: true, sidebar: false, sync: true });
   }
@@ -584,6 +589,8 @@
   $effect(() => {
     void store.currentView;
     ignoreViewContext = false;
+    qaSectionUid = null;
+    qaGroupChipLabel = null;
   });
 
   let mergedItems = $derived(store.items);
@@ -674,8 +681,19 @@
     return base.sort((a, b) => compareTaskItems(a, b, sort_by, sort_dir));
   });
 
+  interface GroupAddMeta {
+    rawKey: string;
+    label: string;
+    listUid?: string;
+    sectionUid?: string;
+    dueAt?: string;
+    allDay?: boolean;
+    priority?: string;
+    tag?: string;
+  }
+
   type FlatRow =
-    | { kind: "group"; key: string; title: string; count: number; color?: string | null; itemUids: string[]; offsetTop: number; height: number }
+    | { kind: "group"; key: string; title: string; count: number; color?: string | null; itemUids: string[]; groupMeta?: GroupAddMeta; offsetTop: number; height: number }
     | { kind: "item"; key: string; item: ItemSummaryDto; depth: number; hasTreeChildren: boolean; offsetTop: number; height: number };
 
   let flatRows = $derived.by((): { rows: FlatRow[]; totalHeight: number } => {
@@ -757,6 +775,45 @@
     }
 
     for (const [gKey, grp] of orderedGroups) {
+      let groupMeta: GroupAddMeta | undefined;
+      if (groupBy === "list") {
+        groupMeta = { rawKey: gKey, label: grp.title, listUid: gKey };
+      } else if (groupBy === "priority") {
+        groupMeta = { rawKey: gKey, label: grp.title, priority: gKey };
+      } else if (groupBy === "tag") {
+        const cleanTag = grp.title.startsWith("#") ? grp.title.slice(1) : undefined;
+        groupMeta = { rawKey: gKey, label: grp.title, tag: cleanTag };
+      } else if (groupBy === "section") {
+        const firstListUid = grp.items[0]?.list_uid;
+        groupMeta = {
+          rawKey: gKey,
+          label: grp.title,
+          sectionUid: gKey === "none" ? undefined : gKey,
+          listUid: firstListUid,
+        };
+      } else if (groupBy === "date") {
+        const now = new Date();
+        const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const startTom = new Date(startToday);
+        startTom.setDate(startTom.getDate() + 1);
+        const noDateLbl = t("noDate");
+        if (grp.title === noDateLbl) {
+          groupMeta = { rawKey: gKey, label: grp.title };
+        } else if (grp.title === t("today")) {
+          groupMeta = { rawKey: gKey, label: grp.title, dueAt: startToday.toISOString(), allDay: true };
+        } else if (grp.title === t("tomorrow")) {
+          groupMeta = { rawKey: gKey, label: grp.title, dueAt: startTom.toISOString(), allDay: true };
+        } else if (grp.items[0]?.due_at) {
+          groupMeta = {
+            rawKey: gKey,
+            label: grp.title,
+            dueAt: grp.items[0].due_at,
+            allDay: grp.items[0].all_day,
+          };
+        } else {
+          groupMeta = { rawKey: gKey, label: grp.title };
+        }
+      }
       rows.push({
         kind: "group",
         key: `grp:${gKey}`,
@@ -764,6 +821,7 @@
         count: grp.items.length,
         color: grp.color,
         itemUids: grp.items.map((x) => x.uid),
+        groupMeta,
         offsetTop: y,
         height: GROUP_HEIGHT,
       });
@@ -806,15 +864,23 @@
     collapsedGroups = { ...collapsedGroups, [clean]: !collapsedGroups[clean] };
   }
 
+  let hasHabitsSection = $derived(
+    store.currentView.kind === "today" && store.habits.some((h) => h.status === "active"),
+  );
   let allGroupKeys = $derived(
     flatRows.rows
       .filter((r): r is Extract<FlatRow, { kind: "group" }> => r.kind === "group")
       .map((r) => r.key.replace(/^grp:/, "")),
   );
   let allGroupsCollapsed = $derived(
-    allGroupKeys.length > 0 && allGroupKeys.every((k) => Boolean(collapsedGroups[k])),
+    (allGroupKeys.length > 0 || hasHabitsSection) &&
+      allGroupKeys.every((k) => Boolean(collapsedGroups[k])) &&
+      (!hasHabitsSection || habitsCollapsed),
   );
-  let hasExpandedGroups = $derived(allGroupKeys.length > 0 && !allGroupsCollapsed);
+  let hasExpandedGroups = $derived(
+    (allGroupKeys.length > 0 && !allGroupKeys.every((k) => Boolean(collapsedGroups[k]))) ||
+      (hasHabitsSection && !habitsCollapsed),
+  );
 
   function toggleAllGroups() {
     const target = !allGroupsCollapsed;
@@ -823,6 +889,36 @@
       next[k] = target;
     }
     collapsedGroups = next;
+    if (hasHabitsSection) {
+      habitsCollapsed = target;
+    }
+  }
+
+  function startAddInGroup(meta: GroupAddMeta, e: MouseEvent) {
+    e.stopPropagation();
+    if (collapsedGroups[meta.rawKey]) {
+      collapsedGroups = { ...collapsedGroups, [meta.rawKey]: false };
+    }
+    qaListUid = meta.listUid ?? null;
+    qaSectionUid = meta.sectionUid ?? null;
+    qaDueAt = meta.dueAt ?? null;
+    qaAllDay = meta.allDay ?? true;
+    qaPriority = meta.priority ?? "none";
+    qaTags = meta.tag ? [meta.tag] : [];
+    qaGroupChipLabel = meta.label;
+    if (store.viewPrefs.group_by === "date" && !meta.dueAt) {
+      ignoreViewContext = true;
+    } else {
+      ignoreViewContext = false;
+    }
+    if (platform.caps.is_mobile) {
+      store.openMobileQuickAdd();
+    } else {
+      qaFocused = true;
+      const inp = document.getElementById("quick-add-input") as HTMLInputElement | null;
+      inp?.focus();
+      inp?.scrollIntoView?.({ block: "nearest" });
+    }
   }
 
   let allSubtaskParentKeys = $derived(Object.keys(subtaskTreeMap).filter((k) => (subtaskTreeMap[k]?.length ?? 0) > 0));
@@ -935,6 +1031,7 @@
     if (!txt) return;
     const opts = {
       listUid: qaListUid ?? undefined,
+      sectionUid: qaSectionUid ?? undefined,
       dueAt: qaDueAt ?? undefined,
       allDay: qaDueAt ? qaAllDay : undefined,
       priority: qaPriority !== "none" ? qaPriority : undefined,
@@ -949,6 +1046,8 @@
     qaPriority = "none";
     qaTags = [];
     qaListUid = null;
+    qaSectionUid = null;
+    qaGroupChipLabel = null;
     qaRepeatRrule = null;
     qaPicker = null;
     ignoreViewContext = false;
@@ -1228,8 +1327,28 @@
     onclick={(e) => e.stopPropagation()}
   >
     <form class="quick-card" class:focused={qaFocused} onsubmit={submitQuickAdd}>
-      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaListUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaGroupChipLabel || qaListUid || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
         <div class="qa-chips">
+          {#if qaGroupChipLabel}
+            <span class="qa-chip accent">
+              <Icon name="plus" size={10} />
+              <span>{qaGroupChipLabel}</span>
+              <button
+                type="button"
+                class="chip-x"
+                onclick={() => {
+                  qaGroupChipLabel = null;
+                  qaSectionUid = null;
+                  qaListUid = null;
+                  qaDueAt = null;
+                  qaPriority = "none";
+                  qaTags = [];
+                }}
+              >
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          {/if}
           {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
             <span class="qa-chip ctx-chip" title={isEn() ? "Current view context (click × to add without binding)" : "Контекст текущего раздела (нажмите ×, чтобы добавить без привязки)"}>
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "sparkles"} size={11} />
@@ -1544,6 +1663,17 @@
                   <span class="grp-title">{row.title}</span>
                   <span class="grp-cnt tabular">{row.count}</span>
                 </span>
+                {#if row.groupMeta}
+                  <button
+                    type="button"
+                    class="grp-add-btn"
+                    onclick={(e) => row.groupMeta && startAddInGroup(row.groupMeta, e)}
+                    title={isEn() ? `Add task to "${row.title}"` : `Добавить задачу в «${row.title}»`}
+                    aria-label={isEn() ? `Add task to "${row.title}"` : `Добавить задачу в «${row.title}»`}
+                  >
+                    <Icon name="plus" size={13} />
+                  </button>
+                {/if}
               </div>
             {:else}
               {@const item = row.item}
@@ -1794,13 +1924,17 @@
                   role="button"
                   tabindex="0"
                   onclick={async () => {
+                    const wasDone = h.checked_today;
                     store.habits = await api.toggleHabitToday(h.uid);
+                    if (!wasDone) store.playDoneSound();
                     await store.notifyMutated({ habits: true, sidebar: false, sync: true });
                   }}
                   oncontextmenu={(e) => openHabitCtxMenu(e, h)}
                   onkeydown={async (e) => {
                     if (e.key === "Enter") {
+                      const wasDone = h.checked_today;
                       store.habits = await api.toggleHabitToday(h.uid);
+                      if (!wasDone) store.playDoneSound();
                       await store.notifyMutated({ habits: true, sidebar: false, sync: true });
                     }
                   }}
@@ -1812,7 +1946,9 @@
                     style="border-color: {h.checked_today ? hColor : h.color || 'var(--ok)'}; {h.checked_today ? `background: ${hColor};` : ''}"
                     onclick={async (e) => {
                       e.stopPropagation();
+                      const wasDone = h.checked_today;
                       store.habits = await api.toggleHabitToday(h.uid);
+                      if (!wasDone) store.playDoneSound();
                       await store.notifyMutated({ habits: true, sidebar: false, sync: true });
                     }}
                     title={isEn() ? "Check in today" : "Отметить за сегодня"}
@@ -2034,8 +2170,28 @@
           autocomplete="off"
         />
       </div>
-      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaListUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaGroupChipLabel || qaListUid || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
         <div class="qa-chips mqa-chips">
+          {#if qaGroupChipLabel}
+            <span class="qa-chip accent">
+              <Icon name="plus" size={10} />
+              <span>{qaGroupChipLabel}</span>
+              <button
+                type="button"
+                class="chip-x"
+                onclick={() => {
+                  qaGroupChipLabel = null;
+                  qaSectionUid = null;
+                  qaListUid = null;
+                  qaDueAt = null;
+                  qaPriority = "none";
+                  qaTags = [];
+                }}
+              >
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          {/if}
           {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
             <span class="qa-chip ctx-chip">
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "calendar"} size={11} />
@@ -2502,10 +2658,30 @@
     right: 0;
     display: flex;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 0 14px;
     background: color-mix(in srgb, var(--bg-canvas) 94%, transparent);
     border-bottom: 1px solid var(--border-subtle);
     text-align: left;
+  }
+  .grp-add-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-muted);
+    background: transparent;
+    border: 1px solid transparent;
+    flex-shrink: 0;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .grp-add-btn:hover {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
   }
   .grp-left {
     display: flex;

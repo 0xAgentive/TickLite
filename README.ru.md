@@ -6,7 +6,7 @@
 
 ### *Local-First менеджер задач, заметок, привычек, Помодоро и аналитики с безопасным AI-агентом, удалённым запуском CLI с телефона, мультиаккаунтной VPS-синхронизацией и нативным Android-приложением.*
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-7c3aed.svg?style=flat-square)](https://github.com/0xAgentive/TickLite/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.2.0-7c3aed.svg?style=flat-square)](https://github.com/0xAgentive/TickLite/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux%20VPS-0ea5e9.svg?style=flat-square)](#%EF%B8%8F-скачать-готовые-приложения-v010)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%7C%20Tauri%20v2%20%7C%20Svelte%205%20%7C%20Kotlin-f97316.svg?style=flat-square)](#-структура-репозитория)
 [![AI Safety](https://img.shields.io/badge/AI%20safety-Proposal--First%20%7C%20Core%20Delete%20Ban-10b981.svg?style=flat-square)](#1-встроенный-безопасный-ai-агент-proposal-first-diff--откат-в-1-клик)
@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="README.md">🇬🇧 English</a></b> •
   <b><a href="README.ru.md">🇷🇺 Русский</a></b> •
-  <b><a href="https://github.com/0xAgentive/TickLite/releases/latest">⬇️ Релиз v0.1.0</a></b> •
+  <b><a href="https://github.com/0xAgentive/TickLite/releases/latest">⬇️ Релиз v0.2.0</a></b> •
   <b><a href="docs/ru/AGENT_DEPLOY_PROMPT.md">🤖 Деплой за 1 промпт</a></b> •
   <b><a href="docs/ru/QUICKSTART.md">🛠️ Быстрый старт</a></b> •
   <b><a href="docs/ru/MIGRATION_TICKTICK.md">📦 Переезд с TickTick</a></b> •
@@ -27,16 +27,16 @@
 
 </div>
 
-## ⬇️ Скачать готовые приложения (`v0.1.0`)
+## ⬇️ Скачать готовые приложения (`v0.2.0`)
 
 Готовые бинарники опубликованы в разделе [**GitHub Releases**](https://github.com/0xAgentive/TickLite/releases/latest) (проверка целостности через `SHA256SUMS.txt`):
 
 | Платформа | Файл | Состав и примечания |
 |---|---|---|
-| **Windows x64 (Установщик)** | `TickLite-0.1.0-windows-x64-setup.exe` | NSIS-установщик Desktop (WebView2, трей, глобальные хоткеи, Window Groups) |
-| **Windows x64 (Portable)** | `TickLite-0.1.0-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` и утилита миграции) + `LICENSE` |
-| **Android (ARM64)** | `TickLite-0.1.0-android-arm64.apk` | Подписанный v2+v3 APK (`app.ticklite.client`, Android 9+, виджеты и будильники) |
-| **Linux x86_64 (VPS Sync)** | `TickLite-0.1.0-linux-x86_64-vps-sync.tar.gz` | Статический `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
+| **Windows x64 (Установщик)** | `TickLite-0.2.0-windows-x64-setup.exe` | NSIS-установщик Desktop (WebView2, трей, глобальные хоткеи, Window Groups) |
+| **Windows x64 (Portable)** | `TickLite-0.2.0-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` и утилита миграции) + `LICENSE` |
+| **Android (ARM64)** | `TickLite-0.2.0-android-arm64.apk` | Подписанный v2+v3 APK (`app.ticklite.client`, Android 9+, виджеты и будильники) |
+| **Linux x86_64 (VPS Sync)** | `TickLite-0.2.0-linux-x86_64-vps-sync.tar.gz` | Статический `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
 | **Контрольные суммы** | `SHA256SUMS.txt` | SHA-256 хеши для всех файлов релиза |
 
 > **100% Local-First:** Desktop и Android полностью работают офлайн из коробки. VPS Sync Server опционален и нужен только для синхронизации между устройствами, изолированных мультиаккаунтов (`1..10`) и запуска PC CLI-агента с телефона.

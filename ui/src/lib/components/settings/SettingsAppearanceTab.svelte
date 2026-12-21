@@ -357,6 +357,47 @@
         onchange={(e) => store.saveAppPrefs({ editor_show_line_numbers: (e.currentTarget as HTMLInputElement).checked })}
       />
     </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Show activity log in task card" : "Показывать историю изменений в карточке задачи"}</div>
+        <div class="st-note">{isEn() ? "Controls visibility of the Activity Log section at the bottom of task details." : "Управляет видимостью блока «История изменений» внизу карточки задачи."}</div>
+      </div>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.show_activity_log !== false}
+        onchange={(e) => store.saveAppPrefs({ show_activity_log: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Formatting toolbar open by default" : "Панель форматирования открыта во всех вкладках"}</div>
+        <div class="st-note">{isEn() ? "Synced globally across main window and all popout tabs." : "Синхронизируется между главным окном и всеми открытыми вкладками."}</div>
+      </div>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.editor_toolbar_open !== false}
+        onchange={(e) => store.saveAppPrefs({ editor_toolbar_open: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    {#if platform.caps.window_groups}
+      <div class="st-row">
+        <div>
+          <div class="st-row-lbl">{isEn() ? "Floating Mini-Dock orientation" : "Ориентация плавающего Mini-Dock"}</div>
+          <div class="st-note">{isEn() ? "Vertical column (default) or compact horizontal bar." : "Вертикальный столбец (по умолчанию) или горизонтальная строка."}</div>
+        </div>
+        <select
+          class="st-select"
+          value={store.appPrefs.window_dock_orientation === "horizontal" ? "horizontal" : "vertical"}
+          onchange={(e) =>
+            store.saveAppPrefs({
+              window_dock_orientation: (e.currentTarget as HTMLSelectElement).value as "vertical" | "horizontal",
+            })}
+        >
+          <option value="vertical">{isEn() ? "Vertical" : "Вертикально"}</option>
+          <option value="horizontal">{isEn() ? "Horizontal" : "Горизонтально"}</option>
+        </select>
+      </div>
+    {/if}
   </div>
 
   <div class="st-card">

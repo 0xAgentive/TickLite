@@ -229,7 +229,20 @@
   }
 </script>
 
-<svelte:window onpointermove={onSplitMove} onpointerup={onSplitUp} onpointercancel={onSplitUp} />
+<svelte:window
+  onpointermove={onSplitMove}
+  onpointerup={onSplitUp}
+  onpointercancel={onSplitUp}
+  onkeydown={(e) => {
+    if (!active || fullscreen || platform.caps.is_mobile) return;
+    if ((e.ctrlKey || e.metaKey) && (e.key === "\\" || e.code === "Backslash")) {
+      const tgt = e.target as HTMLElement | null;
+      if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable)) return;
+      e.preventDefault();
+      toggleRightCollapsed();
+    }
+  }}
+/>
 
 <section class="focus-split" class:fullscreen class:right-collapsed={rightCollapsed} class:resizing-split={resizingSplit} bind:this={splitRootEl}>
   {#if store.focus}
@@ -264,22 +277,6 @@
           <button class="icon-btn" onclick={openManualLogModal} title={isEn() ? "Add focus record" : "Добавить запись фокуса"}>
             <Icon name="plus" size={16} />
           </button>
-          {#if !fullscreen && !platform.caps.is_mobile}
-            <button
-              type="button"
-              class="icon-btn toggle-right-btn"
-              class:active={rightCollapsed}
-              onclick={toggleRightCollapsed}
-              title={rightCollapsed
-                ? (isEn() ? "Show overview & focus log" : "Показать обзор и запись концентрации")
-                : (isEn() ? "Hide overview & focus log" : "Скрыть обзор и запись концентрации")}
-              aria-label={rightCollapsed
-                ? (isEn() ? "Show right panel" : "Показать правую панель")
-                : (isEn() ? "Hide right panel" : "Скрыть правую панель")}
-            >
-              <Icon name={rightCollapsed ? "chevrons-left" : "chevrons-right"} size={16} />
-            </button>
-          {/if}
           <button class="icon-btn" onclick={() => (menuOpen = !menuOpen)} title={isEn() ? "Focus modes & settings" : "Режимы и настройки фокуса"}>
             <Icon name="more-horizontal" size={16} />
           </button>
@@ -525,6 +522,17 @@
       {#if platform.caps.system_media_control}
         <MediaControlCard {active} />
       {/if}
+      {#if !fullscreen && !platform.caps.is_mobile && rightCollapsed}
+        <button
+          type="button"
+          class="expand-right-edge"
+          onclick={toggleRightCollapsed}
+          title={isEn() ? "Show overview & focus log (Ctrl+\\)" : "Показать обзор и запись концентрации (Ctrl+\\)"}
+          aria-label={isEn() ? "Show right panel" : "Показать правую панель"}
+        >
+          <Icon name="chevrons-left" size={15} />
+        </button>
+      {/if}
     </div>
 
     {#if !fullscreen && !rightCollapsed}
@@ -548,6 +556,17 @@
               <Icon name="bar-chart" size={13} />
               <span>{t("statistics")}</span>
             </button>
+            {#if !platform.caps.is_mobile}
+              <button
+                type="button"
+                class="icon-btn collapse-right-btn"
+                onclick={toggleRightCollapsed}
+                title={isEn() ? "Hide overview & focus log (Ctrl+\\)" : "Скрыть обзор и запись концентрации (Ctrl+\\)"}
+                aria-label={isEn() ? "Hide right panel" : "Скрыть правую панель"}
+              >
+                <Icon name="chevrons-right" size={16} />
+              </button>
+            {/if}
           </div>
         </div>
         <div class="overview-grid">
@@ -697,6 +716,30 @@
     stroke: var(--rail-ring-track);
     stroke-width: 7;
   }
+  :global(html.is-mobile-ui) .noise-capsule {
+    width: 100%;
+    max-width: 340px;
+    border-radius: 16px;
+    padding: 10px 12px;
+    gap: 8px 10px;
+    justify-content: space-between;
+  }
+  :global(html.is-mobile-ui) .noise-vol-wrap {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  :global(html.is-mobile-ui) .noise-vol-wrap input[type="range"] {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+  :global(html.is-mobile-ui) .noise-pct {
+    text-align: right;
+    min-width: 36px;
+    flex-shrink: 0;
+  }
   :global(html.is-mobile-ui) .noise-auto-pill.active {
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
@@ -757,14 +800,61 @@
   }
   .left-timer {
     flex: 1;
-    min-width: 260px;
+    min-width: 240px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 16px 18px;
+    justify-content: flex-start;
+    padding: clamp(8px, 1.8vh, 16px) clamp(10px, 2vw, 18px);
     position: relative;
     overflow-y: auto;
     overflow-x: hidden;
+  }
+  @media (min-width: 769px) {
+    .left-timer {
+      container-type: size;
+    }
+    .ring-wrap {
+      width: clamp(132px, min(38cqh, 58cqw), 232px) !important;
+      height: clamp(132px, min(38cqh, 58cqw), 232px) !important;
+      margin: clamp(8px, 2.4cqh, 22px) 0 !important;
+      flex-shrink: 0;
+    }
+    .clock-display {
+      font-size: clamp(26px, 8.2cqh, 46px) !important;
+    }
+    .picker-wrap {
+      margin-top: clamp(6px, 2.2cqh, 24px) !important;
+    }
+    .noise-capsule {
+      margin-top: clamp(8px, 2cqh, 18px) !important;
+    }
+  }
+  .expand-right-edge {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 24px;
+    height: 54px;
+    border-radius: 10px 0 0 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-right: none;
+    color: var(--ink-secondary);
+    display: grid;
+    place-items: center;
+    z-index: 12;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .expand-right-edge:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .collapse-right-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
   }
   .left-top {
     width: 100%;

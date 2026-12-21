@@ -3,6 +3,30 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **In-app Image Lightbox & Attachment Saving (`BL-063`):** fullscreen preview with zoom, desktop external open (`ShellExecuteW`), cross-platform Save/Download (`save_attachment_copy`), and live upload spinner + toast feedback on `Ctrl+V` / file drop.
+- **Exact Windows Explorer Folder Tracking (`BL-074`):** Window Groups extract and persist the exact folder path (`explorer_path`) via Windows Shell COM (`IShellWindows`), match Explorer strictly by folder path (no blind `CabinetWClass` fallback), display folder paths in `WindowGroupEditor`, and auto-launch closed folders on group restore.
+- **Group-Context Quick Add (`BL-072`):** every task group header includes a `+` button pre-binding quick-add to that exact group across all 5 group modes (`list`, `date`, `priority`, `tag`, `section`, including `section_uid` backend support).
+- **Sidebar Collapse/Expand All (`BL-071` / `V1`):** unified toggle in both Desktop Sidebar header and Mobile Drawer collapsing/expanding all sections, list folders, and nested tag trees in one click.
+- **Rich Completion Audio Controls (`BL-070`):** added pleasant WebAudio presets (`soft-bell`, `marimba`, `waterdrop`, `chime`, `crystal`, `pop`, `none`), explicit `completion_sound_enabled` toggle, custom audio file picker (`pick_custom_ringtone`), and sound playback on tasks, subtasks, checklist items, and habits.
+- **Global Formatting Toolbar & Activity Log Visibility (`BL-067`):** `show_activity_log` toggle in Appearance settings and globally synced `editor_toolbar_open` preference across main window and popouts, plus collapse button directly on `EditorToolbar`.
+- **Two-Mode Group Hiding & DWM Auto-Save (`BL-065`):** compact icon-only popout header with edge-clamped hover tooltips, separate Minimize (`hide`) vs Close Group (`close`, preserving members & coordinates), DWM frame-compensated geometry capture/restore, and debounced auto-save on popout move/resize.
+- **Vertical Transparent Floating Mini-Dock (`BL-066`):** default vertical column layout (with `vertical`/`horizontal` setting), true transparent rounded corners (`.transparent(true)` + `.is-dock-route`), and pure theme-token styling.
+
+### Fixed
+- **`agy mcp add` Flag Contract (`BL-060`):** switched to `--type http` and placed all flags (`--type`, `--header`) strictly before positional `<name> <url>` for both `agy` and `claude` CLIs (covered by unit tests and live `agy mcp list`).
+- **Live Content Sync Across Clock Skew (`BL-061`):** replaced wall-clock `updated_at` LWW check on `item` ops in `apply_remote_ops` with per-entity `sync_entity_hlc` ordering, flushed pending `DetailPane` drafts before manual sync / backgrounding, and updated Read mode & CodeMirror live when remote edits arrive.
+- **WindowGroupEditor Responsive Overflow (`BL-062`):** fixed flex/grid overflow and `min-height` constraints so all fields, badges, pin toggles, and Save/Cancel/Delete buttons remain visible down to `440×420`.
+- **Windows Attachment Launch (`BL-063`):** replaced raw `explorer <path>` spawn (which opened Documents on forward-slash paths) with normalized backslash path + Win32 `ShellExecuteW`.
+- **Pomodoro Responsive Scaling & Panel Toggle (`BL-064`):** container-query scaling keeps timer, pink noise, and media controls visible without scroll clipping on `866×683`; moved collapse button into Overview header with right-edge expand tab and `Ctrl+\` hotkey.
+- **Popout Subtask Rename Hijack (`BL-073`):** prevented `loadView` / `selectItem(batch[0])` inside `#popout/item/*` windows and eliminated hash no-op navigation trap in `PopoutWindow.svelte`.
+- **DetailPane Parent Breadcrumb (`BL-068`):** removed duplicate top-header `Parent` button (kept `Alt+←`) and removed `240px` max-width cap on `.pb-crumb`.
+- **Today Habits Collapse Sync (`BL-069`):** `Groups` collapse-all toggle on Today now also collapses/expands the Today's Habits block.
+- **Notifications & Reminders Reliability (`BL-075`):** anchored duration-block task reminders to `start_at` (falling back to `due_at`), normalized all queue timestamps (`trigger_at` / `snoozed_until`) to canonical UTC `...Z` with one-time `reminders_start_anchor_v2` migration, enriched desktop `ToastOverlay` with description/checklist/subtasks/list/priority/due context & configured `quick_actions`/`snooze_presets` plus `reminder_fired` diagnostic trace, switched Android `ReminderScheduler` to `setAlarmClock` (Doze-resilient, respecting `mode`/`show_details`, marking `status = 'fired'` in SQLite), prevented Android Rust↔Kotlin reminder duplicates, and triggered `refreshNativeState` after pairing/sync.
+- **Mobile UX/UI Video Audit (`BL-076`, incl. `V1`–`V16`):** fixed mobile `Focus & Pomodoro` row wrap, standardized `<select>` row alignment, auto-centered active settings tab pill with edge fade, removed Android cyan tap highlight, hid desktop-only `Window Groups`, `(RMB)`, `127.0.0.1 loopback`, and `left navigation bar` copy on mobile, aligned all 4 sound rows without vertical gaps, stacked file-import buttons, kept preset hour inputs and `:00` inline, shortened raw `device_id`, removed raw `exclude_protected` and `FTS5`/`31 800+` copy, added explicit Quick Ball overlay permission button (`openOverlayPermissionSettings`), highlighted Today + 1-tap check-in in `HabitsView`, ellipsized long AI model names, updated About version to `v0.2.0` & fixed `.diag-line` wrapping, and polished mobile Pomodoro `.noise-capsule`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

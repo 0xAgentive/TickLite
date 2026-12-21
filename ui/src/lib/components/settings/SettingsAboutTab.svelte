@@ -39,7 +39,7 @@
 </script>
 
 <div class="st-card" data-setting-id="diag_about" class:setting-pulse={highlightedSettingId === "diag_about"}>
-  <div class="card-title">{platform.caps.is_desktop ? "TickLite Desktop v0.5.0" : "TickLite Mobile v0.5.0 (Android)"}</div>
+  <div class="card-title">{platform.caps.is_desktop ? "TickLite Desktop v0.2.0" : "TickLite Mobile v0.2.0 (Android)"}</div>
   <div class="about-copy">
     {isEn()
       ? "Local-first tasks, notes, habits, calendar, and Pomodoro focus built on Rust + SQLite FTS5 + Svelte 5."
@@ -146,10 +146,12 @@
   }
   .diag-line {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
     align-items: baseline;
-    padding: 2px 4px;
+    padding: 4px 6px;
     border-radius: 4px;
+    min-width: 0;
   }
   .diag-line.err {
     background: rgba(255, 77, 109, 0.14);
@@ -169,8 +171,18 @@
   .dl-src {
     color: var(--accent-text);
     flex-shrink: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .dl-msg {
+    flex: 1 1 100%;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .diag-top .st-note {
+    overflow-wrap: anywhere;
     word-break: break-word;
   }
   :global(html.is-mobile-ui) .diag-line,

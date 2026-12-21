@@ -130,6 +130,23 @@ class MainActivity : TauriActivity() {
     fun isQuickBallRunning(): Boolean = QuickBallService.isRunning
 
     @JavascriptInterface
+    fun openOverlayPermissionSettings() {
+      handler.post {
+        try {
+          val perm = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+          ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          startActivity(perm)
+        } catch (e: Throwable) {
+          ReminderScheduler.logDiag(applicationContext, "warn", "overlay_settings_err", e.message ?: "error")
+        }
+      }
+    }
+
+    @JavascriptInterface
     fun setProcessTextEnabled(enabled: Boolean): Boolean {
       return try {
         val comp = ComponentName(applicationContext, ProcessTextActivity::class.java)

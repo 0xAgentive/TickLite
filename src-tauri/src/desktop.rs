@@ -27,6 +27,7 @@ static ACTIVE_HICONS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 static ACTIVE_ICON_ID: OnceLock<RwLock<String>> = OnceLock::new();
 static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 static POPOUT_META: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+static POPOUT_SAVE_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 static GROUP_SHORTCUT_MAP: OnceLock<Mutex<HashMap<Shortcut, String>>> = OnceLock::new();
 static BUILTIN_SHORTCUTS: OnceLock<(Shortcut, Shortcut, Shortcut, Shortcut)> = OnceLock::new();
 static OBSIDIAN_SYNC_BUSY: AtomicBool = AtomicBool::new(false);
@@ -51,6 +52,18 @@ pub struct ToastOverlayPayload {
     pub sound_volume: u32,
     #[serde(default = "default_true")]
     pub play_sound: bool,
+    #[serde(default)]
+    pub desc_preview: Option<String>,
+    #[serde(default)]
+    pub list_name: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub due_at: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<ticklite_core::ChecklistItem>,
+    #[serde(default)]
+    pub subtasks: Vec<ticklite_core::ItemSummaryDto>,
 }
 
 const ICON_DEFAULT_ICO: &[u8] = include_bytes!("../icons/icon.ico");
@@ -906,14 +919,54 @@ pub fn open_popout_window_with_bounds(
         })?;
     {
         let destroyed_label = label.clone();
-        win.on_window_event(move |event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
+        let ev_app = app.clone();
+        let ev_kind = target_kind.to_string();
+        let ev_id = target_id.to_string();
+        let ev_win = win.clone();
+        win.on_window_event(move |event| match event {
+            tauri::WindowEvent::Destroyed => {
                 if let Some(store) = POPOUT_META.get() {
                     if let Ok(mut m) = store.lock() {
                         m.remove(&destroyed_label);
                     }
                 }
+                if let Some(gens) = POPOUT_SAVE_GEN.get() {
+                    if let Ok(mut g) = gens.lock() {
+                        g.remove(&destroyed_label);
+                    }
+                }
             }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                let gens = POPOUT_SAVE_GEN.get_or_init(|| Mutex::new(HashMap::new()));
+                let next_gen = if let Ok(mut g) = gens.lock() {
+                    let entry = g.entry(destroyed_label.clone()).or_insert(0);
+                    *entry = entry.wrapping_add(1);
+                    *entry
+                } else {
+                    return;
+                };
+                let app_bg = ev_app.clone();
+                let lbl_bg = destroyed_label.clone();
+                let kind_bg = ev_kind.clone();
+                let id_bg = ev_id.clone();
+                let win_bg = ev_win.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    let still_latest = POPOUT_SAVE_GEN
+                        .get()
+                        .and_then(|g| g.lock().ok())
+                        .and_then(|m| m.get(&lbl_bg).copied())
+                        == Some(next_gen);
+                    if !still_latest {
+                        return;
+                    }
+                    if win_bg.is_minimized().unwrap_or(false) || !win_bg.is_visible().unwrap_or(false) {
+                        return;
+                    }
+                    persist_ticklite_window_geometry_in_groups(&app_bg, &win_bg, &kind_bg, &id_bg);
+                });
+            }
+            _ => {}
         });
     }
     if let Some(b) = bounds {
@@ -1166,14 +1219,14 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
     let builder = WebviewWindowBuilder::new(app, "window_dock", WebviewUrl::App("index.html#popout/window-dock".into()))
         .title("TickLite Dock")
         .decorations(false)
+        .transparent(true)
         .visible(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
         .shadow(false)
-        .inner_size(280.0, 34.0)
-        .min_inner_size(140.0, 30.0)
-        .background_color(DARK_BG)
+        .inner_size(200.0, 96.0)
+        .min_inner_size(90.0, 30.0)
         .additional_browser_args(SHARED_BROWSER_ARGS);
 
     match builder.build() {
@@ -1192,8 +1245,8 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
 
 pub fn resize_window_dock(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
     if let Some(dock) = app.get_webview_window("window_dock") {
-        let w = width.clamp(140.0, 1240.0);
-        let h = height.clamp(30.0, 360.0);
+        let w = width.clamp(90.0, 1240.0);
+        let h = height.clamp(30.0, 760.0);
         dock.set_size(tauri::LogicalSize::new(w, h))
             .map_err(|e| e.to_string())?;
     }
@@ -1258,6 +1311,18 @@ pub fn show_and_recenter_window_dock(app: &AppHandle, state: &SharedState) -> Re
 
 const TOAST_W_LOGICAL: f64 = 360.0;
 const TOAST_H_LOGICAL: f64 = 156.0;
+const TOAST_H_RICH_LOGICAL: f64 = 240.0;
+
+fn toast_desired_height(payload: &ToastOverlayPayload) -> f64 {
+    if payload.desc_preview.is_some()
+        || !payload.checklist.is_empty()
+        || !payload.subtasks.is_empty()
+    {
+        TOAST_H_RICH_LOGICAL
+    } else {
+        TOAST_H_LOGICAL
+    }
+}
 
 pub fn take_pending_toasts() -> Vec<ToastOverlayPayload> {
     let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
@@ -1272,7 +1337,7 @@ pub fn hide_toast_overlay(app: &AppHandle) {
     }
 }
 
-fn toast_overlay_physical_position(scale: f64) -> (i32, i32) {
+fn toast_overlay_physical_position(scale: f64, h_logical: f64) -> (i32, i32) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::RECT;
@@ -1281,7 +1346,7 @@ fn toast_overlay_physical_position(scale: f64) -> (i32, i32) {
         };
         let s = if scale.is_finite() && scale > 0.5 { scale } else { 1.0 };
         let w_phys = (TOAST_W_LOGICAL * s).round() as i32;
-        let h_phys = (TOAST_H_LOGICAL * s).round() as i32;
+        let h_phys = (h_logical * s).round() as i32;
         let margin = (16.0 * s).round() as i32;
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0) };
@@ -1320,10 +1385,11 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
         .map(|m| m.scale_factor())
         .unwrap_or(1.0);
 
+    let h_logical = toast_desired_height(&payload);
     if let Some(win) = app.get_webview_window("toast_overlay") {
         let scale = win.scale_factor().unwrap_or(primary_scale);
-        let (phys_x, phys_y) = toast_overlay_physical_position(scale);
-        let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, TOAST_H_LOGICAL));
+        let (phys_x, phys_y) = toast_overlay_physical_position(scale, h_logical);
+        let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, h_logical));
         let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
         let _ = app.emit("toast_overlay:push", &payload);
         #[cfg(target_os = "windows")]
@@ -1345,7 +1411,7 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .inner_size(TOAST_W_LOGICAL, TOAST_H_LOGICAL)
+    .inner_size(TOAST_W_LOGICAL, h_logical)
     .min_inner_size(320.0, 110.0)
     .background_color(DARK_BG)
     .additional_browser_args(SHARED_BROWSER_ARGS);
@@ -1353,8 +1419,8 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
     match builder.build() {
         Ok(win) => {
             let scale = win.scale_factor().unwrap_or(primary_scale);
-            let (phys_x, phys_y) = toast_overlay_physical_position(scale);
-            let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, TOAST_H_LOGICAL));
+            let (phys_x, phys_y) = toast_overlay_physical_position(scale, h_logical);
+            let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, h_logical));
             let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
             #[cfg(target_os = "windows")]
             apply_dock_noactivate_style(&win, true);
@@ -1376,6 +1442,7 @@ pub fn dispatch_desktop_notification(
     reminder_id: Option<i64>,
     kind: &str,
     sound_override: Option<&str>,
+    due_ctx: Option<&ticklite_core::db::DueReminderDto>,
 ) -> bool {
     let main_focused = app
         .get_webview_window("main")
@@ -1396,6 +1463,8 @@ pub fn dispatch_desktop_notification(
     // Single-source sound ownership: ToastOverlay plays the custom ringtone if shown;
     // system notification avoids duplicating audio when overlay is visible.
     let overlay_plays_sound = show_overlay && sound_kind != "mute";
+    let allow_details = notif_prefs.show_details != "hide";
+    let rich_ctx = if allow_details { due_ctx } else { None };
 
     if show_overlay {
         push_toast_overlay(
@@ -1411,6 +1480,12 @@ pub fn dispatch_desktop_notification(
                 sound_kind: Some(sound_kind),
                 sound_volume: notif_prefs.volume,
                 play_sound: overlay_plays_sound,
+                desc_preview: rich_ctx.and_then(|d| d.desc_preview.clone()),
+                list_name: rich_ctx.and_then(|d| d.list_name.clone()),
+                priority: rich_ctx.map(|d| d.priority.clone()),
+                due_at: rich_ctx.and_then(|d| d.due_at.clone()),
+                checklist: rich_ctx.map(|d| d.checklist.clone()).unwrap_or_default(),
+                subtasks: rich_ctx.map(|d| d.subtasks.clone()).unwrap_or_default(),
             },
         );
     }
@@ -1497,9 +1572,106 @@ fn win32_class_and_title(hwnd: windows_sys::Win32::Foundation::HWND) -> (String,
     }
 }
 
+fn persist_ticklite_window_geometry_in_groups(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    target_kind: &str,
+    target_id: &str,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        let Ok(raw) = win.hwnd() else { return };
+        let hwnd = raw.0 as HWND;
+        if unsafe { IsIconic(hwnd) != 0 } {
+            return;
+        }
+        let (gx, gy, gw, gh, gmax) = capture_window_geometry(hwnd);
+        let Some(state) = app.try_state::<SharedState>() else { return };
+        let Ok(mut db) = state.db.lock() else { return };
+        let Ok(groups) = db.list_window_groups() else { return };
+        for mut grp in groups {
+            let mut changed = false;
+            for m in &mut grp.windows {
+                if m.kind == "ticklite"
+                    && m.target_kind.as_deref().unwrap_or("main") == target_kind
+                    && m.target_id.as_deref().unwrap_or("main") == target_id
+                {
+                    if (m.x - gx).abs() > 1
+                        || (m.y - gy).abs() > 1
+                        || m.width.abs_diff(gw) > 1
+                        || m.height.abs_diff(gh) > 1
+                        || m.maximized != gmax
+                        || m.hwnd != Some(hwnd as isize)
+                    {
+                        m.hwnd = Some(hwnd as isize);
+                        m.x = gx;
+                        m.y = gy;
+                        m.width = gw;
+                        m.height = gh;
+                        m.maximized = gmax;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Err(e) = db.save_window_group(grp) {
+                    diag::log_err("window_groups.autosave_geometry", &e);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, win, target_kind, target_id);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn get_dwm_frame_insets(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut ext = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rc) != 0
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                &mut ext as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            ) == 0
+            && ext.right > ext.left
+            && ext.bottom > ext.top
+        {
+            let il = (ext.left - rc.left).clamp(0, 24);
+            let it = (ext.top - rc.top).clamp(0, 24);
+            let ir = (rc.right - ext.right).clamp(0, 24);
+            let ib = (rc.bottom - ext.bottom).clamp(0, 24);
+            return (il, it, ir, ib);
+        }
+    }
+    (0, 0, 0, 0)
+}
+
+#[cfg(target_os = "windows")]
+fn expand_visible_rect_for_setwindowpos(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> (i32, i32, i32, i32) {
+    let (il, it, ir, ib) = get_dwm_frame_insets(hwnd);
+    (x - il, y - it, w + il + ir, h + it + ib)
+}
+
 #[cfg(target_os = "windows")]
 fn capture_window_geometry(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, u32, u32, bool) {
     use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -1516,6 +1688,20 @@ fn capture_window_geometry(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, 
         let maximized = zoomed
             || (has_wp && (wp.showCmd == SW_SHOWMAXIMIZED as u32 || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0));
         if !iconic && !zoomed {
+            let mut ext = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                &mut ext as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            ) == 0
+                && ext.right > ext.left
+                && ext.bottom > ext.top
+            {
+                let w = (ext.right - ext.left).max(120) as u32;
+                let h = (ext.bottom - ext.top).max(50) as u32;
+                return (ext.left, ext.top, w, h, false);
+            }
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if GetWindowRect(hwnd, &mut rc) != 0 {
                 let w = (rc.right - rc.left).max(120) as u32;
@@ -1534,10 +1720,13 @@ fn capture_window_geometry(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, 
                     dy = mi.rcWork.top - mi.rcMonitor.top;
                 }
             }
+            let (il, it, ir, ib) = get_dwm_frame_insets(hwnd);
             let n = wp.rcNormalPosition;
-            let w = (n.right - n.left).max(120) as u32;
-            let h = (n.bottom - n.top).max(50) as u32;
-            return (n.left + dx, n.top + dy, w, h, maximized);
+            let left = n.left + dx + il;
+            let top = n.top + dy + it;
+            let w = (n.right - n.left - il - ir).max(120) as u32;
+            let h = (n.bottom - n.top - it - ib).max(50) as u32;
+            return (left, top, w, h, maximized);
         }
         let (x, y, w, h) = win32_window_rect(hwnd);
         (x, y, w, h, maximized)
@@ -1559,7 +1748,7 @@ fn restore_window_geometry_win32(
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SetWindowPlacement, SetWindowPos,
+        GetWindowPlacement, IsIconic, IsZoomed, SetWindowPlacement, SetWindowPos,
         ShowWindow, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
     };
@@ -1569,22 +1758,22 @@ fn restore_window_geometry_win32(
             if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            let (sx, sy, sw, sh) = expand_visible_rect_for_setwindowpos(hwnd, cx, cy, cw, ch);
             let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_TOP };
-            SetWindowPos(hwnd, insert_after, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, insert_after, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if !always_on_top {
                 SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                SetWindowPos(hwnd, HWND_TOP, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_TOP, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
-            let mut actual = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            if IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut actual) != 0 {
-                let aw = actual.right - actual.left;
-                let ah = actual.bottom - actual.top;
-                if (actual.left - cx).abs() > 2
-                    || (actual.top - cy).abs() > 2
-                    || (aw - cw).abs() > 2
-                    || (ah - ch).abs() > 2
+            if IsIconic(hwnd) == 0 {
+                let (ax, ay, aw, ah, _) = capture_window_geometry(hwnd);
+                if (ax - cx).abs() > 2
+                    || (ay - cy).abs() > 2
+                    || (aw as i32 - cw).abs() > 2
+                    || (ah as i32 - ch).abs() > 2
                 {
-                    SetWindowPos(hwnd, insert_after, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    let (sx2, sy2, sw2, sh2) = expand_visible_rect_for_setwindowpos(hwnd, cx, cy, cw, ch);
+                    SetWindowPos(hwnd, insert_after, sx2, sy2, sw2, sh2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
         } else {
@@ -1631,7 +1820,7 @@ fn promote_window_group_win32(items: &[(windows_sys::Win32::Foundation::HWND, i3
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowPlacement,
-        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, SetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, IsZoomed, SetForegroundWindow,
         SetWindowPlacement, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED,
         WINDOWPLACEMENT,
@@ -1651,24 +1840,24 @@ fn promote_window_group_win32(items: &[(windows_sys::Win32::Foundation::HWND, i3
         };
         let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
 
-        // Pass 1: unminimize & apply exact saved physical bounds strictly on top of external apps
+        // Pass 1: unminimize & apply exact saved visible bounds (DWM-frame compensated) strictly on top of external apps
         for &(hwnd, x, y, width, height, maximized, _aot, _) in items.iter().rev() {
             let (cx, cy, cw, ch) = clamp_to_virtual_screen(x, y, width, height);
             if !maximized {
                 if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
-                SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                let mut actual = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                if IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut actual) != 0 {
-                    let aw = actual.right - actual.left;
-                    let ah = actual.bottom - actual.top;
-                    if (actual.left - cx).abs() > 2
-                        || (actual.top - cy).abs() > 2
-                        || (aw - cw).abs() > 2
-                        || (ah - ch).abs() > 2
+                let (sx, sy, sw, sh) = expand_visible_rect_for_setwindowpos(hwnd, cx, cy, cw, ch);
+                SetWindowPos(hwnd, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if IsIconic(hwnd) == 0 {
+                    let (ax, ay, aw, ah, _) = capture_window_geometry(hwnd);
+                    if (ax - cx).abs() > 2
+                        || (ay - cy).abs() > 2
+                        || (aw as i32 - cw).abs() > 2
+                        || (ah as i32 - ch).abs() > 2
                     {
-                        SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        let (sx2, sy2, sw2, sh2) = expand_visible_rect_for_setwindowpos(hwnd, cx, cy, cw, ch);
+                        SetWindowPos(hwnd, HWND_TOPMOST, sx2, sy2, sw2, sh2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     }
                 }
             } else {
@@ -1777,6 +1966,121 @@ fn win32_is_real_visible_window(hwnd: windows_sys::Win32::Foundation::HWND) -> b
     }
 }
 
+#[cfg(target_os = "windows")]
+fn decode_file_url_to_win_path(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("file:///").or_else(|| trimmed.strip_prefix("FILE:///")) {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("file://").or_else(|| trimmed.strip_prefix("FILE://")) {
+        // UNC path like file://server/share/dir
+        let decoded = percent_decode_utf8(r);
+        let unc = format!(r"\\{}", decoded.replace('/', "\\"));
+        return Some(unc.trim_end_matches('\\').to_string());
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_utf8(rest);
+    let mut path = decoded.replace('/', "\\");
+    // Preserve trailing backslash for drive roots like C:\
+    if path.len() > 3 {
+        while path.ends_with('\\') && path.len() > 3 {
+            path.pop();
+        }
+    } else if path.len() == 2 && path.as_bytes()[1] == b':' {
+        path.push('\\');
+    }
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_win_path_key(p: &str) -> String {
+    let mut s = p.trim().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    s = s.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn query_explorer_windows_paths() -> HashMap<isize, String> {
+    use windows::core::{Interface, VARIANT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows};
+
+    let mut map = HashMap::new();
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = com_hr.is_ok();
+        let res = (|| -> windows::core::Result<()> {
+            let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+            let count = sw.Count()?;
+            for i in 0..count {
+                let idx_var = VARIANT::from(i);
+                let Ok(disp) = sw.Item(&idx_var) else { continue };
+                let Ok(wb) = disp.cast::<IWebBrowserApp>() else { continue };
+                let Ok(hwnd_ptr) = wb.HWND() else { continue };
+                let hwnd_val = hwnd_ptr.0 as isize;
+                if hwnd_val == 0 {
+                    continue;
+                }
+                let Ok(loc) = wb.LocationURL() else { continue };
+                if let Some(path) = decode_file_url_to_win_path(&loc.to_string()) {
+                    map.insert(hwnd_val, path);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            diag::log_err("window_groups.shell_windows", &e);
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+    map
+}
+
 pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
     let mut out = Vec::new();
     let meta_store = POPOUT_META.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1822,6 +2126,7 @@ pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
                     exe_name,
                     exe_path,
                     class_name,
+                    explorer_path: None,
                     title,
                     x,
                     y,
@@ -1846,8 +2151,11 @@ pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
             EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic, GWL_EXSTYLE, WS_EX_TOPMOST,
         };
 
+        let explorer_paths = query_explorer_windows_paths();
+
         struct EnumCtx {
             own_pid: u32,
+            explorer_paths: HashMap<isize, String>,
             items: Vec<DesktopWindowInfoDto>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -1865,6 +2173,11 @@ pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
             let (x, y, width, height, maximized) = capture_window_geometry(hwnd);
             let is_min = IsIconic(hwnd) != 0;
             let topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+            let explorer_path = if exe_name.eq_ignore_ascii_case("explorer.exe") && class_name == "CabinetWClass" {
+                ctx.explorer_paths.get(&(hwnd as isize)).cloned()
+            } else {
+                None
+            };
             ctx.items.push(DesktopWindowInfoDto {
                 kind: "external".into(),
                 label: None,
@@ -1874,6 +2187,7 @@ pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
                 exe_name,
                 exe_path,
                 class_name,
+                explorer_path,
                 title,
                 x,
                 y,
@@ -1888,6 +2202,7 @@ pub fn enumerate_desktop_windows(app: &AppHandle) -> Vec<DesktopWindowInfoDto> {
 
         let mut ctx = EnumCtx {
             own_pid: std::process::id(),
+            explorer_paths,
             items: Vec::new(),
         };
         unsafe {
@@ -1909,6 +2224,7 @@ fn desktop_win_to_member(w: &DesktopWindowInfoDto) -> WindowGroupMemberDto {
         exe_name: if w.exe_name.is_empty() { None } else { Some(w.exe_name.clone()) },
         exe_path: if w.exe_path.is_empty() { None } else { Some(w.exe_path.clone()) },
         class_name: if w.class_name.is_empty() { None } else { Some(w.class_name.clone()) },
+        explorer_path: w.explorer_path.clone().filter(|s| !s.trim().is_empty()),
         x: w.x,
         y: w.y,
         width: w.width,
@@ -1958,10 +2274,35 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
         }
         return win.hwnd().ok().map(|h| h.0 as isize);
     }
+    let want_exe = m.exe_name.as_deref().unwrap_or("");
+    let want_exp_key = m
+        .explorer_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_win_path_key);
+    let is_explorer_with_path = want_exe.eq_ignore_ascii_case("explorer.exe") && want_exp_key.is_some();
+
+    if is_explorer_with_path {
+        let key = want_exp_key.as_deref().unwrap();
+        // Match ONLY an Explorer window showing the exact same folder path (never blind CabinetWClass fallback).
+        return ext_wins
+            .iter()
+            .find(|w| {
+                w.kind == "external"
+                    && w.exe_name.eq_ignore_ascii_case("explorer.exe")
+                    && w.class_name == "CabinetWClass"
+                    && w.explorer_path
+                        .as_deref()
+                        .map(normalize_win_path_key)
+                        .as_deref()
+                        == Some(key)
+            })
+            .map(|w| w.hwnd);
+    }
+
     if let Some(h) = m.hwnd {
         if h != 0 && unsafe { IsWindow(h as HWND) != 0 } {
             let (exe_n, _) = win32_exe_info(h as HWND);
-            let want_exe = m.exe_name.as_deref().unwrap_or("");
             if want_exe.is_empty() || exe_n.eq_ignore_ascii_case(want_exe) {
                 return Some(h);
             }
@@ -1979,12 +2320,14 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
         }) {
             return Some(found.hwnd);
         }
-        if let Some(found) = ext_wins.iter().find(|w| {
-            w.kind == "external"
-                && w.exe_name.eq_ignore_ascii_case(want_exe)
-                && m.class_name.as_deref().map(|c| c == w.class_name).unwrap_or(true)
-        }) {
-            return Some(found.hwnd);
+        if !want_exe.eq_ignore_ascii_case("explorer.exe") {
+            if let Some(found) = ext_wins.iter().find(|w| {
+                w.kind == "external"
+                    && w.exe_name.eq_ignore_ascii_case(want_exe)
+                    && m.class_name.as_deref().map(|c| c == w.class_name).unwrap_or(true)
+            }) {
+                return Some(found.hwnd);
+            }
         }
     }
     None
@@ -2186,7 +2529,12 @@ pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDt
             #[cfg(target_os = "windows")]
             if let Some(h) = resolve_member_hwnd(app, m, &all) {
                 if let Some(live) = all.iter().find(|w| w.hwnd == h) {
-                    *m = desktop_win_to_member(live);
+                    let prev_exp = m.explorer_path.clone();
+                    let mut next = desktop_win_to_member(live);
+                    if next.explorer_path.is_none() {
+                        next.explorer_path = prev_exp;
+                    }
+                    *m = next;
                 }
             }
         }
@@ -2230,11 +2578,23 @@ pub fn toggle_window_group_by_id(
 
         let mut existing_pairs: Vec<(usize, isize)> = Vec::new();
         let mut missing_ticklite_indices: Vec<usize> = Vec::new();
+        let mut missing_explorer_indices: Vec<usize> = Vec::new();
         for (idx, m) in grp.windows.iter().enumerate() {
             if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
                 existing_pairs.push((idx, h));
             } else if m.kind == "ticklite" {
                 missing_ticklite_indices.push(idx);
+            } else if m
+                .exe_name
+                .as_deref()
+                .map(|e| e.eq_ignore_ascii_case("explorer.exe"))
+                .unwrap_or(false)
+                && m.explorer_path
+                    .as_deref()
+                    .map(|p| !p.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                missing_explorer_indices.push(idx);
             }
         }
         let existing_hwnds: Vec<isize> = existing_pairs.iter().map(|(_, h)| *h).collect();
@@ -2245,10 +2605,11 @@ pub fn toggle_window_group_by_id(
             && !any_minimized
             && is_group_fully_on_top(app, &existing_hwnds, ignore_main);
 
+        let is_close_action = force_action == Some("close");
         let should_hide = match force_action {
-            Some("hide") => true,
+            Some("hide") | Some("close") => true,
             Some("show") => false,
-            _ => missing_ticklite_indices.is_empty() && on_top_now,
+            _ => missing_ticklite_indices.is_empty() && missing_explorer_indices.is_empty() && on_top_now,
         };
 
         diag::log_trace(
@@ -2263,10 +2624,11 @@ pub fn toggle_window_group_by_id(
                 "total": grp.windows.len(),
                 "existing_open": existing_pairs.len(),
                 "missing_ticklite": missing_ticklite_indices.len(),
+                "missing_explorer": missing_explorer_indices.len(),
                 "any_minimized": any_minimized,
                 "on_top_now": on_top_now,
                 "ignore_main": ignore_main,
-                "branch": if should_hide { "hide" } else { "show" },
+                "branch": if is_close_action { "close" } else if should_hide { "hide" } else { "show" },
             }),
         );
 
@@ -2279,9 +2641,9 @@ pub fn toggle_window_group_by_id(
                     diag::log_trace(
                         "window_groups",
                         "geometry_audit",
-                        "Captured window outer rect before hide",
+                        "Captured window visible rect before hide/close",
                         serde_json::json!({
-                            "phase": "hide_capture",
+                            "phase": if is_close_action { "close_capture" } else { "hide_capture" },
                             "group_id": grp.id,
                             "title": m.title,
                             "kind": m.kind,
@@ -2294,6 +2656,11 @@ pub fn toggle_window_group_by_id(
                     m.width = gw;
                     m.height = gh;
                     m.maximized = gmax;
+                    if let Some(live) = ext_wins.iter().find(|w| w.hwnd == h) {
+                        if live.explorer_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                            m.explorer_path = live.explorer_path.clone();
+                        }
+                    }
                     snapshot_updated = true;
                 }
             }
@@ -2308,7 +2675,13 @@ pub fn toggle_window_group_by_id(
                 let m = &grp.windows[idx];
                 if m.kind == "ticklite" {
                     if let Some(w) = resolve_ticklite_window_for_member(app, m) {
-                        if let Err(e) = w.minimize() {
+                        if is_close_action {
+                            if w.label() == "main" {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.close();
+                            }
+                        } else if let Err(e) = w.minimize() {
                             diag::log_err("window_groups.minimize_ticklite", &e);
                             unsafe {
                                 ShowWindow(h as HWND, SW_MINIMIZE);
@@ -2368,6 +2741,83 @@ pub fn toggle_window_group_by_id(
                         Err(e) => {
                             diag::log_err("window_groups.open_popout", &e);
                         }
+                    }
+                }
+            }
+
+            // Launch closed Explorer folders by exact saved explorer_path and wait for their windows
+            if !missing_explorer_indices.is_empty() {
+                let pre_hwnds: std::collections::HashSet<isize> = ext_wins
+                    .iter()
+                    .filter(|w| w.exe_name.eq_ignore_ascii_case("explorer.exe") && w.class_name == "CabinetWClass")
+                    .map(|w| w.hwnd)
+                    .collect();
+                let mut pending_exp: Vec<(usize, String)> = Vec::new();
+                for idx in missing_explorer_indices {
+                    let Some(exp_path) = grp.windows[idx].explorer_path.clone() else { continue };
+                    if !Path::new(&exp_path).exists() {
+                        let msg = format!("Папка Проводника не найдена: {exp_path}");
+                        diag::log_err("window_groups.missing_explorer_path", &msg);
+                        let _ = app.emit("window_groups:warning", serde_json::json!({
+                            "group_id": grp.id,
+                            "message": msg,
+                            "path": exp_path,
+                        }));
+                        continue;
+                    }
+                    if let Err(e) = std::process::Command::new("explorer.exe").arg(&exp_path).spawn() {
+                        diag::log_err("window_groups.launch_explorer", &e);
+                        continue;
+                    }
+                    pending_exp.push((idx, exp_path));
+                }
+                if !pending_exp.is_empty() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2600);
+                    let mut claimed: std::collections::HashSet<isize> = std::collections::HashSet::new();
+                    while !pending_exp.is_empty() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(160));
+                        let now_wins = enumerate_desktop_windows(app);
+                        let mut still_pending = Vec::new();
+                        for (idx, exp_path) in pending_exp {
+                            let want_key = normalize_win_path_key(&exp_path);
+                            let exact = now_wins.iter().find(|w| {
+                                w.kind == "external"
+                                    && w.exe_name.eq_ignore_ascii_case("explorer.exe")
+                                    && w.class_name == "CabinetWClass"
+                                    && !claimed.contains(&w.hwnd)
+                                    && w.explorer_path
+                                        .as_deref()
+                                        .map(normalize_win_path_key)
+                                        .as_deref()
+                                        == Some(want_key.as_str())
+                            });
+                            let found = exact.or_else(|| {
+                                now_wins.iter().find(|w| {
+                                    w.kind == "external"
+                                        && w.exe_name.eq_ignore_ascii_case("explorer.exe")
+                                        && w.class_name == "CabinetWClass"
+                                        && !pre_hwnds.contains(&w.hwnd)
+                                        && !claimed.contains(&w.hwnd)
+                                        && w.explorer_path.is_none()
+                                })
+                            });
+                            if let Some(w) = found {
+                                claimed.insert(w.hwnd);
+                                grp.windows[idx].hwnd = Some(w.hwnd);
+                                db_hwnds_dirty = true;
+                                live_pairs.push((idx, w.hwnd));
+                            } else {
+                                still_pending.push((idx, exp_path));
+                            }
+                        }
+                        pending_exp = still_pending;
+                    }
+                    for (_idx, exp_path) in pending_exp {
+                        let _ = app.emit("window_groups:warning", serde_json::json!({
+                            "group_id": grp.id,
+                            "message": format!("Не удалось дождаться окна Проводника: {exp_path}"),
+                            "path": exp_path,
+                        }));
                     }
                 }
             }
@@ -2606,6 +3056,7 @@ pub fn pick_window_for_group_blocking(
                             exe_name: Some(exe_n.clone()),
                             exe_path: Some(exe_p.clone()),
                             class_name: Some(cls_n.clone()),
+                            explorer_path: None,
                             x: gx,
                             y: gy,
                             width: gw,
@@ -2625,6 +3076,11 @@ pub fn pick_window_for_group_blocking(
             let (gx, gy, gw, gh, gmax) = capture_window_geometry(hwnd);
             let (exe_n, exe_p) = win32_exe_info(hwnd);
             let (cls_n, title_n) = win32_class_and_title(hwnd);
+            let exp_path = if exe_n.eq_ignore_ascii_case("explorer.exe") && cls_n == "CabinetWClass" {
+                query_explorer_windows_paths().remove(&hwnd_id)
+            } else {
+                None
+            };
             WindowGroupMemberDto {
                 kind: "external".into(),
                 target_kind: None,
@@ -2634,6 +3090,7 @@ pub fn pick_window_for_group_blocking(
                 exe_name: if exe_n.is_empty() { None } else { Some(exe_n) },
                 exe_path: if exe_p.is_empty() { None } else { Some(exe_p) },
                 class_name: if cls_n.is_empty() { None } else { Some(cls_n) },
+                explorer_path: exp_path,
                 x: gx,
                 y: gy,
                 width: gw,
@@ -3033,4 +3490,23 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     let _ = enabled;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::{decode_file_url_to_win_path, normalize_win_path_key};
+
+    #[test]
+    fn decodes_file_url_with_spaces_and_cyrillic() {
+        let p = decode_file_url_to_win_path("file:///D:/%D0%9F%D1%80%D0%BE%D0%B5%D0%BA%D1%82%201/Docs/");
+        assert_eq!(p.as_deref(), Some(r"D:\Проект 1\Docs"));
+        assert_eq!(decode_file_url_to_win_path("file:///C:/").as_deref(), Some(r"C:\"));
+        assert_eq!(decode_file_url_to_win_path("https://example.com"), None);
+    }
+
+    #[test]
+    fn normalizes_windows_path_keys_consistently() {
+        assert_eq!(normalize_win_path_key(r"\\?\C:\Users\Test\"), r"c:\users\test");
+        assert_eq!(normalize_win_path_key("c:/Users/Test"), r"c:\users\test");
+    }
 }

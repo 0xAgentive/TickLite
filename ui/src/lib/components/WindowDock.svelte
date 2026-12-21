@@ -52,8 +52,12 @@
   let dockCtx = $state<{ x: number; group: WindowGroupDto } | null>(null);
   let collapsed = $state(false);
 
+  let isVertical = $derived(store.appPrefs.window_dock_orientation !== "horizontal");
+
   $effect(() => {
     void dockCtx;
+    void isVertical;
+    void groups.length;
     void tick().then(() => syncWindowSize());
   });
 
@@ -102,14 +106,15 @@
   async function syncWindowSize() {
     if (!isTauriRuntime() || !barEl) return;
     const rect = barEl.getBoundingClientRect();
-    let w = Math.max(150, Math.min(1240, Math.ceil(rect.width) + 2));
-    const barH = Math.max(32, Math.min(64, Math.ceil(rect.height) + 2));
+    let w = Math.max(isVertical ? 110 : 150, Math.min(1240, Math.ceil(rect.width) + 4));
+    const barH = Math.max(32, Math.min(740, Math.ceil(rect.height) + 4));
     let h = barH;
     if (dockCtx && menuEl) {
       const mRect = menuEl.getBoundingClientRect();
       const menuH = Math.ceil(mRect.height);
-      const menuLeft = Math.max(4, Math.min(dockCtx.x, 220));
-      h = Math.max(barH, 32 + menuH + 10);
+      const menuLeft = Math.max(4, Math.min(dockCtx.x, 120));
+      const menuTop = isVertical ? Math.min(48, Math.max(4, barH - 28)) : 34;
+      h = Math.max(barH, Math.min(760, menuTop + menuH + 10));
       w = Math.max(w, Math.min(1240, menuLeft + Math.ceil(mRect.width) + 8));
     }
     await api.resizeWindowDock(w, h);
@@ -133,10 +138,10 @@
     }
   }
 
-  async function toggleGroup(id: string) {
+  async function toggleGroup(id: string, forceAction?: "toggle" | "show" | "hide" | "close") {
     dockCtx = null;
     try {
-      await api.toggleWindowGroup(id, "window_dock");
+      await api.toggleWindowGroup(id, "window_dock", forceAction);
       await syncDockData();
     } catch (err) {
       void api.logClientEvent("error", "dock_toggle_group", String(err), { id });
@@ -164,6 +169,7 @@
   }
 
   onMount(() => {
+    document.documentElement.classList.add("is-dock-route");
     initDiagHandlers();
     store.applyTheme();
     void syncDockData();
@@ -184,7 +190,9 @@
         void syncDockData();
       }).then((fn) => (unlistenWg = fn));
       listen<string>("items:changed", (e) => {
-        if (e.payload === "prefs") void store.refreshAppPrefs();
+        if (e.payload === "prefs") {
+          void store.refreshAppPrefs().then(() => tick()).then(() => syncWindowSize());
+        }
       }).then((fn) => (unlistenItems = fn));
       listen<{ active: boolean; status?: string; title?: string }>("window_picker:state", (e) => {
         const p = e.payload;
@@ -202,6 +210,7 @@
     }
 
     return () => {
+      document.documentElement.classList.remove("is-dock-route");
       clearInterval(timer);
       clearTimeout(feedbackTimer);
       unlistenWg?.();
@@ -213,8 +222,9 @@
 
 <svelte:window onclick={() => (dockCtx = null)} onkeydown={(e) => e.key === "Escape" && (dockCtx = null)} />
 
-<div class="dock-root">
-  <div class="dock-bar hairline-panel" class:is-picking={picking} bind:this={barEl}>
+<div class="dock-root" class:vertical={isVertical}>
+  <div class="dock-bar" class:vertical={isVertical} class:is-picking={picking} bind:this={barEl}>
+    <div class="dock-head-row" class:vertical={isVertical}>
     <button
       class="dock-grip"
       onmousedown={handleGripDragStart}
@@ -223,53 +233,8 @@
     >
       ⋮⋮
     </button>
-
-    {#if collapsed}
-      <button
-        class="dock-chip active"
-        onclick={toggleCollapsed}
-        title={isEn() ? "Expand floating window groups Mini-Dock" : "Развернуть плавающий Mini-Dock групп окон"}
-      >
-        <Icon name="window-group" size={11} />
-        <span class="chip-name">{isEn() ? "Windows" : "Окна"}</span>
-        <span class="chip-cnt tabular">{groups.length}</span>
-      </button>
-    {:else if groups.length === 0}
-      <button class="dock-chip empty" onclick={quickCaptureNewGroup} title={isEn() ? "Save currently open windows to a group" : "Сохранить текущие открытые окна в группу"}>
-        <span class="st-dot empty"></span>
-        <span>{isEn() ? "+ Window group" : "+ Группа окон"}</span>
-      </button>
-    {:else}
-      {#each groups as grp (grp.id)}
-        {@const st = statuses[grp.id]?.state ?? (grp.windows.length === 0 ? "empty" : "closed")}
-        {@const pinned = isGroupPinned(grp)}
-        <button
-          class="dock-chip"
-          class:active={st === "active"}
-          class:hidden={st === "hidden"}
-          class:empty={st === "empty"}
-          onclick={() => toggleGroup(grp.id)}
-          oncontextmenu={(e) => {
-            e.preventDefault();
-            dockCtx = dockCtx?.group.id === grp.id ? null : { x: e.clientX, group: grp };
-          }}
-          title={isEn()
-            ? `${grp.name} (${grp.windows.length} win.)${pinned ? " · [On top]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — LMB: show/collapse, RMB: actions`
-            : `${grp.name} (${grp.windows.length} ок.)${pinned ? " · [Поверх]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — ЛКМ: показать/свернуть, ПКМ: действия`}
-        >
-          <span class="st-dot" class:active={st === "active"} class:hidden={st === "hidden"} class:empty={st === "empty"}></span>
-          <span class="chip-name">{truncateName(grp.name)}</span>
-          {#if pinned}
-            <Icon name="pin" size={9} color="var(--accent)" />
-          {/if}
-          <span class="chip-cnt tabular">{grp.windows.length}</span>
-        </button>
-      {/each}
-    {/if}
-
     {#if !collapsed}
-      <span class="dock-sep"></span>
-
+      <div class="dock-quick-icons">
       <button
         class="dock-icon-btn"
         onclick={quickCaptureNewGroup}
@@ -332,8 +297,55 @@
         title={isEn() ? "Collapse Mini-Dock into a compact pill" : "Свернуть Mini-Dock в компактную пилюлю"}
         aria-label={isEn() ? "Collapse Mini-Dock" : "Свернуть Mini-Dock"}
       >
-        <Icon name="chevron-left" size={11} />
+        <Icon name={isVertical ? "chevron-up" : "chevron-left"} size={11} />
       </button>
+      </div>
+    {/if}
+    </div>
+
+    {#if collapsed}
+      <button
+        class="dock-chip active"
+        onclick={toggleCollapsed}
+        title={isEn() ? "Expand floating window groups Mini-Dock" : "Развернуть плавающий Mini-Dock групп окон"}
+      >
+        <Icon name="window-group" size={11} />
+        <span class="chip-name">{isEn() ? "Windows" : "Окна"}</span>
+        <span class="chip-cnt tabular">{groups.length}</span>
+      </button>
+    {:else if groups.length === 0}
+      <button class="dock-chip empty" onclick={quickCaptureNewGroup} title={isEn() ? "Save currently open windows to a group" : "Сохранить текущие открытые окна в группу"}>
+        <span class="st-dot empty"></span>
+        <span>{isEn() ? "+ Window group" : "+ Группа окон"}</span>
+      </button>
+    {:else}
+      <div class="dock-chips-list" class:vertical={isVertical}>
+      {#each groups as grp (grp.id)}
+        {@const st = statuses[grp.id]?.state ?? (grp.windows.length === 0 ? "empty" : "closed")}
+        {@const pinned = isGroupPinned(grp)}
+        <button
+          class="dock-chip"
+          class:active={st === "active"}
+          class:hidden={st === "hidden"}
+          class:empty={st === "empty"}
+          onclick={() => toggleGroup(grp.id)}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            dockCtx = dockCtx?.group.id === grp.id ? null : { x: e.clientX, group: grp };
+          }}
+          title={isEn()
+            ? `${grp.name} (${grp.windows.length} win.)${pinned ? " · [On top]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — LMB: show/minimize, RMB: actions`
+            : `${grp.name} (${grp.windows.length} ок.)${pinned ? " · [Поверх]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — ЛКМ: показать/свернуть, ПКМ: действия`}
+        >
+          <span class="st-dot" class:active={st === "active"} class:hidden={st === "hidden"} class:empty={st === "empty"}></span>
+          <span class="chip-name">{truncateName(grp.name)}</span>
+          {#if pinned}
+            <Icon name="pin" size={9} color="var(--accent-text)" />
+          {/if}
+          <span class="chip-cnt tabular">{grp.windows.length}</span>
+        </button>
+      {/each}
+      </div>
     {/if}
 
     {#if picking}
@@ -349,15 +361,17 @@
   </div>
 
   {#if dockCtx}
-    <div class="dock-menu hairline-panel" bind:this={menuEl} style="left: {Math.max(4, Math.min(dockCtx.x, 220))}px;" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && (dockCtx = null)}>
-      <button onclick={() => toggleGroup(dockCtx!.group.id)}>{isEn() ? "Show / hide" : "Показать / скрыть"}</button>
+    <div class="dock-menu" class:vertical={isVertical} bind:this={menuEl} style="left: {Math.max(4, Math.min(dockCtx.x, isVertical ? 40 : 220))}px;" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && (dockCtx = null)}>
+      <button onclick={() => toggleGroup(dockCtx!.group.id, "show")}>{isEn() ? "Show workspace" : "Показать группу"}</button>
+      <button onclick={() => toggleGroup(dockCtx!.group.id, "hide")}>{isEn() ? "Minimize to taskbar" : "Свернуть в панель задач"}</button>
+      <button onclick={() => toggleGroup(dockCtx!.group.id, "close")}>{isEn() ? "Close group (keep positions)" : "Закрыть группу (сохранить позиции)"}</button>
       <button onclick={() => void togglePinGroup(dockCtx!.group)}>
         {isGroupPinned(dockCtx.group) ? (isEn() ? "Unpin group from top" : "Открепить группу от верха") : (isEn() ? "Pin entire group on top" : "Закрепить всю группу поверх")}
       </button>
       <button onclick={() => { const gid = dockCtx!.group.id; dockCtx = null; void pickExternalWindow(gid); }}>{isEn() ? "Attach window by click…" : "Прикрепить окно кликом…"}</button>
       <button onclick={() => { const gid = dockCtx!.group.id; dockCtx = null; void api.openWindowGroupEditor(gid); }}>{isEn() ? "Members & hotkey…" : "Настроить состав и хоткей…"}</button>
-      <button onclick={() => updateGroupLayout(dockCtx!.group.id)}>{isEn() ? "Remember current positions" : "Запомнить текущие позиции"}</button>
-      <button onclick={() => { void api.deleteWindowGroup(dockCtx!.group.id).then(syncDockData); dockCtx = null; }}>{isEn() ? "Delete group" : "Удалить группу"}</button>
+      <button onclick={() => updateGroupLayout(dockCtx!.group.id)}>{isEn() ? "Save positions now" : "Сохранить позиции сейчас"}</button>
+      <button class="danger" onclick={() => { void api.deleteWindowGroup(dockCtx!.group.id).then(syncDockData); dockCtx = null; }}>{isEn() ? "Delete group" : "Удалить группу"}</button>
     </div>
   {/if}
 </div>
@@ -376,23 +390,52 @@
   .dock-bar {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 30px;
-    padding: 2px 6px;
-    border-radius: 9px;
-    background: color-mix(in srgb, var(--bg-void, #050507) 94%, transparent);
-    border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    gap: 5px;
+    padding: 4px 7px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
     white-space: nowrap;
-    transition: border-color 0.16s, box-shadow 0.16s;
+    transition: border-color 0.16s;
+  }
+  .dock-bar.vertical {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 148px;
+    padding: 6px;
+    gap: 5px;
+  }
+  .dock-head-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .dock-head-row.vertical {
+    justify-content: space-between;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .dock-quick-icons {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .dock-chips-list {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .dock-chips-list.vertical {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
   }
   .dock-bar.is-picking {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent-border), 0 6px 24px rgba(0, 0, 0, 0.65);
+    border-color: var(--accent-border);
   }
   .dock-grip {
     cursor: grab;
-    color: var(--ink-muted, #71717a);
+    color: var(--ink-muted);
     font-size: 11px;
     letter-spacing: -1px;
     padding: 2px 4px;
@@ -400,33 +443,41 @@
     line-height: 1;
   }
   .dock-grip:hover {
-    color: var(--ink-primary, #fff);
-    background: var(--bg-interactive, #1d1d24);
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
   }
   .dock-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 22px;
+    gap: 6px;
+    height: 24px;
     padding: 0 8px;
     border-radius: 6px;
     font-size: 11.5px;
     font-weight: 600;
-    color: var(--ink-primary, #fff);
-    background: var(--bg-elevated, #121216);
-    border: 1px solid var(--border-default, #2a2a35);
+    color: var(--ink-primary);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
     transition: border-color 0.12s, background 0.12s;
   }
+  .dock-bar.vertical .dock-chip {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .dock-bar.vertical .chip-cnt {
+    margin-left: auto;
+  }
   .dock-chip:hover {
-    border-color: var(--accent);
-    background: var(--bg-interactive, #1d1d24);
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
   }
   .dock-chip.active {
-    border-color: var(--accent);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .dock-chip.empty {
-    color: var(--ink-muted, #8e8e98);
+    color: var(--ink-muted);
   }
   .st-dot {
     width: 6px;
@@ -437,7 +488,6 @@
   }
   .st-dot.active {
     background: var(--ok);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent);
   }
   .st-dot.hidden {
     background: var(--warn);
@@ -449,13 +499,7 @@
   }
   .chip-cnt {
     font-size: 10px;
-    color: var(--ink-muted, #8e8e98);
-  }
-  .dock-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border-subtle, #24242d);
-    margin: 0 2px;
+    color: var(--ink-muted);
   }
   .dock-icon-btn {
     width: 22px;
@@ -463,21 +507,22 @@
     border-radius: 6px;
     display: grid;
     place-items: center;
-    color: var(--ink-secondary, #c4c4cc);
-    background: var(--bg-elevated, #121216);
-    border: 1px solid var(--border-default, #2a2a35);
+    color: var(--ink-secondary);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
   }
   .dock-icon-btn:hover {
-    border-color: var(--accent);
-    color: var(--ink-primary, #fff);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
   }
   .dock-icon-btn.pinned {
-    border-color: var(--accent);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-text);
   }
   .dock-icon-btn.picking {
-    border-color: var(--accent);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-text);
     animation: dockPickPulse 1.1s ease-in-out infinite;
@@ -486,19 +531,17 @@
     0%, 100% { opacity: 1; }
     50% { opacity: 0.62; }
   }
-  .dock-hint-pill,
   .dock-status-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     height: 20px;
     padding: 0 7px;
-    margin-left: 2px;
     border-radius: 6px;
     font-size: 10.5px;
     font-weight: 500;
     color: var(--ink-secondary);
-    background: var(--bg-elevated);
+    background: var(--bg-canvas);
     border: 1px solid var(--border-subtle);
   }
   .dock-status-pill.picking {
@@ -509,8 +552,8 @@
   }
   .dock-status-pill.ok {
     color: var(--ok);
-    border-color: rgba(56, 184, 124, 0.4);
-    background: rgba(56, 184, 124, 0.12);
+    border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
   }
   .pulse-dot {
     width: 6px;
@@ -521,24 +564,33 @@
   }
   .dock-menu {
     position: fixed;
-    top: 32px;
+    top: 34px;
     z-index: 90;
-    background: var(--bg-overlay, #18181f);
-    border-radius: 8px;
-    padding: 4px;
+    background: var(--bg-overlay);
+    border: 1px solid var(--border-default);
+    border-radius: 9px;
+    padding: 5px;
     display: flex;
     flex-direction: column;
-    min-width: 160px;
+    min-width: 196px;
+    box-shadow: var(--specular-shadow);
+  }
+  .dock-menu.vertical {
+    top: 42px;
   }
   .dock-menu button {
     text-align: left;
-    padding: 5px 8px;
-    border-radius: 5px;
+    padding: 6px 9px;
+    border-radius: 6px;
     font-size: 11.5px;
-    color: var(--ink-secondary, #c4c4cc);
+    color: var(--ink-secondary);
   }
   .dock-menu button:hover {
-    background: var(--bg-interactive, #24242d);
-    color: var(--ink-primary, #fff);
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .dock-menu button.danger:hover {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
   }
 </style>

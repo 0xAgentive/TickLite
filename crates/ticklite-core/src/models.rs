@@ -648,7 +648,9 @@ pub struct NotificationPrefsDto {
     pub mode: String,              // "smart" | "in_app" | "system" | "both" | "off"
     pub show_details: String,      // "always" | "unlocked" | "hide"
     pub ringtone: String,          // "default" | "chime" | "soft" | "mute"
-    pub completion_sound: String,  // "chime" | "pop" | "mute"
+    pub completion_sound: String,  // "soft-bell" | "marimba" | "waterdrop" | "chime" | "pop" | "crystal" | "custom:<file>" | "none" | "mute"
+    #[serde(default = "default_true")]
+    pub completion_sound_enabled: bool,
     pub volume: u32,               // 0..100
     #[serde(default = "default_snooze_presets")]
     pub snooze_presets: Vec<u32>,
@@ -668,7 +670,8 @@ impl Default for NotificationPrefsDto {
             mode: "smart".into(),
             show_details: "unlocked".into(),
             ringtone: "default".into(),
-            completion_sound: "chime".into(),
+            completion_sound: "soft-bell".into(),
+            completion_sound_enabled: true,
             volume: 85,
             snooze_presets: default_snooze_presets(),
             show_description: true,
@@ -1052,6 +1055,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_window_dock_orientation() -> String {
+    "vertical".into()
+}
+
 fn default_ai_provider() -> String {
     "agy_cli".into()
 }
@@ -1135,6 +1142,12 @@ pub struct AppPrefsDto {
     pub editor_show_line_numbers: bool,
     #[serde(default = "default_true")]
     pub show_window_dock: bool,
+    #[serde(default = "default_window_dock_orientation")]
+    pub window_dock_orientation: String, // "vertical" | "horizontal"
+    #[serde(default = "default_true")]
+    pub show_activity_log: bool,
+    #[serde(default = "default_true")]
+    pub editor_toolbar_open: bool,
     #[serde(default = "default_sync_interval_mode")]
     pub sync_interval_mode: String, // "manual_only" | "on_change" | "1m" | "5m" | "15m" | "30m"
     #[serde(default)]
@@ -1216,6 +1229,9 @@ impl Default for AppPrefsDto {
             detail_view_mode: default_detail_view_mode(),
             editor_show_line_numbers: true,
             show_window_dock: true,
+            window_dock_orientation: default_window_dock_orientation(),
+            show_activity_log: true,
+            editor_toolbar_open: true,
             sync_interval_mode: default_sync_interval_mode(),
             launch_at_startup: false,
             start_minimized_to_tray: false,
@@ -1348,6 +1364,8 @@ pub struct WindowGroupMemberDto {
     pub exe_name: Option<String>,
     pub exe_path: Option<String>,
     pub class_name: Option<String>,
+    #[serde(default)]
+    pub explorer_path: Option<String>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -1367,6 +1385,7 @@ impl Default for WindowGroupMemberDto {
             exe_name: None,
             exe_path: None,
             class_name: None,
+            explorer_path: None,
             x: 80,
             y: 80,
             width: 900,
@@ -1421,6 +1440,8 @@ pub struct DesktopWindowInfoDto {
     pub exe_name: String,
     pub exe_path: String,
     pub class_name: String,
+    #[serde(default)]
+    pub explorer_path: Option<String>,
     pub title: String,
     pub x: i32,
     pub y: i32,

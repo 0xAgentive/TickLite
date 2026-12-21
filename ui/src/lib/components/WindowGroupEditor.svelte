@@ -221,6 +221,7 @@
         exe_name: w.exe_name,
         exe_path: w.exe_path,
         class_name: w.class_name,
+        explorer_path: w.explorer_path ?? r.existing?.explorer_path ?? null,
         x: w.x,
         y: w.y,
         width: w.width,
@@ -373,7 +374,14 @@
             onchange={() => toggleRow(row.key)}
           />
           <span class="wge-exe" class:is-tl={row.exeText === "TickLite"}>{row.exeText}</span>
-          <span class="wge-title" title={row.labelText}>{row.labelText}</span>
+          <div class="wge-main-col">
+            <span class="wge-title" title={row.labelText}>{row.labelText}</span>
+            {#if (row.live?.explorer_path ?? row.existing?.explorer_path)}
+              <span class="wge-subpath" title={row.live?.explorer_path ?? row.existing?.explorer_path ?? ""}>
+                📁 {row.live?.explorer_path ?? row.existing?.explorer_path}
+              </span>
+            {/if}
+          </div>
           {#if row.offline}
             <span class="wge-badge offline" title={isEn() ? "App is not currently running; position saved in group" : "Приложение сейчас не запущено; позиция сохранена в группе"}>{isEn() ? "offline" : "оффлайн"}</span>
           {:else if row.minimized}
@@ -433,11 +441,15 @@
     flex-direction: column;
     gap: 12px;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    overflow: hidden;
     flex: 1;
+    box-sizing: border-box;
     color: var(--ink-primary);
   }
   .wge-root.is-popout {
-    padding: 14px 16px 16px;
+    padding: 12px 14px 14px;
     height: 100%;
     box-sizing: border-box;
   }
@@ -451,8 +463,9 @@
   }
   .wge-fields {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
+    min-width: 0;
   }
   .wge-field {
     display: flex;
@@ -460,8 +473,12 @@
     gap: 5px;
     font-size: 11px;
     color: var(--ink-muted);
+    min-width: 0;
   }
   .wge-field input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     background: var(--bg-void);
     border: 1px solid var(--border-subtle);
     border-radius: 7px;
@@ -469,6 +486,19 @@
     color: var(--ink-primary);
     font-size: 12.5px;
     outline: none;
+  }
+  @media (max-width: 560px) {
+    .wge-fields {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+    }
+    .wge-root.is-popout {
+      gap: 8px;
+      padding: 8px 12px 10px;
+    }
+    .wge-field input {
+      padding: 5px 8px;
+    }
   }
   .wge-field input:focus {
     border-color: var(--accent-border);
@@ -523,7 +553,7 @@
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
-    min-height: 180px;
+    min-height: 72px;
     max-height: 360px;
     flex: 1;
     padding-right: 2px;
@@ -542,6 +572,7 @@
     align-items: center;
     gap: 8px;
     padding: 7px 10px;
+    min-width: 0;
     border-radius: 7px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-elevated);
@@ -583,14 +614,29 @@
     border-color: var(--accent-border);
     color: var(--accent-text);
   }
-  .wge-title {
+  .wge-main-col {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .wge-title {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 12.5px;
     color: var(--ink-primary);
+  }
+  .wge-subpath {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    font-family: var(--font-mono);
   }
   .wge-badge {
     font-size: 10px;
@@ -634,13 +680,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     padding-top: 4px;
+    min-width: 0;
   }
   .wge-footer-right {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
+    margin-left: auto;
   }
   .wge-btn {
     height: 32px;

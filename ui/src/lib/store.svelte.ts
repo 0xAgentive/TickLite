@@ -100,6 +100,22 @@ export class AppStore {
   appLocked = $state(false);
   hasAppLockPin = $state(false);
   backStack: Array<() => boolean> = [];
+  private beforeSyncFlushers = new Set<() => Promise<void> | void>();
+
+  registerBeforeSyncFlush(fn: () => Promise<void> | void): () => void {
+    this.beforeSyncFlushers.add(fn);
+    return () => {
+      this.beforeSyncFlushers.delete(fn);
+    };
+  }
+
+  playDoneSound() {
+    playCompletionSound(
+      this.appPrefs.notifications.completion_sound,
+      this.appPrefs.notifications.volume,
+      this.appPrefs.notifications.completion_sound_enabled !== false,
+    );
+  }
 
   pushBackHandler(fn: () => boolean): () => void {
     this.backStack.push(fn);
@@ -330,6 +346,10 @@ export class AppStore {
           Array.isArray(loaded.notifications?.quick_actions) && loaded.notifications.quick_actions.length > 0
             ? loaded.notifications.quick_actions
             : def.notifications.quick_actions,
+        completion_sound_enabled:
+          typeof loaded.notifications?.completion_sound_enabled === "boolean"
+            ? loaded.notifications.completion_sound_enabled
+            : true,
       },
       defaults: {
         ...def.defaults,
@@ -355,6 +375,12 @@ export class AppStore {
         typeof loaded.editor_show_line_numbers === "boolean"
           ? loaded.editor_show_line_numbers
           : def.editor_show_line_numbers,
+      window_dock_orientation:
+        loaded.window_dock_orientation === "horizontal" ? "horizontal" : "vertical",
+      show_activity_log:
+        typeof loaded.show_activity_log === "boolean" ? loaded.show_activity_log : true,
+      editor_toolbar_open:
+        typeof loaded.editor_toolbar_open === "boolean" ? loaded.editor_toolbar_open : true,
       sync_interval_mode: loaded.sync_interval_mode || def.sync_interval_mode,
       launch_at_startup: typeof loaded.launch_at_startup === "boolean" ? loaded.launch_at_startup : def.launch_at_startup,
       start_minimized_to_tray:
@@ -536,6 +562,7 @@ export class AppStore {
         this.loadView(this.currentView, false, true),
         this.refreshSyncStatus(),
       ]);
+      this.notifyAndroidNativeState();
       this.showToast(
         en
           ? `Paired & synced · ↑${rep.pushed_ops} ↓${rep.applied_ops}`
@@ -549,6 +576,14 @@ export class AppStore {
       return { ok: false, error: msg };
     } finally {
       this.syncing = false;
+    }
+  }
+
+  notifyAndroidNativeState(): void {
+    try {
+      (window as unknown as { TickLiteAndroid?: { refreshNativeState?: () => void } }).TickLiteAndroid?.refreshNativeState?.();
+    } catch {
+      // ignore
     }
   }
 
@@ -580,6 +615,9 @@ export class AppStore {
         }
         this.syncing = true;
         this.lastSyncError = null;
+        if (this.beforeSyncFlushers.size > 0) {
+          await Promise.allSettled(Array.from(this.beforeSyncFlushers, (fn) => Promise.resolve(fn())));
+        }
         // Fresh device bootstrap: pull gzipped snapshot before delta sync even if local pref ops are pending
         if (cfg.last_pulled_seq === 0 && (this.sidebar?.all_open ?? 0) === 0) {
           await api.pullFullSnapshot().catch(() => null);
@@ -598,12 +636,8 @@ export class AppStore {
             this.refreshFocus(),
           ]);
         }
-        if (changed) {
-          try {
-            (window as unknown as { TickLiteAndroid?: { refreshNativeState?: () => void } }).TickLiteAndroid?.refreshNativeState?.();
-          } catch {
-            // ignore
-          }
+        if (changed || cfg.last_pulled_seq === 0) {
+          this.notifyAndroidNativeState();
         }
         if (showFeedback) {
           this.showToast(
@@ -692,6 +726,7 @@ export class AppStore {
           if (
             viewChanged &&
             !this.detailDismissed &&
+            !(typeof window !== "undefined" && window.location.hash.startsWith("#popout/item/")) &&
             cached.items.length > 0 &&
             (!this.selectedUid || !cached.items.some((x) => x.uid === this.selectedUid))
           ) {
@@ -758,6 +793,7 @@ export class AppStore {
       if (
         viewChanged &&
         !this.detailDismissed &&
+        !(typeof window !== "undefined" && window.location.hash.startsWith("#popout/item/")) &&
         batch.length > 0 &&
         (!this.selectedUid || !batch.some((x) => x.uid === this.selectedUid))
       ) {
@@ -882,9 +918,10 @@ export class AppStore {
     this.dataVersion += 1;
     const target = keepSelectedUid ?? this.selectedUid;
     const currentSel = this.selectedUid;
+    const isItemPopout = typeof window !== "undefined" && window.location.hash.startsWith("#popout/item/");
     await Promise.all([
       this.refreshSidebar(),
-      this.loadView(this.currentView, false, true),
+      isItemPopout ? Promise.resolve() : this.loadView(this.currentView, false, true),
       target
         ? api.getItemDetail(target).then((det) => {
             if (this.selectedUid === target) this.selectedDetail = det;
@@ -989,6 +1026,7 @@ export class AppStore {
     const created = await api.quickAdd(trimmed, {
       ...opts,
       listUid,
+      sectionUid: opts.sectionUid,
       kind,
       priority,
       fallbackDueAt: opts.fallbackDueAt !== undefined ? opts.fallbackDueAt : fallbackDueAt,
@@ -1002,10 +1040,7 @@ export class AppStore {
     this.markLocalMutation();
     const updated = await api.toggleComplete(uid);
     if (updated?.status === "completed") {
-      playCompletionSound(
-        this.appPrefs.notifications.completion_sound,
-        this.appPrefs.notifications.volume,
-      );
+      this.playDoneSound();
     }
     await this.refreshAfterMutation(uid);
   }

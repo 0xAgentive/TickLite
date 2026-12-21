@@ -261,6 +261,7 @@ fn quick_add_item(
     state: State<'_, SharedState>,
     text: String,
     list_uid: Option<String>,
+    section_uid: Option<String>,
     kind: Option<String>,
     due_at: Option<String>,
     all_day: Option<bool>,
@@ -374,7 +375,7 @@ fn quick_add_item(
             desc: None,
             content: None,
             list_uid: target_list,
-            section_uid: None,
+            section_uid: section_uid.filter(|s| !s.trim().is_empty()),
             parent_uid: None,
             priority: Some(final_prio),
             pinned: Some(false),
@@ -747,16 +748,15 @@ async fn get_attachment_preview(
     Ok(None)
 }
 
-#[tauri::command]
-async fn open_attachment(
-    state: State<'_, SharedState>,
-    item_uid: String,
-    att_id: String,
-) -> Result<String, String> {
+async fn resolve_attachment_local_path(
+    state: &State<'_, SharedState>,
+    item_uid: &str,
+    att_id: &str,
+) -> Result<(ticklite_core::AttachmentRef, PathBuf), String> {
     let (att, data_dir, vault_root, endpoint, token) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let att = db
-            .get_attachment_file_info(&item_uid, &att_id)
+            .get_attachment_file_info(item_uid, att_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Вложение не найдено".to_string())?;
         let vault_root = db.get_setting("vault_attachments_root").ok().flatten();
@@ -802,25 +802,131 @@ async fn open_attachment(
             let full_path = data_dir.join(&rel_path);
             std::fs::write(&full_path, &bytes).map_err(|e| e.to_string())?;
             if let Ok(db) = state.db.lock() {
-                let _ = db.mark_attachment_available(&item_uid, &att_id, &rel_path);
+                let _ = db.mark_attachment_available(item_uid, att_id, &rel_path);
             }
             candidate = Some(full_path);
         }
     }
 
     let final_path = candidate.ok_or_else(|| "Файл вложения недоступен локально и на сервере".to_string())?;
+    Ok((att, final_path))
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_shell_path(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    s.replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn open_file_shell_windows(path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let norm = normalize_windows_shell_path(path);
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err(format!("ShellExecuteW failed (code {}) for {norm}", rc as isize));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_attachment(
+    state: State<'_, SharedState>,
+    item_uid: String,
+    att_id: String,
+) -> Result<String, String> {
+    let (_att, final_path) = resolve_attachment_local_path(&state, &item_uid, &att_id).await?;
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&final_path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        open_file_shell_windows(&final_path)?;
     }
     #[cfg(all(desktop, not(target_os = "windows")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(&final_path).spawn();
     }
     Ok(final_path.display().to_string())
+}
+
+#[tauri::command]
+async fn read_attachment_data_url(
+    state: State<'_, SharedState>,
+    item_uid: String,
+    att_id: String,
+) -> Result<Option<String>, String> {
+    let (att, final_path) = resolve_attachment_local_path(&state, &item_uid, &att_id).await?;
+    let fname = att.file_name.as_deref().unwrap_or("attachment.bin").to_string();
+    tokio::task::spawn_blocking(move || {
+        if !final_path.is_file() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&final_path).map_err(|e| e.to_string())?;
+        if bytes.len() > 12 * 1024 * 1024 {
+            return Err("Файл слишком большой для встроенного предпросмотра (>12 МБ)".into());
+        }
+        let mime = attachments::guess_mime_from_ext(&fname);
+        Ok(Some(attachments::encode_base64_data_url(mime, &bytes)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_attachment_copy(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    item_uid: String,
+    att_id: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (att, final_path) = resolve_attachment_local_path(&state, &item_uid, &att_id).await?;
+    let fname = att
+        .file_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&final_path).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    let app_dlg = app.clone();
+    let fname_dlg = fname.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        app_dlg
+            .dialog()
+            .file()
+            .set_file_name(&fname_dlg)
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(dest) = picked else {
+        return Ok(None);
+    };
+    let dest_str = dest.to_string();
+    let app_write = app.clone();
+    let dest_cl = dest_str.clone();
+    tokio::task::spawn_blocking(move || write_path_or_uri_bytes(&app_write, &dest_cl, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(Some(dest_str))
 }
 
 #[tauri::command]
@@ -1301,6 +1407,12 @@ async fn test_notification(
                         sound_kind,
                         sound_volume,
                         play_sound: true,
+                        desc_preview: None,
+                        list_name: None,
+                        priority: None,
+                        due_at: None,
+                        checklist: Vec::new(),
+                        subtasks: Vec::new(),
                     },
                 );
                 let _ = app.notification().builder().title(title).body(&body).show();
@@ -1321,6 +1433,12 @@ async fn test_notification(
                         sound_kind,
                         sound_volume,
                         play_sound: true,
+                        desc_preview: None,
+                        list_name: None,
+                        priority: None,
+                        due_at: None,
+                        checklist: Vec::new(),
+                        subtasks: Vec::new(),
                     },
                 );
                 Ok(if is_en { "Branded always-on-top notification overlay shown".into() } else { "Показан фирменный оверлей уведомления поверх окон".into() })
@@ -4287,6 +4405,8 @@ pub fn run() {
             delete_attachment,
             get_attachment_preview,
             open_attachment,
+            read_attachment_data_url,
+            save_attachment_copy,
             toggle_tag_pin,
             get_view_prefs,
             set_view_prefs,

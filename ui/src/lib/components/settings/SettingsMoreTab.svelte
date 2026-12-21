@@ -16,6 +16,7 @@
     setQuickBallEnabled?: (enabled: boolean) => string;
     isQuickBallRunning?: () => boolean;
     getAndroidPermissionsStatus?: () => string;
+    openOverlayPermissionSettings?: () => void;
   }
 
   interface Props {
@@ -326,7 +327,23 @@
         <div class="st-note">
           {isEn() ? "Draggable + bubble on desktop / other apps." : "Плавающий значок «+» поверх рабочего стола и приложений."}
           {#if canDrawOverlays === false}
-            <span style="color:var(--warn);"> · {isEn() ? "Overlay permission required" : "Нужно разрешение «Поверх окон»"}</span>
+            <div style="margin-top:6px; display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+              <span style="color:var(--warn);">{isEn() ? "Overlay permission required" : "Нужно разрешение «Поверх окон»"}</span>
+              <button
+                type="button"
+                class="btn sm"
+                onclick={() => {
+                  const br = (window as unknown as { TickLiteAndroid?: TickLiteAndroidBridge }).TickLiteAndroid;
+                  if (typeof br?.openOverlayPermissionSettings === "function") {
+                    br.openOverlayPermissionSettings();
+                  } else {
+                    toggleQuickBall(true);
+                  }
+                }}
+              >
+                {isEn() ? "Grant permission" : "Выдать разрешение"}
+              </button>
+            </div>
           {/if}
         </div>
       </div>

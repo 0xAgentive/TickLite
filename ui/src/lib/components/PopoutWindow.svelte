@@ -33,10 +33,22 @@
   let unlistenWg: (() => void) | null = null;
   let unlistenPin: (() => void) | null = null;
 
-  // BL-013 + Full Mini-Dock Parity: Popout header Window Groups controls
+  // BL-013 + BL-065: Popout header Window Groups controls & edge-clamped tooltips
   let wgDropOpen = $state(false);
   let wgCreateOpen = $state(false);
   let newGroupName = $state("");
+  let headerTip = $state<{ title: string; desc?: string; hotkey?: string; x: number; y: number } | null>(null);
+
+  function showHeaderTip(e: MouseEvent | FocusEvent, title: string, desc?: string, hotkey?: string) {
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const clampedX = Math.max(12, Math.min(window.innerWidth - 220, r.left + r.width / 2 - 104));
+    headerTip = { title, desc, hotkey, x: clampedX, y: Math.min(window.innerHeight - 64, r.bottom + 6) };
+  }
+  function hideHeaderTip() {
+    headerTip = null;
+  }
   let currentWinLabel = $state("popout");
   let lastSyncedRoute = "";
   let mountedReported = false;
@@ -158,7 +170,7 @@
           const doItems = pendingItems;
           pendingPrefs = false;
           pendingItems = false;
-          if (store.isRecentLocalMutation()) return;
+          if (e.payload !== "sync" && store.isRecentLocalMutation()) return;
           if (doPrefs) {
             await store.refreshAppPrefs();
           }
@@ -318,10 +330,10 @@
     }
   }
 
-  async function toggleMemberGroupVisibility(grp: WindowGroupDto) {
+  async function toggleMemberGroupVisibility(grp: WindowGroupDto, forceAction?: "toggle" | "show" | "hide" | "close") {
     wgDropOpen = false;
     try {
-      await api.toggleWindowGroup(grp.id, currentWinLabel);
+      await api.toggleWindowGroup(grp.id, currentWinLabel, forceAction);
       await store.refreshWindowGroups();
     } catch (err) {
       store.showToast(isEn() ? `Group toggle error: ${err}` : `Ошибка переключения группы: ${err}`);
@@ -429,16 +441,21 @@
       >
         <button
           type="button"
-          class="icon-hdr-btn tip-btn"
+          class="icon-hdr-btn"
           class:active={wgDropOpen || Boolean(memberGroup)}
           class:has-cnt={Boolean(memberGroup)}
           onclick={() => {
             wgCreateOpen = false;
             wgDropOpen = !wgDropOpen;
           }}
-          data-tip={memberGroup
-            ? (isEn() ? `Group "${memberGroup.name}" (${memberGroup.windows.length})` : `Группа «${memberGroup.name}» (${memberGroup.windows.length})`)
-            : (isEn() ? "Window groups: members & actions" : "Группы окон: состав и действия")}
+          onmouseenter={(e) => showHeaderTip(
+            e,
+            memberGroup
+              ? (isEn() ? `Group "${memberGroup.name}" (${memberGroup.windows.length})` : `Группа «${memberGroup.name}» (${memberGroup.windows.length})`)
+              : (isEn() ? "Window groups" : "Группы окон"),
+            isEn() ? "Membership & workspace actions" : "Состав и действия рабочей группы",
+          )}
+          onmouseleave={hideHeaderTip}
           aria-label={isEn() ? "Window groups" : "Группы окон"}
         >
           {#if memberGroup}<span class="wg-hdr-dot"></span>{/if}
@@ -449,17 +466,17 @@
           <div class="wg-drop hairline-panel" role="menu">
             {#if activeTargetGroup}
               <div class="wg-drop-hd">{isEn() ? `Group: ${activeTargetGroup.name}` : `Группа: ${activeTargetGroup.name}`}</div>
-              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!)}>
-                <span class="wg-row-l"><Icon name="layers" size={12} /> {isEn() ? "Show / collapse" : "Показать / свернуть"}</span>
+              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}>
+                <span class="wg-row-l"><Icon name="minimize" size={12} /> {isEn() ? "Minimize group (taskbar)" : "Свернуть группу (в панель задач)"}</span>
+              </button>
+              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}>
+                <span class="wg-row-l"><Icon name="close" size={12} /> {isEn() ? "Close group (keep positions)" : "Закрыть группу (сохранить позиции)"}</span>
               </button>
               <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; void triggerPickExternalWindow(); }}>
                 <span class="wg-row-l"><Icon name="crosshair" size={12} /> {isEn() ? "Attach window by click" : "Прикрепить окно кликом"}</span>
               </button>
               <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupPin(activeTargetGroup!)}>
                 <span class="wg-row-l"><Icon name="pin" size={12} /> {groupPinned ? (isEn() ? "Unpin entire group" : "Открепить всю группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу")}</span>
-              </button>
-              <button type="button" class="wg-drop-row" onclick={() => void rememberGroupPositions(activeTargetGroup!)}>
-                <span class="wg-row-l"><Icon name="refresh" size={12} /> {isEn() ? "Remember window positions" : "Запомнить позиции окон"}</span>
               </button>
               <button type="button" class="wg-drop-row" onclick={() => { const gid = activeTargetGroup!.id; wgDropOpen = false; void api.openWindowGroupEditor(gid); }}>
                 <span class="wg-row-l"><Icon name="sliders" size={12} /> {isEn() ? "Members & hotkey…" : "Состав и хоткей…"}</span>
@@ -485,9 +502,46 @@
             <button type="button" class="wg-drop-row" onclick={() => void toggleMiniDockVisibility()}>
               <span class="wg-row-l"><Icon name="external-link" size={12} /> {store.appPrefs.show_window_dock ? (isEn() ? "Hide floating Mini-Dock" : "Скрыть плавающий Mini-Dock") : (isEn() ? "Show floating Mini-Dock" : "Показать плавающий Mini-Dock")}</span>
             </button>
+            {#if activeTargetGroup}
+              <button type="button" class="wg-drop-row muted" onclick={() => void rememberGroupPositions(activeTargetGroup!)}>
+                <span class="wg-row-l"><Icon name="refresh" size={12} /> {isEn() ? "Save positions now (auto-saved)" : "Сохранить позиции (авто)"}</span>
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
+
+      {#if activeTargetGroup}
+        <button
+          type="button"
+          class="icon-hdr-btn"
+          onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}
+          onmouseenter={(e) => showHeaderTip(
+            e,
+            isEn() ? "Minimize group" : "Свернуть группу",
+            isEn() ? "Keep in taskbar for instant restore" : "Оставить в панели задач для быстрого возврата",
+            activeTargetGroup?.hotkey || undefined,
+          )}
+          onmouseleave={hideHeaderTip}
+          aria-label={isEn() ? "Minimize group" : "Свернуть группу"}
+        >
+          <Icon name="layers" size={13} />
+        </button>
+        <button
+          type="button"
+          class="icon-hdr-btn"
+          onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}
+          onmouseenter={(e) => showHeaderTip(
+            e,
+            isEn() ? "Close group completely" : "Закрыть группу полностью",
+            isEn() ? "Close TickLite windows; keep members & positions saved" : "Закрыть окна TickLite; состав и координаты сохранятся",
+          )}
+          onmouseleave={hideHeaderTip}
+          aria-label={isEn() ? "Close group completely" : "Закрыть группу полностью"}
+        >
+          <Icon name="x-circle" size={13} />
+        </button>
+      {/if}
 
       <div
         class="wg-pop-wrap"
@@ -495,14 +549,19 @@
       >
         <button
           type="button"
-          class="icon-hdr-btn tip-btn"
+          class="icon-hdr-btn"
           class:active={wgCreateOpen}
           onclick={() => {
             wgDropOpen = false;
             newGroupName = windowTitle;
             wgCreateOpen = !wgCreateOpen;
           }}
-          data-tip={isEn() ? "Create new group with this window" : "Создать новую группу с этим окном"}
+          onmouseenter={(e) => showHeaderTip(
+            e,
+            isEn() ? "New group" : "Новая группа",
+            isEn() ? "Create a workspace group with this window" : "Создать новую группу окон с этим окном",
+          )}
+          onmouseleave={hideHeaderTip}
           aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
         >
           <Icon name="plus" size={14} />
@@ -521,13 +580,16 @@
 
       <button
         type="button"
-        class="icon-hdr-btn tip-btn"
+        class="icon-hdr-btn"
         class:picking={picking}
         disabled={picking}
         onclick={() => void triggerPickExternalWindow()}
-        data-tip={picking
-          ? (isEn() ? "Click a window to attach (Esc to cancel)" : "Кликните по нужному окну (Esc — отмена)")
-          : (isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу")}
+        onmouseenter={(e) => showHeaderTip(
+          e,
+          isEn() ? "Attach window by click" : "Прикрепить окно кликом",
+          isEn() ? "Click any window on screen (Esc to cancel)" : "Кликните по любому окну (Esc — отмена)",
+        )}
+        onmouseleave={hideHeaderTip}
         aria-label={isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу"}
       >
         <Icon name="crosshair" size={13} />
@@ -535,9 +597,14 @@
 
       <button
         type="button"
-        class="icon-hdr-btn tip-btn"
+        class="icon-hdr-btn"
         onclick={() => void api.openWindowGroupEditor(activeTargetGroup?.id ?? null)}
-        data-tip={isEn() ? "Configure group members & hotkey" : "Настройка состава группы и хоткея"}
+        onmouseenter={(e) => showHeaderTip(
+          e,
+          isEn() ? "Members & hotkey" : "Состав и хоткей",
+          isEn() ? "Open Window Group settings" : "Открыть настройку группы окон",
+        )}
+        onmouseleave={hideHeaderTip}
         aria-label={isEn() ? "Configure group members" : "Настройка состава группы"}
       >
         <Icon name="sliders" size={13} />
@@ -545,16 +612,37 @@
 
       <button
         type="button"
-        class="pin-btn tip-btn"
+        class="icon-hdr-btn"
+        class:active={store.appPrefs.show_window_dock}
+        onclick={() => void toggleMiniDockVisibility()}
+        onmouseenter={(e) => showHeaderTip(
+          e,
+          store.appPrefs.show_window_dock ? (isEn() ? "Hide Mini-Dock" : "Скрыть Mini-Dock") : (isEn() ? "Show Mini-Dock" : "Показать Mini-Dock"),
+          isEn() ? "Toggle floating workspace bar" : "Показать/скрыть плавающую панель групп",
+        )}
+        onmouseleave={hideHeaderTip}
+        aria-label={isEn() ? "Toggle Mini-Dock" : "Переключить Mini-Dock"}
+      >
+        <Icon name="external-link" size={13} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-hdr-btn"
         class:active={alwaysOnTop}
         onclick={togglePinTop}
-        data-tip={memberGroup
-          ? (isEn() ? "Pin entire group on top (F12)" : "Закрепить всю группу поверх всех (F12)")
-          : (isEn() ? "Keep on top (F12)" : "Закрепить поверх всех окон (F12)")}
+        onmouseenter={(e) => showHeaderTip(
+          e,
+          memberGroup
+            ? (alwaysOnTop ? (isEn() ? "Unpin group" : "Открепить группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу"))
+            : (alwaysOnTop ? (isEn() ? "Unpin window" : "Открепить окно") : (isEn() ? "Keep on top" : "Закрепить поверх")),
+          isEn() ? "Keep above other windows (auto-saves group positions)" : "Удерживать поверх других окон",
+          "F12",
+        )}
+        onmouseleave={hideHeaderTip}
+        aria-label={isEn() ? "Pin on top (F12)" : "Закрепить поверх (F12)"}
       >
         <Icon name="pin" size={13} />
-        <span class="pin-lbl">{alwaysOnTop ? (isEn() ? "On top" : "Поверх") : (isEn() ? "Pin" : "Закрепить")}</span>
-        <span class="kbd-pill">F12</span>
       </button>
       {/if}
     </div>
@@ -581,7 +669,17 @@
       <DetailPane
         standalone={true}
         onNavigateItem={(uid) => {
-          window.location.hash = `#popout/item/${encodeURIComponent(uid)}`;
+          const nextHash = `#popout/item/${encodeURIComponent(uid)}`;
+          popKind = "item";
+          popId = uid;
+          lastSyncedRoute = nextHash;
+          if (window.location.hash !== nextHash) {
+            window.location.hash = nextHash;
+          }
+          if (isTauriRuntime() && currentWinLabel && currentWinLabel !== "popout") {
+            void api.updatePopoutTarget(currentWinLabel, "item", uid).catch(() => {});
+          }
+          void store.selectItem(uid);
         }}
       />
     {:else if popKind === "calendar"}
@@ -606,6 +704,15 @@
       <DetailPane hideWcTop={true} />
     {/if}
   </div>
+  {#if headerTip}
+    <div class="pop-hdr-tip hairline-panel" style="left: {headerTip.x}px; top: {headerTip.y}px;" role="tooltip">
+      <div class="pht-top">
+        <strong>{headerTip.title}</strong>
+        {#if headerTip.hotkey}<span class="kbd-pill">{headerTip.hotkey}</span>{/if}
+      </div>
+      {#if headerTip.desc}<div class="pht-desc">{headerTip.desc}</div>{/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -871,7 +978,38 @@
   .popout-body {
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
+  }
+  .pop-hdr-tip {
+    position: fixed;
+    z-index: 160;
+    width: 208px;
+    max-width: calc(100vw - 16px);
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: var(--bg-overlay);
+    border: 1px solid var(--border-strong);
+    pointer-events: none;
+  }
+  .pht-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+  .pht-desc {
+    margin-top: 2px;
+    font-size: 10.5px;
+    color: var(--ink-secondary);
+    line-height: 1.3;
+  }
+  .wg-drop-row.muted {
+    color: var(--ink-muted);
+    font-size: 11px;
   }
   @media (max-width: 390px) {
     .pin-lbl {

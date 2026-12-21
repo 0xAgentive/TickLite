@@ -1,6 +1,10 @@
 import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const cliExe = "C:\\Ticktick\\TickLite\\target\\release\\ticklite-cli.exe";
+const cliExe =
+  process.env.TICKLITE_CLI ||
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../target/release/ticklite-cli.exe");
 
 export function evalRecurrence(input) {
   if (!input || typeof input !== "object" || typeof input.rule !== "string" || typeof input.current_rfc3339 !== "string") {

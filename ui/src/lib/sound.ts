@@ -20,11 +20,13 @@ export const RINGTONE_OPTIONS: RingtoneOption[] = [
 ];
 
 export const COMPLETION_SOUND_OPTIONS: RingtoneOption[] = [
-  { id: "chime", labelRu: "Звон", labelEn: "Chime" },
-  { id: "pop", labelRu: "Щелчок", labelEn: "Pop" },
-  { id: "crystal", labelRu: "Кристалл", labelEn: "Crystal" },
+  { id: "soft-bell", labelRu: "Мягкий колокольчик", labelEn: "Soft Bell" },
   { id: "marimba", labelRu: "Маримба", labelEn: "Marimba" },
-  { id: "mute", labelRu: "Без звука", labelEn: "Mute" },
+  { id: "waterdrop", labelRu: "Капля воды", labelEn: "Waterdrop" },
+  { id: "chime", labelRu: "Аккорд (Chime)", labelEn: "Chime" },
+  { id: "crystal", labelRu: "Кристалл", labelEn: "Crystal" },
+  { id: "pop", labelRu: "Щелчок (Pop)", labelEn: "Pop" },
+  { id: "none", labelRu: "Без звука", labelEn: "None" },
 ];
 
 export function formatRingtoneLabel(id: string | null | undefined, en: boolean): string {
@@ -33,7 +35,7 @@ export function formatRingtoneLabel(id: string | null | undefined, en: boolean):
     const clean = id.slice(7).replace(/^custom_/, "");
     return en ? `Custom: ${clean}` : `Свой файл: ${clean}`;
   }
-  const found = RINGTONE_OPTIONS.find((x) => x.id === id);
+  const found = RINGTONE_OPTIONS.find((x) => x.id === id) ?? COMPLETION_SOUND_OPTIONS.find((x) => x.id === id);
   if (found) return en ? found.labelEn : found.labelRu;
   return id;
 }
@@ -164,18 +166,50 @@ export function playNotificationRingtone(kind: string, volumePct: number, dedupK
   playUnifiedTone(kind, volumePct, dedupKey);
 }
 
-export function playCompletionSound(kind: string, volumePct: number) {
-  if (!kind || kind === "mute" || volumePct <= 0) return;
-  if (kind.startsWith("custom:") || kind === "crystal" || kind === "marimba") {
+export function playCompletionSound(kind: string, volumePct: number, enabled = true) {
+  if (!enabled || !kind || kind === "mute" || kind === "none" || volumePct <= 0) return;
+  if (kind.startsWith("custom:")) {
     playUnifiedTone(kind, volumePct);
     return;
   }
-  const vol = Math.min(1, Math.max(0, volumePct / 100)) * 0.18;
-  if (kind === "pop") {
-    playTone(720, 0.07, vol, 0, "triangle");
-  } else {
-    playTone(523.25, 0.1, vol, 0);
-    playTone(783.99, 0.18, vol * 0.85, 0.07);
+  const vol = Math.min(1, Math.max(0, volumePct / 100)) * 0.2;
+  switch (kind) {
+    case "soft-bell":
+      playTone(587.33, 0.22, vol * 0.85, 0, "sine");
+      playTone(880.0, 0.34, vol * 0.55, 0.06, "sine");
+      playTone(1174.66, 0.38, vol * 0.22, 0.11, "sine");
+      break;
+    case "waterdrop": {
+      const ac = ctx();
+      if (!ac) return;
+      const t0 = ac.currentTime;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(420, t0);
+      osc.frequency.exponentialRampToValueAtTime(1080, t0 + 0.09);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(vol * 0.9, t0 + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.2);
+      break;
+    }
+    case "pop":
+      playTone(620, 0.065, vol * 0.85, 0, "triangle");
+      playTone(930, 0.09, vol * 0.55, 0.045, "sine");
+      break;
+    case "crystal":
+    case "marimba":
+    case "chime":
+      playUnifiedTone(kind, volumePct);
+      break;
+    default:
+      playTone(587.33, 0.22, vol * 0.85, 0, "sine");
+      playTone(880.0, 0.34, vol * 0.55, 0.06, "sine");
+      break;
   }
 }
 

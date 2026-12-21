@@ -391,9 +391,9 @@
       <option value="hide">{isEn() ? "Hide task details" : "Скрывать детали задачи"}</option>
     </select>
   </div>
-  <div class="st-row">
+  <div class="st-row sound-row">
     <span class="st-row-lbl">{isEn() ? "Notification ringtone" : "Рингтон уведомлений"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl sound-ctrl">
       <select
         class="st-select"
         value={store.appPrefs.notifications.ringtone}
@@ -429,9 +429,9 @@
       </button>
     </div>
   </div>
-  <div class="st-row">
+  <div class="st-row sound-row">
     <span class="st-row-lbl">{isEn() ? "Pomodoro focus end ringtone" : "Рингтон окончания Помодоро"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl sound-ctrl">
       <select
         class="st-select"
         value={store.focus?.config?.pomo_sound ?? "chime"}
@@ -471,9 +471,9 @@
       </button>
     </div>
   </div>
-  <div class="st-row">
+  <div class="st-row sound-row">
     <span class="st-row-lbl">{isEn() ? "Break end ringtone" : "Рингтон окончания перерыва"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl sound-ctrl">
       <select
         class="st-select"
         value={store.focus?.config?.break_sound ?? "bell"}
@@ -514,10 +514,22 @@
     </div>
   </div>
   <div class="st-row">
+    <div>
+      <div class="st-row-lbl">{isEn() ? "Enable completion sound" : "Включить звук выполнения"}</div>
+      <div class="st-note">{isEn() ? "Plays on tasks, subtasks, checklist items, and habits." : "Воспроизводится при завершении задач, подзадач, чек-листов и привычек."}</div>
+    </div>
+    <input
+      type="checkbox"
+      checked={store.appPrefs.notifications.completion_sound_enabled !== false}
+      onchange={(e) => void updateNotifications({ completion_sound_enabled: (e.currentTarget as HTMLInputElement).checked })}
+    />
+  </div>
+  <div class="st-row sound-row">
     <span class="st-row-lbl">{isEn() ? "Task completion sound" : "Звук завершения"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl sound-ctrl">
       <select
         class="st-select"
+        disabled={store.appPrefs.notifications.completion_sound_enabled === false}
         value={store.appPrefs.notifications.completion_sound}
         onchange={(e) => void updateNotifications({ completion_sound: (e.currentTarget as HTMLSelectElement).value })}
       >
@@ -531,7 +543,22 @@
       <button
         type="button"
         class="btn sm"
-        onclick={() => playCompletionSound(store.appPrefs.notifications.completion_sound, store.appPrefs.notifications.volume)}
+        disabled={store.appPrefs.notifications.completion_sound_enabled === false}
+        onclick={async () => {
+          const picked = await api.pickCustomRingtone();
+          if (picked) {
+            await updateNotifications({ completion_sound: picked });
+            playCompletionSound(picked, store.appPrefs.notifications.volume, true);
+          }
+        }}
+        title={isEn() ? "Choose custom audio file" : "Выбрать свой аудиофайл"}
+      >
+        {isEn() ? "File" : "Файл"}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => playCompletionSound(store.appPrefs.notifications.completion_sound, store.appPrefs.notifications.volume, true)}
       >
         {isEn() ? "Test" : "Тест"}
       </button>
@@ -919,5 +946,22 @@
   }
   :global(html.is-mobile-ui) .tg-events-grid {
     grid-template-columns: 1fr;
+  }
+  :global(html.is-mobile-ui) .sound-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  :global(html.is-mobile-ui) .sound-row > .sound-ctrl {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    flex: 0 0 auto !important;
+  }
+  :global(html.is-mobile-ui) .sound-ctrl .st-select {
+    width: 100%;
+    min-width: 0;
   }
 </style>

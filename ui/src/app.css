@@ -310,6 +310,27 @@ textarea:focus-visible {
   background: transparent;
 }
 
+html.is-dock-route,
+html.is-dock-route body,
+html.is-dock-route #app {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+html.is-mobile-ui,
+html.is-mobile-ui *,
+html.is-mobile-ui *::before,
+html.is-mobile-ui *::after {
+  -webkit-tap-highlight-color: transparent !important;
+}
+
+select {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 100%;
+}
+
 @media (max-width: 768px) {
   input:not([type="datetime-local"]):not([type="checkbox"]):not([type="range"]),
   textarea,

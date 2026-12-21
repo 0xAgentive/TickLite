@@ -2,7 +2,7 @@
 
 # TickLite — Quick Start & System Requirements (Desktop + Android + VPS Sync)
 
-Step-by-step guide for deploying **TickLite** from scratch (using prebuilt [Release v0.1.0](https://github.com/0xAgentive/TickLite/releases/latest) binaries or building from source).  
+Step-by-step guide for deploying **TickLite** from scratch (using prebuilt [Release v0.2.0](https://github.com/0xAgentive/TickLite/releases/latest) binaries or building from source).  
 If you want a local AI coding agent (Claude Code, Codex, Antigravity, Cursor, Windsurf, Aider) to deploy everything for you safely, use the ready-to-paste prompt in [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md).
 
 ---
@@ -28,7 +28,7 @@ If you want a local AI coding agent (Claude Code, Codex, Antigravity, Cursor, Wi
 ## 2. Step 1 — Desktop (Windows)
 
 ### Option A — Prebuilt Binary (Fastest)
-Download `TickLite-0.1.0-windows-x64-setup.exe` (or `TickLite-0.1.0-windows-x64-portable.zip` containing `ticklite.exe` + `ticklite-cli.exe`) from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest) and verify its SHA-256 against `SHA256SUMS.txt`.
+Download `TickLite-0.2.0-windows-x64-setup.exe` (or `TickLite-0.2.0-windows-x64-portable.zip` containing `ticklite.exe` + `ticklite-cli.exe`) from [**Releases v0.2.0**](https://github.com/0xAgentive/TickLite/releases/latest) and verify its SHA-256 against `SHA256SUMS.txt`.
 
 ### Option B — Build from Source
 ```powershell
@@ -56,9 +56,9 @@ Launch `ticklite.exe` — on first run, the 5-step **Onboarding Wizard** guides 
 ## 3. Step 2 — Android APK (`arm64-v8a`)
 
 ### Option A — Prebuilt Signed APK
-Download `TickLite-0.1.0-android-arm64.apk` from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest), verify its checksum in `SHA256SUMS.txt`, and install either directly on-device or via ADB:
+Download `TickLite-0.2.0-android-arm64.apk` from [**Releases v0.2.0**](https://github.com/0xAgentive/TickLite/releases/latest), verify its checksum in `SHA256SUMS.txt`, and install either directly on-device or via ADB:
 ```powershell
-adb install -r TickLite-0.1.0-android-arm64.apk
+adb install -r TickLite-0.2.0-android-arm64.apk
 ```
 
 ### Option B — Build & Sign from Source
@@ -103,7 +103,7 @@ TickLite runs **100% offline (Local-First)**. A self-hosted VPS server is only n
 - cloud statistics reports, attachments, and public Markdown share links.
 
 ### 4.1 Obtain or Build the Server Binary
-Either extract `TickLite-0.1.0-linux-x86_64-vps-sync.tar.gz` from [**Releases v0.1.0**](https://github.com/0xAgentive/TickLite/releases/latest) or build directly on the Linux VPS:
+Either extract `TickLite-0.2.0-linux-x86_64-vps-sync.tar.gz` from [**Releases v0.2.0**](https://github.com/0xAgentive/TickLite/releases/latest) or build directly on the Linux VPS:
 ```bash
 cargo build --release -p ticklite-sync-server
 ```

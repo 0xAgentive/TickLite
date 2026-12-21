@@ -65,6 +65,8 @@ object ReminderScheduler {
     .toFormatter(Locale.ROOT)
 
   private data class NotifConfig(
+    val mode: String = "auto",
+    val showDetails: String = "always",
     val showDescription: Boolean = true,
     val showChecklist: Boolean = true,
     val showSubtasks: Boolean = true,
@@ -143,6 +145,8 @@ object ReminderScheduler {
       }
     }
     return NotifConfig(
+      mode = notifObj.optString("mode", "auto").trim().lowercase(Locale.ROOT),
+      showDetails = notifObj.optString("show_details", "always").trim().lowercase(Locale.ROOT),
       showDescription = notifObj.optBoolean("show_description", true),
       showChecklist = notifObj.optBoolean("show_checklist", true),
       showSubtasks = notifObj.optBoolean("show_subtasks", true),
@@ -287,6 +291,21 @@ object ReminderScheduler {
     if (!dbFile.exists() || !dbFile.canRead()) return
     val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
 
+    val cfg = loadNotifConfig(context)
+    val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
+      action = ACTION_ALARM_FIRE
+    }
+    val pi = PendingIntent.getBroadcast(
+      context,
+      ALARM_REQ_CODE,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    if (cfg.mode == "off") {
+      am.cancel(pi)
+      return
+    }
+
     // Fire any due reminders ONCE before querying only future pending alarms
     fireDueRemindersNow(context)
 
@@ -329,37 +348,46 @@ object ReminderScheduler {
       candidate
     }
 
-    val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
-      action = ACTION_ALARM_FIRE
-    }
-    val pi = PendingIntent.getBroadcast(
-      context,
-      ALARM_REQ_CODE,
-      intent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-
     val triggerAt = nextTriggerMs ?: run {
       am.cancel(pi)
       return
     }
 
+    val showIntent = Intent(context, MainActivity::class.java).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+    val showPi = PendingIntent.getActivity(
+      context,
+      ALARM_REQ_CODE + 1,
+      showIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, showPi), pi)
       } else {
         am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi)
       }
     } catch (se: SecurityException) {
-      logDiag(context, "warn", "alarm_exact_denied", se.message ?: "SecurityException")
+      logDiag(context, "warn", "alarm_clock_denied", se.message ?: "SecurityException")
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
         } else {
-          am.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi)
         }
-      } catch (e2: Throwable) {
-        logDiag(context, "error", "alarm_fallback_failed", e2.message ?: e2.javaClass.simpleName)
+      } catch (se2: SecurityException) {
+        logDiag(context, "warn", "alarm_exact_denied", se2.message ?: "SecurityException")
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          } else {
+            am.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          }
+        } catch (e3: Throwable) {
+          logDiag(context, "error", "alarm_fallback_failed", e3.message ?: e3.javaClass.simpleName)
+        }
       }
     }
   }
@@ -421,7 +449,9 @@ object ReminderScheduler {
     if (!hasNotifPermission(context)) return 0
 
     val cfg = loadNotifConfig(context)
+    if (cfg.mode == "off") return 0
     val isEn = cfg.language == "en"
+    val hideDetails = cfg.showDetails == "hide"
     ensureChannel(context, cfg.language)
 
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -430,9 +460,12 @@ object ReminderScheduler {
     val minus48hIso = formatUtcIso(nowMs - DUE_LOOKBACK_MS)
     val (firedMap, pruned) = loadFiredMap(prefs, nowMs)
     val fallbackTitle = if (isEn) "TickLite Task" else "Задача TickLite"
+    val maskedTitle = if (isEn) "TickLite Reminder" else "Напоминание TickLite"
+    val maskedBody = if (isEn) "Scheduled reminder" else "Запланированное напоминание"
     val timeFormatter = TIME_HH_MM_FMT.withZone(ZoneId.systemDefault())
     var changed = pruned
     var firedCount = 0
+    val firedIds = mutableListOf<Long>()
 
     NativeDbExecutor.withReadOnlyDb(context) { db ->
       db.rawQuery(
@@ -457,7 +490,7 @@ object ReminderScheduler {
         while (c.moveToNext()) {
           val remId = c.getLong(0)
           val itemUid = c.getString(1) ?: ""
-          val title = c.getString(2)?.takeIf { it.isNotBlank() } ?: fallbackTitle
+          val rawTitle = c.getString(2)?.takeIf { it.isNotBlank() } ?: fallbackTitle
           val trigMs = parseIsoMillis(c.getString(3)) ?: continue
           if (trigMs > nowMs || (nowMs - trigMs) > DUE_LOOKBACK_MS) continue
           val key = "$remId:$trigMs"
@@ -465,10 +498,16 @@ object ReminderScheduler {
           val desc = c.getString(4)
           val listName = c.getString(5)
           val timeFmt = timeFormatter.format(Instant.ofEpochMilli(trigMs))
-          val (summary, bigText) = buildRichBody(db, itemUid, desc, listName, timeFmt, cfg)
+          val (title, summary, bigText) = if (hideDetails) {
+            Triple(maskedTitle, "$maskedBody · $timeFmt", "$maskedBody · $timeFmt")
+          } else {
+            val (s, b) = buildRichBody(db, itemUid, desc, listName, timeFmt, cfg)
+            Triple(rawTitle, s, b)
+          }
 
           postReminderNotification(context, nm, remId, itemUid, title, summary, bigText, cfg)
           firedMap.put(key, nowMs)
+          firedIds.add(remId)
           changed = true
           firedCount += 1
         }
@@ -477,6 +516,13 @@ object ReminderScheduler {
 
     if (changed) {
       saveFiredMap(prefs, firedMap)
+    }
+    if (firedIds.isNotEmpty()) {
+      NativeDbExecutor.withReadWriteTx(context) { rwDb ->
+        for (id in firedIds) {
+          rwDb.execSQL("UPDATE reminder_queue SET status = 'fired' WHERE id = ?", arrayOf(id))
+        }
+      }
     }
     return firedCount
   }

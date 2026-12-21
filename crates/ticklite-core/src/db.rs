@@ -839,6 +839,13 @@ impl Database {
                 device_id TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sync_entity_hlc (
+                entity_type TEXT NOT NULL,
+                entity_uid TEXT NOT NULL,
+                hlc_lex TEXT NOT NULL,
+                PRIMARY KEY (entity_type, entity_uid)
+            );
+
             CREATE TABLE IF NOT EXISTS op_log (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 op_id TEXT NOT NULL UNIQUE,
@@ -981,6 +988,49 @@ impl Database {
                     upd.execute(params![uid, ms])?;
                 }
             }
+        }
+        // One-time migration: anchor duration-block reminders to start_at & normalize UTC Z timestamps
+        let anchor_v2: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'reminders_start_anchor_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if anchor_v2.as_deref() != Some("1") {
+            let tx = self.conn.unchecked_transaction()?;
+            Self::rebuild_all_pending_reminders_tx(&tx)?;
+            // Normalize any pending snoozed_until timestamps ending in +00:00 to canonical UTC Z
+            tx.execute(
+                "UPDATE reminder_queue
+                 SET snoozed_until = substr(snoozed_until, 1, 19) || 'Z'
+                 WHERE status = 'pending' AND snoozed_until LIKE '____-__-__T__:__:__+00:00'",
+                [],
+            )?;
+            let mut snoozed_rows: Vec<(i64, String)> = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, snoozed_until FROM reminder_queue WHERE status = 'pending' AND snoozed_until IS NOT NULL AND snoozed_until NOT LIKE '%Z'",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                for row in rows.flatten() {
+                    snoozed_rows.push(row);
+                }
+            }
+            for (rid, raw) in snoozed_rows {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
+                    tx.execute(
+                        "UPDATE reminder_queue SET snoozed_until = ?2 WHERE id = ?1",
+                        params![rid, Self::fmt_utc_z(dt.with_timezone(&Utc))],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value) VALUES ('reminders_start_anchor_v2', '1')",
+                [],
+            )?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -5041,13 +5091,22 @@ impl Database {
                             == m.target_id.as_deref().unwrap_or("main")
                 } else if m.kind == "external" && ex.kind == "external" {
                     let same_hwnd = m.hwnd.is_some() && m.hwnd == ex.hwnd;
-                    let same_exe_title = match (m.exe_name.as_deref(), ex.exe_name.as_deref()) {
-                        (Some(a), Some(b)) => {
-                            a.eq_ignore_ascii_case(b)
-                                && !m.title.trim().is_empty()
-                                && m.title.trim().to_lowercase() == ex.title.trim().to_lowercase()
+                    let m_exp = m.explorer_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let ex_exp = ex.explorer_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let same_exe_title = if m_exp.is_some() || ex_exp.is_some() {
+                        match (m_exp, ex_exp) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                            _ => false,
                         }
-                        _ => false,
+                    } else {
+                        match (m.exe_name.as_deref(), ex.exe_name.as_deref()) {
+                            (Some(a), Some(b)) => {
+                                a.eq_ignore_ascii_case(b)
+                                    && !m.title.trim().is_empty()
+                                    && m.title.trim().to_lowercase() == ex.title.trim().to_lowercase()
+                            }
+                            _ => false,
+                        }
                     };
                     same_hwnd || same_exe_title
                 } else {
@@ -5145,7 +5204,7 @@ impl Database {
     }
 
     pub fn poll_due_reminders(&mut self) -> Result<Vec<DueReminderDto>> {
-        let now = Utc::now().to_rfc3339();
+        let now = Self::fmt_utc_z(Utc::now());
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.item_uid,
                     CASE WHEN c.title IS NOT NULL THEN '[Чек-лист] ' || c.title || ' — ' || i.title ELSE i.title END,
@@ -5246,9 +5305,9 @@ impl Database {
 
         let mins = minutes.max(1);
         let next_dt = Utc::now() + Duration::minutes(mins);
-        let next_iso = next_dt.to_rfc3339();
+        let next_iso = Self::fmt_utc_z(next_dt);
         let next_ms = next_dt.timestamp_millis();
-        let now = Utc::now().to_rfc3339();
+        let now = Self::fmt_utc_z(Utc::now());
         let hlc = self.next_hlc();
 
         let tx = self.conn.transaction()?;
@@ -5358,25 +5417,70 @@ impl Database {
         Ok(())
     }
 
+    fn get_entity_hlc(&self, entity_type: &str, entity_uid: &str) -> Result<Option<String>> {
+        let direct: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT hlc_lex FROM sync_entity_hlc WHERE entity_type = ?1 AND entity_uid = ?2",
+                params![entity_type, entity_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if direct.is_some() {
+            return Ok(direct);
+        }
+        let fallback: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(hlc_lex) FROM op_log WHERE entity_type = ?1 AND entity_uid = ?2",
+                params![entity_type, entity_uid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(fallback)
+    }
+
+    fn set_entity_hlc(&self, entity_type: &str, entity_uid: &str, hlc_lex: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
+                hlc_lex = excluded.hlc_lex
+             WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
+            params![entity_type, entity_uid, hlc_lex],
+        )?;
+        Ok(())
+    }
+
     pub fn apply_remote_ops(&mut self, ops: &[SyncOp]) -> Result<usize> {
         let mut applied = 0usize;
         let mut touched_item_uids: HashSet<String> = HashSet::new();
         let now_ms = Utc::now().timestamp_millis();
         for op in ops {
             self.hlc.receive(&op.hlc, now_ms);
+            let remote_lex = op.hlc.to_lex_key();
             if op.entity_type == "item" {
                 touched_item_uids.insert(op.entity_uid.clone());
                 let exists: Option<String> = self
                     .conn
                     .query_row("SELECT updated_at FROM items WHERE uid = ?1", [&op.entity_uid], |r| r.get(0))
                     .optional()?;
+                let local_lex = self.get_entity_hlc("item", &op.entity_uid)?;
+                let should_apply_hlc = match local_lex.as_deref() {
+                    Some(ll) => remote_lex.as_str() >= ll,
+                    None => true,
+                };
                 if op.op_kind == OpKind::Delete {
-                    let del_at = op.payload_json.get("deleted_at").and_then(|v| v.as_str()).unwrap_or("");
-                    self.conn.execute(
-                        "UPDATE items SET status = 'trashed', deleted_at = ?2 WHERE uid = ?1",
-                        params![op.entity_uid, del_at],
-                    )?;
-                    applied += 1;
+                    if exists.is_none() || should_apply_hlc {
+                        let del_at = op.payload_json.get("deleted_at").and_then(|v| v.as_str()).unwrap_or("");
+                        self.conn.execute(
+                            "UPDATE items SET status = 'trashed', deleted_at = ?2 WHERE uid = ?1",
+                            params![op.entity_uid, del_at],
+                        )?;
+                        self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
+                        applied += 1;
+                    }
                 } else if let Some(title) = op.payload_json.get("title").and_then(|v| v.as_str()) {
                     let kind = op.payload_json.get("kind").and_then(|v| v.as_str()).unwrap_or("task");
                     let list_uid = op
@@ -5433,7 +5537,7 @@ impl Database {
                         .get("updated_at")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if exists.as_deref().unwrap_or("") <= updated_at {
+                    if exists.is_none() || should_apply_hlc {
                         self.conn.execute(
                             "INSERT INTO items(uid, source, source_id, kind, status, title, desc_text, content, list_uid, list_name, section_uid, section_name, parent_uid, priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone, repeat_rrule, reminders_json, progress, focus_sessions, sort_order, created_at, updated_at, completed_at, deleted_at, ai_protected)
                              VALUES (?1, 'ticklite', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
@@ -5451,7 +5555,7 @@ impl Database {
                                 focus_sessions = MAX(items.focus_sessions, excluded.focus_sessions),
                                 sort_order = COALESCE(excluded.sort_order, items.sort_order),
                                 created_at = COALESCE(items.created_at, excluded.created_at),
-                                updated_at = excluded.updated_at,
+                                updated_at = CASE WHEN excluded.updated_at >= COALESCE(items.updated_at, '') THEN excluded.updated_at ELSE items.updated_at END,
                                 completed_at = excluded.completed_at,
                                 deleted_at = excluded.deleted_at,
                                 ai_protected = excluded.ai_protected",
@@ -5476,9 +5580,11 @@ impl Database {
                                 params![op.entity_uid, tag_uid],
                             )?;
                         }
+                        self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
                         applied += 1;
                     }
-                } else if exists.is_some() {
+                } else if exists.is_some() && should_apply_hlc {
+                    self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
                     if let Some(status) = op.payload_json.get("status").and_then(|v| v.as_str()) {
                         let comp_v = op.payload_json.get("completed_at");
                         let del_v = op.payload_json.get("deleted_at");
@@ -6595,6 +6701,12 @@ impl Database {
         })
     }
 
+    /// Canonical UTC ISO-8601 format ending in `Z` (`YYYY-MM-DDTHH:MM:SSZ`) so SQLite string
+    /// comparisons match Kotlin `ReminderScheduler.UTC_ISO_FMT` reliably.
+    fn fmt_utc_z(dt: DateTime<Utc>) -> String {
+        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
     /// Pure transactional reminder queue rebuild for a single item (task-level + uncompleted checklist items).
     /// Intentionally emits NO `op_log` entries — safe inside local mutations and remote sync replay.
     fn rebuild_pending_reminders_for_item_tx(tx: &Connection, item_uid: &str) -> Result<()> {
@@ -6602,45 +6714,53 @@ impl Database {
             "DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'",
             [item_uid],
         )?;
-        let item_row: Option<(String, Option<String>, bool, Option<String>, String)> = tx
+        let item_row: Option<(String, Option<String>, Option<String>, bool, Option<String>, String)> = tx
             .query_row(
-                "SELECT status, due_at, all_day, timezone, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?1",
+                "SELECT status, start_at, due_at, all_day, timezone, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?1",
                 [item_uid],
                 |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
-                        r.get::<_, i64>(2)? != 0,
-                        r.get(3)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
                         r.get(4)?,
+                        r.get(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((status, due_at_opt, all_day, tz_opt, rem_json)) = item_row else {
+        let Some((status, start_at_opt, due_at_opt, all_day, tz_opt, rem_json)) = item_row else {
             return Ok(());
         };
         if status != "open" {
             return Ok(());
         }
         let cutoff = Utc::now() - Duration::minutes(5);
-        if let Some(due_str) = due_at_opt.as_deref() {
-            if let Ok(due_dt) = DateTime::parse_from_rfc3339(due_str) {
-                let tz = parse_tz(tz_opt.as_deref().or(Some("Europe/Moscow")));
-                let rems: Vec<String> = serde_json::from_str(&rem_json).unwrap_or_default();
-                for tr in rems {
-                    if let Some(fire_dt) = crate::recurrence::compute_reminder_fire_time(
-                        &tr,
-                        due_dt.with_timezone(&Utc),
-                        all_day,
-                        tz,
-                    ) {
-                        if fire_dt > cutoff {
-                            tx.execute(
-                                "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, NULL, ?2, 'pending')",
-                                params![item_uid, fire_dt.to_rfc3339()],
-                            )?;
-                        }
+        // Anchor reminders to start_at when a valid start_at is present (duration blocks); otherwise fall back to due_at.
+        let anchor_dt = start_at_opt
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .or_else(|| {
+                due_at_opt
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            });
+        if let Some(anchor) = anchor_dt {
+            let tz = parse_tz(tz_opt.as_deref().or(Some("Europe/Moscow")));
+            let rems: Vec<String> = serde_json::from_str(&rem_json).unwrap_or_default();
+            for tr in rems {
+                if let Some(fire_dt) = crate::recurrence::compute_reminder_fire_time(
+                    &tr,
+                    anchor.with_timezone(&Utc),
+                    all_day,
+                    tz,
+                ) {
+                    if fire_dt > cutoff {
+                        tx.execute(
+                            "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, NULL, ?2, 'pending')",
+                            params![item_uid, Self::fmt_utc_z(fire_dt)],
+                        )?;
                     }
                 }
             }
@@ -6662,7 +6782,7 @@ impl Database {
                 if utc_dt > cutoff {
                     tx.execute(
                         "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, ?2, ?3, 'pending')",
-                        params![item_uid, cid, utc_dt.to_rfc3339()],
+                        params![item_uid, cid, Self::fmt_utc_z(utc_dt)],
                     )?;
                 }
             }
@@ -6697,12 +6817,13 @@ impl Database {
             OpKind::Delete => "delete",
             OpKind::Patch => "patch",
         };
+        let hlc_lex = hlc.to_lex_key();
         tx.execute(
             "INSERT INTO op_log(op_id, hlc_lex, hlc_wall_ms, hlc_counter, device_id, entity_type, entity_uid, op_kind, payload_json, synced)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
             params![
                 op_id,
-                hlc.to_lex_key(),
+                hlc_lex,
                 hlc.wall_ms,
                 hlc.counter,
                 hlc.device_id,
@@ -6711,6 +6832,14 @@ impl Database {
                 kind_str,
                 serde_json::to_string(payload_json)?,
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
+                hlc_lex = excluded.hlc_lex
+             WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
+            params![entity_type, entity_uid, hlc_lex],
         )?;
         Ok(())
     }
@@ -8972,7 +9101,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(trig.starts_with(&format!("{postponed_day}T05:19:00")));
+        // BL-075: duration-block reminders anchor to preserved start_at (05:00), not due_at (05:19), in canonical UTC Z
+        assert_eq!(trig, format!("{postponed_day}T05:00:00Z"));
 
         // 5) set_habit_checkin_value stepper
         let habit = db
@@ -9580,5 +9710,230 @@ mod tests {
             )
             .unwrap();
         assert!(rem_cnt >= 1, "pending reminder must be rebuilt for next occurrence");
+    }
+
+    #[test]
+    fn test_apply_remote_item_upsert_wins_by_hlc_despite_clock_skew() {
+        let mut db = Database::open_in_memory("hlc-skew").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("hlc_skew_1".into()),
+                kind: Some("task".into()),
+                title: "Skewed clock task".into(),
+                desc: None,
+                content: Some("old local body".into()),
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        // Simulate PC clock skewed far into the future on updated_at while keeping HLC lower than remote
+        let local_hlc_lex = db.get_entity_hlc("item", &item.uid).unwrap().unwrap();
+        let local_wall: i64 = local_hlc_lex.split(':').next().unwrap().parse().unwrap();
+        db.conn
+            .execute(
+                "UPDATE items SET updated_at = '2099-01-01T00:00:00Z' WHERE uid = ?1",
+                [&item.uid],
+            )
+            .unwrap();
+
+        let newer_remote = SyncOp {
+            op_id: "op_remote_newer".into(),
+            hlc: HlcTimestamp::new(local_wall + 5_000, 0, "android-dev"),
+            entity_type: "item".into(),
+            entity_uid: item.uid.clone(),
+            op_kind: OpKind::Upsert,
+            payload_json: serde_json::json!({
+                "title": "Skewed clock task",
+                "content": "fresh android body",
+                "list_uid": "inbox",
+                "updated_at": "2020-01-01T00:00:00Z",
+            }),
+            payload_enc_v1: None,
+        };
+        let applied = db.apply_remote_ops(&[newer_remote]).unwrap();
+        assert_eq!(applied, 1);
+        let det = db.get_item_detail(&item.uid).unwrap().unwrap();
+        assert_eq!(det.content.as_deref(), Some("fresh android body"));
+
+        // Stale remote op with futuristic wall-clock updated_at must be rejected by HLC
+        let stale_remote = SyncOp {
+            op_id: "op_remote_stale".into(),
+            hlc: HlcTimestamp::new(local_wall + 1_000, 0, "other-dev"),
+            entity_type: "item".into(),
+            entity_uid: item.uid.clone(),
+            op_kind: OpKind::Upsert,
+            payload_json: serde_json::json!({
+                "title": "Skewed clock task",
+                "content": "stale body must lose",
+                "list_uid": "inbox",
+                "updated_at": "2150-01-01T00:00:00Z",
+            }),
+            payload_enc_v1: None,
+        };
+        let applied_stale = db.apply_remote_ops(&[stale_remote]).unwrap();
+        assert_eq!(applied_stale, 0);
+        let det_after = db.get_item_detail(&item.uid).unwrap().unwrap();
+        assert_eq!(det_after.content.as_deref(), Some("fresh android body"));
+    }
+
+    #[test]
+    fn test_apply_remote_item_upsert_not_blocked_by_checklist_updated_at() {
+        let mut db = Database::open_in_memory("hlc-chk").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("hlc_chk_1".into()),
+                kind: Some("task".into()),
+                title: "Checklist race".into(),
+                desc: None,
+                content: Some("initial".into()),
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let item_hlc_lex = db.get_entity_hlc("item", &item.uid).unwrap().unwrap();
+        let item_wall: i64 = item_hlc_lex.split(':').next().unwrap().parse().unwrap();
+
+        // Checklist mutation bumps items.updated_at without bumping ("item", uid) HLC
+        db.set_checklist(
+            &item.uid,
+            &[ChecklistItem {
+                id: "c1".into(),
+                title: "step 1".into(),
+                completed: true,
+                sort_order: 0,
+                completed_at: None,
+                reminder_at: None,
+            }],
+        )
+        .unwrap();
+        db.conn
+            .execute(
+                "UPDATE items SET updated_at = '2099-12-31T23:59:59Z' WHERE uid = ?1",
+                [&item.uid],
+            )
+            .unwrap();
+
+        let remote_edit = SyncOp {
+            op_id: "op_remote_content".into(),
+            hlc: HlcTimestamp::new(item_wall + 10, 0, "android-dev"),
+            entity_type: "item".into(),
+            entity_uid: item.uid.clone(),
+            op_kind: OpKind::Upsert,
+            payload_json: serde_json::json!({
+                "title": "Checklist race",
+                "content": "updated from phone",
+                "list_uid": "inbox",
+                "updated_at": "2024-01-01T00:00:00Z",
+            }),
+            payload_enc_v1: None,
+        };
+        assert_eq!(db.apply_remote_ops(&[remote_edit]).unwrap(), 1);
+        let det = db.get_item_detail(&item.uid).unwrap().unwrap();
+        assert_eq!(det.content.as_deref(), Some("updated from phone"));
+        assert_eq!(det.checklist.len(), 1);
+        assert!(det.checklist[0].completed);
+    }
+
+    #[test]
+    fn test_reminders_anchor_to_start_at_for_duration_block() {
+        let mut db = Database::open_in_memory("test-rem-anchor").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let start_dt = Utc::now() + Duration::hours(2);
+        let due_dt = start_dt + Duration::hours(1);
+        let expected_on_time = Database::fmt_utc_z(start_dt);
+        let expected_minus_10m = Database::fmt_utc_z(start_dt - Duration::minutes(10));
+
+        let block_item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("rem_anchor_block".into()),
+                kind: Some("task".into()),
+                title: "Duration block task".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: Some(start_dt.to_rfc3339()),
+                due_at: Some(due_dt.to_rfc3339()),
+                all_day: Some(false),
+                timezone: Some("UTC".into()),
+                repeat_rrule: None,
+                reminders: Some(vec!["TRIGGER:PT0S".into(), "TRIGGER:-PT10M".into()]),
+            })
+            .unwrap();
+
+        let mut stmt = db
+            .conn
+            .prepare("SELECT trigger_at FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending' ORDER BY trigger_at ASC")
+            .unwrap();
+        let triggers: Vec<String> = stmt
+            .query_map([&block_item.uid], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(triggers.len(), 2);
+        assert!(triggers.iter().all(|t| t.ends_with('Z')));
+        assert_eq!(triggers[0], expected_minus_10m);
+        assert_eq!(triggers[1], expected_on_time);
+
+        // Fallback to due_at when start_at is None
+        let single_due_dt = Utc::now() + Duration::hours(4);
+        let single_item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("rem_anchor_due".into()),
+                kind: Some("task".into()),
+                title: "No start task".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(single_due_dt.to_rfc3339()),
+                all_day: Some(false),
+                timezone: Some("UTC".into()),
+                repeat_rrule: None,
+                reminders: Some(vec!["TRIGGER:PT0S".into()]),
+            })
+            .unwrap();
+        let fallback_trigger: String = db
+            .conn
+            .query_row(
+                "SELECT trigger_at FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'",
+                [&single_item.uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fallback_trigger.ends_with('Z'));
+        assert_eq!(fallback_trigger, Database::fmt_utc_z(single_due_dt));
     }
 }

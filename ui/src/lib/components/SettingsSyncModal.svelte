@@ -223,12 +223,20 @@
     });
   });
 
-  // Reset .st-scroll scrollTop on every tab switch
+  // Reset .st-scroll scrollTop on every tab switch and auto-center active mobile tab pill
   $effect(() => {
+    const _open = store.settingsModalOpen;
     const _key = `${mobileOverviewActive}:${store.settingsSection}`;
+    void _open;
     void _key;
     if (scrollEl) {
       scrollEl.scrollTop = 0;
+    }
+    if (_open && platform.caps.is_mobile) {
+      requestAnimationFrame(() => {
+        const activeBtn = document.querySelector(".st-nav-list .st-nav-btn.active") as HTMLElement | null;
+        activeBtn?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      });
     }
   });
 
@@ -302,8 +310,8 @@
 
   function currentSectionOrder(): SidebarSectionId[] {
     const raw = store.appPrefs.sidebar_section_order;
-    if (Array.isArray(raw) && raw.length === defaultSectionOrder.length) return raw;
-    return defaultSectionOrder;
+    const base = Array.isArray(raw) && raw.length === defaultSectionOrder.length ? raw : defaultSectionOrder;
+    return platform.caps.window_groups ? base : base.filter((k) => k !== "window_groups");
   }
 
   function moveSidebarSection(idx: number, dir: -1 | 1) {
@@ -647,7 +655,11 @@
               onBusyMsg={(m) => (busyMsg = m)}
             />
           {:else if store.settingsSection === "modules"}
-            <div class="st-note">{isEn() ? "Enable or hide feature sections in the left navigation bar." : "Включайте и скрывайте функциональные разделы на левой панели навигации."}</div>
+            <div class="st-note">
+              {platform.caps.is_mobile
+                ? (isEn() ? "Enable or hide feature sections in navigation." : "Включайте и скрывайте функциональные разделы навигации.")
+                : (isEn() ? "Enable or hide feature sections in the left navigation bar." : "Включайте и скрывайте функциональные разделы на левой панели навигации.")}
+            </div>
             <div class="st-group" data-setting-id="modules_cal" class:setting-pulse={highlightedSettingId === "modules_cal"}>
               <div class="st-row">
                 <span class="st-row-lbl"><Icon name="calendar" size={15} /> {t("calendar")}</span>
@@ -657,9 +669,9 @@
                   onchange={(e) => updateModules({ calendar: (e.currentTarget as HTMLInputElement).checked })}
                 />
               </div>
-              <div class="st-row">
+              <div class="st-row module-pomo-row">
                 <span class="st-row-lbl"><Icon name="pomodoro" size={15} /> {isEn() ? "Focus & Pomodoro" : "Фокус и Помодоро"}</span>
-                <div class="st-ctrl">
+                <div class="st-ctrl module-pomo-ctrl">
                   <button
                     type="button"
                     class="btn sm"
@@ -881,21 +893,27 @@
             </div>
 
             <div class="st-card">
-              <div class="card-title">{isEn() ? "Snooze & date presets (task context menu)" : "Пресеты откладывания и дат (ПКМ по задаче)"}</div>
+              <div class="card-title">{platform.caps.is_mobile ? (isEn() ? "Snooze & date presets" : "Пресеты откладывания и дат") : (isEn() ? "Snooze & date presets (task context menu)" : "Пресеты откладывания и дат (ПКМ по задаче)")}</div>
               <div class="presets-list">
                 {#each presetsDraft as pr (pr.id)}
                   <div class="preset-row">
                     <input type="checkbox" bind:checked={pr.enabled} />
                     <input class="p-label" type="text" bind:value={pr.label} />
                     {#if pr.kind === "day_time"}
-                      <input class="p-num" type="number" min="0" max="23" bind:value={pr.hour} title={isEn() ? "Hour" : "Час"} />
-                      <span>:00</span>
+                      <span class="p-num-grp">
+                        <input class="p-num" type="number" min="0" max="23" bind:value={pr.hour} title={isEn() ? "Hour" : "Час"} />
+                        <span>:00</span>
+                      </span>
                     {:else if pr.kind === "minute_offset"}
-                      <input class="p-num" type="number" min="15" max="1440" bind:value={pr.offset_minutes} />
-                      <span>{t("minSuffix")}</span>
+                      <span class="p-num-grp">
+                        <input class="p-num" type="number" min="15" max="1440" bind:value={pr.offset_minutes} />
+                        <span>{t("minSuffix")}</span>
+                      </span>
                     {:else}
-                      <input class="p-num" type="number" min="0" max="365" bind:value={pr.offset_days} />
-                      <span>{t("daysShort")}</span>
+                      <span class="p-num-grp">
+                        <input class="p-num" type="number" min="0" max="365" bind:value={pr.offset_days} />
+                        <span>{t("daysShort")}</span>
+                      </span>
                     {/if}
                   </div>
                 {/each}
@@ -1584,6 +1602,13 @@
   .p-num {
     width: 68px;
   }
+  .p-num-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
 
   :global(html.is-mobile-ui) .backdrop {
     padding: 0;
@@ -1616,6 +1641,13 @@
     flex-direction: row;
     overflow-x: auto;
     gap: 6px;
+    padding: 0 10px;
+    scrollbar-width: none;
+    mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 14px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 14px), transparent 100%);
+  }
+  :global(html.is-mobile-ui) .st-nav-list::-webkit-scrollbar {
+    display: none;
   }
   :global(html.is-mobile-ui) .st-nav-btn {
     flex-shrink: 0;
@@ -1667,6 +1699,21 @@
     gap: 8px;
     max-width: 100%;
     min-width: 0;
+  }
+  :global(html.is-mobile-ui) .settings-shell :global(.st-row:has(> select.st-select)) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  :global(html.is-mobile-ui) .settings-shell :global(.st-row > select.st-select) {
+    width: 100%;
+    min-width: 0;
+  }
+  :global(html.is-mobile-ui) .module-pomo-row {
+    align-items: center;
+  }
+  :global(html.is-mobile-ui) .module-pomo-ctrl {
+    width: 100%;
+    justify-content: space-between;
   }
   :global(html.is-mobile-ui) .settings-shell :global(.st-row > div) {
     min-width: 0;

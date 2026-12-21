@@ -605,6 +605,7 @@ export interface NotificationPrefsDto {
   show_details: "always" | "unlocked" | "hide";
   ringtone: string;
   completion_sound: string;
+  completion_sound_enabled?: boolean;
   volume: number;
   snooze_presets: number[];
   show_description?: boolean;
@@ -996,6 +997,12 @@ export interface ToastOverlayPayload {
   sound_kind?: string | null;
   sound_volume?: number;
   play_sound?: boolean;
+  desc_preview?: string | null;
+  list_name?: string | null;
+  priority?: string | null;
+  due_at?: string | null;
+  checklist?: ChecklistItem[];
+  subtasks?: ItemSummaryDto[];
 }
 
 export interface AppPrefsDto {
@@ -1014,6 +1021,9 @@ export interface AppPrefsDto {
   detail_view_mode: "edit" | "read";
   editor_show_line_numbers: boolean;
   show_window_dock: boolean;
+  window_dock_orientation?: "vertical" | "horizontal";
+  show_activity_log?: boolean;
+  editor_toolbar_open?: boolean;
   sync_interval_mode: SyncIntervalMode;
   launch_at_startup: boolean;
   start_minimized_to_tray: boolean;
@@ -1140,6 +1150,7 @@ export interface WindowGroupMemberDto {
   exe_name: string | null;
   exe_path: string | null;
   class_name: string | null;
+  explorer_path?: string | null;
   x: number;
   y: number;
   width: number;
@@ -1175,6 +1186,7 @@ export interface DesktopWindowInfoDto {
   exe_name: string;
   exe_path: string;
   class_name: string;
+  explorer_path?: string | null;
   title: string;
   x: number;
   y: number;
@@ -1311,6 +1323,9 @@ export function defaultAppPrefs(): AppPrefsDto {
     detail_view_mode: "edit",
     editor_show_line_numbers: true,
     show_window_dock: true,
+    window_dock_orientation: "vertical",
+    show_activity_log: true,
+    editor_toolbar_open: true,
     sync_interval_mode: "on_change",
     launch_at_startup: false,
     start_minimized_to_tray: false,
@@ -1349,7 +1364,8 @@ export function defaultAppPrefs(): AppPrefsDto {
       mode: "smart",
       show_details: "unlocked",
       ringtone: "default",
-      completion_sound: "chime",
+      completion_sound: "soft-bell",
+      completion_sound_enabled: true,
       volume: 85,
       snooze_presets: [5, 15, 60, 180],
       show_description: true,
@@ -1700,6 +1716,7 @@ const previewDiagLogs: string[] = [
 
 export interface QuickAddOptions {
   listUid?: string;
+  sectionUid?: string | null;
   kind?: "task" | "note";
   dueAt?: string | null;
   allDay?: boolean;
@@ -1756,6 +1773,7 @@ export const api = {
     return invoke("quick_add_item", {
       text,
       listUid: opts.listUid ?? null,
+      sectionUid: opts.sectionUid ?? null,
       kind: opts.kind ?? null,
       dueAt: opts.dueAt ?? null,
       allDay: opts.allDay ?? null,
@@ -2383,6 +2401,14 @@ export const api = {
     if (!isTauriRuntime()) return "preview-attachment";
     return invoke("open_attachment", { itemUid, attId });
   },
+  async readAttachmentDataUrl(itemUid: string, attId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("read_attachment_data_url", { itemUid, attId });
+  },
+  async saveAttachmentCopy(itemUid: string, attId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("save_attachment_copy", { itemUid, attId });
+  },
   async setAppIcon(iconId: AppIconId): Promise<AppPrefsDto> {
     if (!isTauriRuntime()) {
       previewPrefsCache = { ...previewPrefsCache, app_icon: iconId };
@@ -2663,10 +2689,15 @@ export const api = {
   async toggleWindowGroup(
     id: string,
     callerLabel?: string,
-    forceAction?: "toggle" | "show" | "hide",
+    forceAction?: "toggle" | "show" | "hide" | "close",
   ): Promise<WindowGroupStatusDto> {
     if (!isTauriRuntime()) {
-      return { id, state: forceAction === "hide" ? "hidden" : "active", open_count: 1, total_count: 1 };
+      return {
+        id,
+        state: forceAction === "close" ? "closed" : forceAction === "hide" ? "hidden" : "active",
+        open_count: forceAction === "close" ? 0 : 1,
+        total_count: 1,
+      };
     }
     return invoke("toggle_window_group", {
       id,

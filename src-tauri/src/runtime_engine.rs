@@ -206,6 +206,7 @@ fn dispatch_platform_notification(
     reminder_id: Option<i64>,
     kind: &str,
     sound_override: Option<&str>,
+    due_ctx: Option<&ticklite_core::db::DueReminderDto>,
 ) -> bool {
     #[cfg(desktop)]
     {
@@ -218,11 +219,17 @@ fn dispatch_platform_notification(
             reminder_id,
             kind,
             sound_override,
+            due_ctx,
         )
     }
     #[cfg(not(desktop))]
     {
-        let _ = (item_uid, reminder_id, kind, sound_override);
+        let _ = (item_uid, reminder_id, sound_override, due_ctx);
+        // On Android, Kotlin ReminderScheduler owns rich task reminder notifications (actions, exact alarms, SQLite sync).
+        // Avoid duplicating them with a bare OS notification from the Rust loop.
+        if kind == "reminder" {
+            return false;
+        }
         if notif_prefs.mode != "off" {
             if let Err(e) = app.notification().builder().title(title).body(body).show() {
                 diag::log_err("mobile.notification", &e);
@@ -367,6 +374,7 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                     None,
                     toast_kind,
                     Some(active_sound.as_str()),
+                    None,
                 );
                 let _ = app_bg.emit(
                     "pomo:completed",
@@ -445,6 +453,17 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             Ok(due) => {
                                 drop(db);
                                 for d in due {
+                                    diag::log_trace(
+                                        "runtime",
+                                        "reminder_fired",
+                                        &d.title,
+                                        serde_json::json!({
+                                            "reminder_id": d.id,
+                                            "item_uid": d.item_uid,
+                                            "trigger_at": d.trigger_at,
+                                            "mode": notif_prefs.mode,
+                                        }),
+                                    );
                                     let mut native_played = false;
                                     if notify_native {
                                         let body = if notif_prefs.show_details == "hide" {
@@ -470,6 +489,7 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                                             Some(d.id),
                                             "reminder",
                                             Some(notif_prefs.ringtone.as_str()),
+                                            Some(&d),
                                         );
                                     }
                                     if emit_in_app {

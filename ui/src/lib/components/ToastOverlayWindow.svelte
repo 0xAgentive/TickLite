@@ -4,6 +4,7 @@
   import { api, isTauriRuntime, type ToastOverlayPayload } from "../api";
   import { initDiagHandlers } from "../diag";
   import { isEn } from "../i18n.svelte";
+  import { formatDateTimeByPrefs } from "../dateFormat";
   import { playNotificationRingtone } from "../sound";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
@@ -124,6 +125,72 @@
     }
   }
 
+  function fmtDueShort(iso?: string | null): string {
+    if (!iso) return "";
+    return formatDateTimeByPrefs(iso, false, store.appPrefs.date_time);
+  }
+
+  function priorityLabel(p?: string | null): string {
+    if (p === "high") return isEn() ? "High" : "Высокий";
+    if (p === "medium") return isEn() ? "Med" : "Средний";
+    if (p === "low") return isEn() ? "Low" : "Низкий";
+    return "";
+  }
+
+  function fmtSnoozeLabel(minutes: number): string {
+    if (minutes >= 1440) return isEn() ? `+${Math.round(minutes / 1440)}d` : `+${Math.round(minutes / 1440)}д`;
+    if (minutes >= 60 && minutes % 60 === 0) return isEn() ? `+${minutes / 60}h` : `+${minutes / 60}ч`;
+    return isEn() ? `+${minutes}m` : `+${minutes}м`;
+  }
+
+  let effectiveSnoozes = $derived.by(() => {
+    const raw = store.appPrefs.notifications.snooze_presets;
+    return Array.isArray(raw) && raw.length > 0 ? raw.slice(0, 2) : [10, 60];
+  });
+
+  let configuredActions = $derived.by(() => {
+    const raw = store.appPrefs.notifications.quick_actions;
+    return Array.isArray(raw) && raw.length > 0 ? raw.slice(0, 3) : null;
+  });
+
+  async function handleActionById(actionId: string) {
+    if (actionId === "complete") {
+      await handleComplete();
+    } else if (actionId === "snooze_15m") {
+      await handleSnooze(15);
+    } else if (actionId === "snooze_1h") {
+      await handleSnooze(60);
+    } else if (actionId === "snooze_3h") {
+      await handleSnooze(180);
+    } else if (actionId === "snooze_tomorrow") {
+      await handleSnooze(24 * 60);
+    } else if (actionId === "start_focus") {
+      await handlePomoAction("start_focus");
+    } else if (actionId === "wont_do" && current?.item_uid) {
+      busy = true;
+      try {
+        await api.setItemStatus(current.item_uid, "cancelled");
+        await dismissCurrent();
+      } finally {
+        busy = false;
+      }
+    }
+  }
+
+  function quickActionLabel(actionId: string): string {
+    const en = isEn();
+    switch (actionId) {
+      case "complete": return en ? "Done" : "Готово";
+      case "snooze_15m": return en ? "+15m" : "+15м";
+      case "snooze_1h": return en ? "+1h" : "+1ч";
+      case "snooze_3h": return en ? "+3h" : "+3ч";
+      case "snooze_tomorrow": return en ? "Tomorrow" : "Завтра";
+      case "start_focus": return en ? "Focus" : "Фокус";
+      case "wont_do": return en ? "Won't do" : "Не буду";
+      default: return actionId;
+    }
+  }
+
   function kindMeta(kind: string): { label: string; icon: string } {
     if (kind === "pomo" || kind === "pomo_focus_done" || kind === "pomo_break_done" || kind.startsWith("pomo")) {
       return { label: "Pomodoro", icon: "pomodoro" };
@@ -212,8 +279,47 @@
 
     <div class="toast-body" title={current.kind.startsWith("pomo") ? (isEn() ? "Click to open Pomodoro" : "Нажмите, чтобы открыть Помодоро") : (isEn() ? "Click to open" : "Нажмите, чтобы открыть")}>
       <div class="toast-title" title={current.title}>{current.title}</div>
-      {#if current.body}
+      {#if current.body && current.body !== current.title}
         <div class="toast-text" title={current.body}>{current.body}</div>
+      {/if}
+      {#if current.list_name || (current.priority && current.priority !== "none") || current.due_at}
+        <div class="toast-meta">
+          {#if current.list_name}
+            <span class="tm-pill">{current.list_name}</span>
+          {/if}
+          {#if current.priority && current.priority !== "none"}
+            <span class="tm-pill prio-{current.priority}">{priorityLabel(current.priority)}</span>
+          {/if}
+          {#if current.due_at}
+            <span class="tm-pill tabular">{fmtDueShort(current.due_at)}</span>
+          {/if}
+        </div>
+      {/if}
+      {#if store.appPrefs.notifications.show_description !== false && current.desc_preview}
+        <div class="toast-desc">{current.desc_preview}</div>
+      {/if}
+      {#if store.appPrefs.notifications.show_checklist !== false && current.checklist && current.checklist.length > 0}
+        <div class="toast-lines">
+          {#each current.checklist.slice(0, 3) as chk (chk.id)}
+            <div class="toast-line" class:done={chk.completed}>
+              <span>{chk.completed ? "☑" : "☐"}</span>
+              <span class="tl-txt">{chk.title}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if store.appPrefs.notifications.show_subtasks !== false && current.subtasks && current.subtasks.length > 0}
+        {@const openSubs = current.subtasks.filter((s) => s.status === "open").slice(0, 2)}
+        {#if openSubs.length > 0}
+          <div class="toast-lines">
+            {#each openSubs as sub (sub.uid)}
+              <div class="toast-line">
+                <span>↳</span>
+                <span class="tl-txt">{sub.title}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
       {/if}
     </div>
 
@@ -233,13 +339,25 @@
         <button class="t-btn" disabled={busy} onclick={() => void handleOpen()}>{isEn() ? "Focus" : "Фокус"}</button>
         <button class="t-btn" disabled={busy} onclick={() => void dismissCurrent()}>{isEn() ? "OK" : "Ок"}</button>
       {:else if current.item_uid}
-        <button class="t-btn primary" disabled={busy} onclick={() => void handleComplete()}>
-          <Icon name="check" size={12} />
-          <span>{isEn() ? "Done" : "Готово"}</span>
-        </button>
-        {#if current.reminder_id != null}
-          <button class="t-btn" disabled={busy} onclick={() => void handleSnooze(10)}>{isEn() ? "+10m" : "+10м"}</button>
-          <button class="t-btn" disabled={busy} onclick={() => void handleSnooze(60)}>{isEn() ? "+1h" : "+1ч"}</button>
+        {#if configuredActions}
+          {#each configuredActions as actId (actId)}
+            {#if !(actId.startsWith("snooze_") && current.reminder_id == null)}
+              <button class="t-btn" class:primary={actId === "complete"} disabled={busy} onclick={() => void handleActionById(actId)}>
+                {#if actId === "complete"}<Icon name="check" size={12} />{/if}
+                <span>{quickActionLabel(actId)}</span>
+              </button>
+            {/if}
+          {/each}
+        {:else}
+          <button class="t-btn primary" disabled={busy} onclick={() => void handleComplete()}>
+            <Icon name="check" size={12} />
+            <span>{isEn() ? "Done" : "Готово"}</span>
+          </button>
+          {#if current.reminder_id != null}
+            {#each effectiveSnoozes as mins (mins)}
+              <button class="t-btn" disabled={busy} onclick={() => void handleSnooze(mins)}>{fmtSnoozeLabel(mins)}</button>
+            {/each}
+          {/if}
         {/if}
         <button class="t-btn" disabled={busy} onclick={() => void handleOpen()} title={isEn() ? "Open task" : "Открыть задачу"}>
           <Icon name="external-link" size={12} />
@@ -364,6 +482,71 @@
     line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+
+  .toast-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+  }
+
+  .tm-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--bg-interactive, rgba(255, 255, 255, 0.06));
+    color: var(--ink-secondary, #b5b3c0);
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tm-pill.prio-high { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+  .tm-pill.prio-medium { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  .tm-pill.prio-low { color: var(--accent-text); }
+
+  .toast-desc {
+    font-size: 11.5px;
+    color: var(--ink-secondary, #b5b3c0);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin-top: 2px;
+  }
+
+  .toast-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 2px;
+  }
+
+  .toast-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--ink-secondary, #d4d2dd);
+    min-width: 0;
+  }
+
+  .toast-line.done {
+    color: var(--ink-muted, #8e8c99);
+    text-decoration: line-through;
+  }
+
+  .tl-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
   .toast-actions {

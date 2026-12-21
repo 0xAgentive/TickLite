@@ -109,9 +109,9 @@
     {
       provider: "google_calendar",
       title: isEn() ? "Google Calendar" : "Google Календарь",
-      desc: isEn()
-        ? "Import events via private .ics URL or OAuth2 PKCE (127.0.0.1 loopback)."
-        : "Импорт событий по приватной .ics ссылке или через OAuth2 PKCE (127.0.0.1 loopback).",
+      desc: platform.caps.is_mobile
+        ? (isEn() ? "Import events via private .ics URL or OAuth2 sign-in." : "Импорт событий по приватной .ics ссылке или через OAuth2.")
+        : (isEn() ? "Import events via private .ics URL or OAuth2 PKCE (127.0.0.1 loopback)." : "Импорт событий по приватной .ics ссылке или через OAuth2 PKCE (127.0.0.1 loopback)."),
       supportsIcs: true,
       supportsOAuth: true,
     },
@@ -185,9 +185,11 @@
   async function oauthConnect(connId: string) {
     onBusyErr(null);
     onBusyMsg(
-      isEn()
-        ? "Browser opened for OAuth2 sign-in (waiting for 127.0.0.1 callback)..."
-        : "Открыт браузер для OAuth2 авторизации (ожидание 127.0.0.1 callback)...",
+      platform.caps.is_mobile
+        ? (isEn() ? "Browser opened for OAuth2 sign-in..." : "Открыт браузер для OAuth2 авторизации...")
+        : (isEn()
+            ? "Browser opened for OAuth2 sign-in (waiting for 127.0.0.1 callback)..."
+            : "Открыт браузер для OAuth2 авторизации (ожидание 127.0.0.1 callback)..."),
     );
     try {
       await api.startIntegrationOAuth(connId);
@@ -310,6 +312,7 @@
       );
       onSyncConfigChanged(await api.getSyncConfig());
       await store.reloadWorkspace();
+      store.notifyAndroidNativeState();
       await onRefreshVpsExtras();
     } catch (e) {
       onBusyMsg(null);
@@ -358,6 +361,7 @@
       );
       onSyncConfigChanged(await api.getSyncConfig());
       await store.reloadWorkspace();
+      store.notifyAndroidNativeState();
     } catch (e) {
       onBusyMsg(null);
       onBusyErr(`${isEn() ? "Snapshot download error" : "Ошибка скачивания слепка"}: ${e}`);
@@ -819,7 +823,7 @@
       {#if syncAccountMe?.username}
         <span>{isEn() ? "Account" : "Аккаунт"}: <b>@{syncAccountMe.username}</b> ({syncAccountMe.tenant_id}) · </span>
       {/if}
-      ID: <code>{syncCfg.device_id}</code> · {t("queue")}: <b>{syncCfg.pending_ops}</b> · seq: <b>{syncCfg.last_pulled_seq}</b>
+      ID: <code title={syncCfg.device_id}>{syncCfg.device_id.length > 14 ? `${syncCfg.device_id.slice(0, 8)}…${syncCfg.device_id.slice(-4)}` : syncCfg.device_id}</code> · {t("queue")}: <b>{syncCfg.pending_ops}</b> · seq: <b>{syncCfg.last_pulled_seq}</b>
     </div>
   {/if}
 
@@ -1124,10 +1128,12 @@
   {/if}
   <label class="field">
     <span>{isEn() ? "Option B · Official backup.csv:" : "Вариант B · Официальный файл backup.csv:"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl file-import-ctrl">
       <input type="text" style="flex:1" bind:value={csvImportPath} placeholder={isEn() ? "Choose backup.csv..." : "Выберите файл backup.csv..."} />
-      <button type="button" class="btn sm" onclick={() => void browseCsvFile()}>{isEn() ? "Browse..." : "Обзор..."}</button>
-      <button type="button" class="btn sm" onclick={() => void runImportCsv()}>{isEn() ? "Import CSV" : "Импорт CSV"}</button>
+      <div class="file-import-btns">
+        <button type="button" class="btn sm" onclick={() => void browseCsvFile()}>{isEn() ? "Browse..." : "Обзор..."}</button>
+        <button type="button" class="btn sm" onclick={() => void runImportCsv()}>{isEn() ? "Import CSV" : "Импорт CSV"}</button>
+      </div>
     </div>
   </label>
   <label class="st-check">
@@ -1136,10 +1142,12 @@
   </label>
   <label class="field">
     <span>{isEn() ? "Pomodoro / Focus history (.json array of sessions):" : "История Помодоро / фокуса (.json массив сессий):"}</span>
-    <div class="st-ctrl">
+    <div class="st-ctrl file-import-ctrl">
       <input type="text" style="flex:1" bind:value={focusJsonPath} placeholder={isEn() ? "Choose focus_history.json..." : "Выберите файл focus_history.json..."} />
-      <button type="button" class="btn sm" onclick={() => void browseFocusJsonFile()}>{isEn() ? "Browse..." : "Обзор..."}</button>
-      <button type="button" class="btn sm" onclick={() => void runImportFocusJson()}>{isEn() ? "Import focus" : "Импорт фокуса"}</button>
+      <div class="file-import-btns">
+        <button type="button" class="btn sm" onclick={() => void browseFocusJsonFile()}>{isEn() ? "Browse..." : "Обзор..."}</button>
+        <button type="button" class="btn sm" onclick={() => void runImportFocusJson()}>{isEn() ? "Import focus" : "Импорт фокуса"}</button>
+      </div>
     </div>
   </label>
 </div>
@@ -1174,10 +1182,14 @@
   <div class="card-title">{isEn() ? "Export & import TickLite settings (.json)" : "Экспорт и импорт настроек TickLite (.json)"}</div>
   <div class="st-note">
     {#if isEn()}
-      Save and transfer theme, date format, sidebar & detail sections, date presets, filters, templates, and window groups between devices.
+      {platform.caps.is_mobile
+        ? "Save and transfer theme, date format, sidebar & detail sections, date presets, filters, and templates between devices."
+        : "Save and transfer theme, date format, sidebar & detail sections, date presets, filters, templates, and window groups between devices."}
       By default Telegram, Sync, and MCP tokens are <b>excluded</b>.
     {:else}
-      Сохраняйте и переносите тему, формат дат, секции боковой панели и карточки, пресеты дат, фильтры, шаблоны и группы окон между ПК.
+      {platform.caps.is_mobile
+        ? "Сохраняйте и переносите тему, формат дат, секции боковой панели и карточки, пресеты дат, фильтры и шаблоны между устройствами."
+        : "Сохраняйте и переносите тему, формат дат, секции боковой панели и карточки, пресеты дат, фильтры, шаблоны и группы окон между ПК."}
       По умолчанию токены Telegram, Sync и MCP <b>не включаются</b>.
     {/if}
   </div>
@@ -1364,6 +1376,30 @@
     min-width: 0;
     flex: 1;
     color: var(--ink-primary);
+  }
+  .file-import-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  :global(html.is-mobile-ui) .file-import-ctrl {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: 100%;
+  }
+  :global(html.is-mobile-ui) .file-import-ctrl input {
+    width: 100%;
+    flex: none !important;
+  }
+  :global(html.is-mobile-ui) .file-import-btns {
+    display: flex;
+    width: 100%;
+  }
+  :global(html.is-mobile-ui) .file-import-btns .btn {
+    flex: 1;
+    justify-content: center;
   }
   .file-pick-btn {
     cursor: pointer;

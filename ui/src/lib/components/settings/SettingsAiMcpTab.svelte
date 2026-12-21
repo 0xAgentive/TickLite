@@ -230,7 +230,7 @@
     <label class="field">
       <span>{isEn() ? "Model (from list)" : "Модель (из списка)"}</span>
       <select
-        class="st-select"
+        class="st-select ai-model-select"
         value={store.appPrefs.ai.model_id}
         onchange={(e) => void updateAiPrefs({ model_id: (e.currentTarget as HTMLSelectElement).value })}
       >
@@ -307,7 +307,7 @@
   <div class="st-group">
     <div class="st-row">
       <div>
-        <div class="st-row-lbl">{isEn() ? "AI Shield (exclude_protected)" : "Защищённый контур (exclude_protected)"}</div>
+        <div class="st-row-lbl">{isEn() ? "AI Shield (Protected tasks)" : "Защищённый контур (AI Shield)"}</div>
         <div class="st-note">
           {isEn()
             ? "Hide and block edits for tasks, lists, and tags marked with AI Shield."
@@ -514,5 +514,12 @@
     overflow-x: auto;
     white-space: pre-wrap;
     word-break: break-all;
+  }
+  .ai-model-select {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

@@ -284,7 +284,7 @@
             {/each}
             <button class="clear-hist" onclick={clearHist}>{isEn() ? "Clear history" : "Очистить историю"}</button>
           {:else}
-            <div class="empty-hint">{isEn() ? "Type to run instant FTS5 search across tasks & notes" : "Введите запрос для мгновенного FTS5-поиска по 31 800+ записям"}</div>
+            <div class="empty-hint">{isEn() ? "Type to search across all tasks & notes" : "Введите запрос для мгновенного поиска по всем задачам и заметкам"}</div>
           {/if}
         {:else}
           {#if matchedFilters.length > 0}

@@ -11,9 +11,10 @@
     isFullscreen: boolean;
     onToggleFullscreen: () => void;
     onAttachFile: () => void;
+    onCollapse?: () => void;
   }
 
-  let { editorView, isFullscreen, onToggleFullscreen, onAttachFile }: Props = $props();
+  let { editorView, isFullscreen, onToggleFullscreen, onAttachFile, onCollapse }: Props = $props();
   let headingMenuOpen = $state(false);
 
   function wrapSelection(before: string, after = before, placeholder = isEn() ? "text" : "текст") {
@@ -144,6 +145,18 @@
   <span class="tb-sep"></span>
 
   <button class="tb-btn" onclick={onAttachFile} title={isEn() ? "Attach file" : "Прикрепить файл"}><Icon name="paperclip" size={14} /></button>
+  {#if onCollapse}
+    <span class="tb-sep"></span>
+    <button
+      type="button"
+      class="tb-btn"
+      onclick={onCollapse}
+      title={isEn() ? "Collapse formatting toolbar (all tabs)" : "Свернуть панель форматирования (во всех вкладках)"}
+      aria-label={isEn() ? "Collapse formatting toolbar" : "Свернуть панель форматирования"}
+    >
+      <Icon name="chevron-down" size={14} />
+    </button>
+  {/if}
 </div>
 
 <style>

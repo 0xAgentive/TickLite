@@ -445,6 +445,40 @@
 
   let expandedTags = $state<Record<string, boolean>>(loadExpandedTags());
 
+  let allSidebarSectionsCollapsed = $derived.by(() => {
+    const wgClosed = !platform.caps.window_groups || !windowGroupsExpanded;
+    const anyFolderOpen = folderGroupedLists.folderNames.some((f) => !collapsedFolders[f]);
+    const anyTagBranchOpen = Object.values(expandedTags).some(Boolean);
+    return !listsExpanded && !filtersExpanded && !tagsExpanded && wgClosed && !anyFolderOpen && !anyTagBranchOpen;
+  });
+
+  function toggleAllSidebarSections() {
+    const collapse = !allSidebarSectionsCollapsed;
+    listsExpanded = !collapse;
+    filtersExpanded = !collapse;
+    tagsExpanded = !collapse;
+    if (platform.caps.window_groups) {
+      windowGroupsExpanded = !collapse;
+    }
+    const nextFolders: Record<string, boolean> = {};
+    for (const f of folderGroupedLists.folderNames) {
+      nextFolders[f] = collapse;
+    }
+    collapsedFolders = nextFolders;
+    if (collapse) {
+      expandedTags = {};
+    } else {
+      const nextTags: Record<string, boolean> = {};
+      for (const tg of store.sidebar?.tags ?? []) {
+        if (tg.parent_uid) nextTags[tg.parent_uid] = true;
+      }
+      expandedTags = nextTags;
+    }
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ticklite_expanded_tags", JSON.stringify(expandedTags));
+    }
+  }
+
   function toggleTagExpand(uid: string, e: MouseEvent) {
     e.stopPropagation();
     const next = { ...expandedTags, [uid]: !expandedTags[uid] };
@@ -869,6 +903,16 @@
           <button
             type="button"
             class="mdr-btn"
+            class:active={allSidebarSectionsCollapsed}
+            onclick={toggleAllSidebarSections}
+            aria-label={allSidebarSectionsCollapsed ? (isEn() ? "Expand all sections" : "Развернуть все разделы") : (isEn() ? "Collapse all sections" : "Свернуть все разделы")}
+            title={allSidebarSectionsCollapsed ? (isEn() ? "Expand all sections" : "Развернуть все разделы") : (isEn() ? "Collapse all sections" : "Свернуть все разделы")}
+          >
+            <Icon name={allSidebarSectionsCollapsed ? "expand-all" : "collapse-all"} size={17} />
+          </button>
+          <button
+            type="button"
+            class="mdr-btn"
             onclick={() => {
               store.mobileDrawerOpen = false;
               store.commandPaletteOpen = true;
@@ -907,14 +951,26 @@
           </button>
         </div>
         {#if onToggleNav}
-          <button
-            type="button"
-            class="nav-collapse-btn"
-            onclick={onToggleNav}
-            title={isEn() ? "Collapse lists panel" : "Свернуть панель списков"}
-          >
-            <Icon name="chevrons-left" size={14} />
-          </button>
+          <div class="brand-desk-acts">
+            <button
+              type="button"
+              class="nav-collapse-btn"
+              class:active={allSidebarSectionsCollapsed}
+              onclick={toggleAllSidebarSections}
+              title={allSidebarSectionsCollapsed ? (isEn() ? "Expand all sections" : "Развернуть все разделы") : (isEn() ? "Collapse all sections" : "Свернуть все разделы")}
+              aria-label={allSidebarSectionsCollapsed ? (isEn() ? "Expand all sections" : "Развернуть все разделы") : (isEn() ? "Collapse all sections" : "Свернуть все разделы")}
+            >
+              <Icon name={allSidebarSectionsCollapsed ? "expand-all" : "collapse-all"} size={14} />
+            </button>
+            <button
+              type="button"
+              class="nav-collapse-btn"
+              onclick={onToggleNav}
+              title={isEn() ? "Collapse lists panel" : "Свернуть панель списков"}
+            >
+              <Icon name="chevrons-left" size={14} />
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -1655,6 +1711,16 @@
     display: grid;
     place-items: center;
     color: var(--ink-muted);
+  }
+  .nav-collapse-btn.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .brand-desk-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
   }
   .nav-collapse-btn:hover {
     background: var(--bg-interactive);

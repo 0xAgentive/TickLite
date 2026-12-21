@@ -104,7 +104,11 @@
   let activityList = $state.raw<ItemActivityDto[]>([]);
   let newCheckTitle = $state("");
   let newSubTitle = $state("");
-  let toolbarOpen = $state(true);
+  let toolbarOpen = $derived(store.appPrefs.editor_toolbar_open !== false);
+  function toggleToolbarGlobal() {
+    void store.saveAppPrefs({ editor_toolbar_open: !toolbarOpen });
+  }
+  let lightboxAtt = $state<{ attId: string; name: string; src: string | null; loading: boolean; zoomed: boolean } | null>(null);
   let isFullscreen = $state(false);
   let footerMenuOpen = $state(false);
   let prioMenuOpen = $state(false);
@@ -343,6 +347,7 @@
     const det = store.selectedDetail;
     if (!det || uploadingAtt) return;
     uploadingAtt = true;
+    store.showToast(isEn() ? "Uploading attachment…" : "Загрузка вложения…");
     try {
       const b64 = await fileToBase64(file);
       const updated = await api.attachClipboardImage(det.uid, file.name || `screenshot_${Date.now()}.png`, b64);
@@ -443,11 +448,19 @@
   }
 
   async function handleChecklistToggle(itemUid: string, chkId: string) {
+    const prevDone = store.selectedDetail?.checklist.find((c) => c.id === chkId)?.completed ?? false;
     store.markLocalMutation();
     const updated = await api.toggleChecklistItem(itemUid, chkId);
+    const nowDone = updated?.checklist.find((c) => c.id === chkId)?.completed ?? false;
+    if (!prevDone && nowDone) {
+      store.playDoneSound();
+    }
     store.selectedDetail = updated;
     store.invalidateCache();
-    await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+    await Promise.all([
+      store.refreshSidebar(),
+      standalone ? Promise.resolve() : store.loadView(store.currentView, false, true),
+    ]);
     store.scheduleAutoSync();
     if (
       updated &&
@@ -930,9 +943,26 @@
         activityList = [];
         contentDraft = nextBody;
         mountEditor(nextBody);
-      } else if (!dirtyFields.has("content") && view && !view.hasFocus) {
+      } else if (!dirtyFields.has("content")) {
         contentDraft = nextBody;
-        mountEditor(nextBody);
+        if (view) {
+          const curDoc = view.state.doc.toString();
+          if (curDoc !== nextBody) {
+            if (view.hasFocus) {
+              const sel = view.state.selection.main;
+              const maxPos = nextBody.length;
+              view.dispatch({
+                changes: { from: 0, to: curDoc.length, insert: nextBody },
+                selection: {
+                  anchor: Math.min(sel.anchor, maxPos),
+                  head: Math.min(sel.head, maxPos),
+                },
+              });
+            } else {
+              mountEditor(nextBody);
+            }
+          }
+        }
       }
       if (activityOpen) {
         api.listItemActivity(det.uid, 30).then((a) => (activityList = a)).catch(() => {});
@@ -1097,6 +1127,67 @@
     }
   }
 
+  async function openAttClick(att: { id: string; file_name: string | null; file_type: string }) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    if (isImageAttachment(att.file_type, att.file_name)) {
+      const thumb = previewUrls[att.id] ?? null;
+      lightboxAtt = { attId: att.id, name: att.file_name ?? att.id, src: thumb, loading: true, zoomed: false };
+      try {
+        const full = await api.readAttachmentDataUrl(det.uid, att.id);
+        if (lightboxAtt && lightboxAtt.attId === att.id) {
+          lightboxAtt = { ...lightboxAtt, src: full ?? thumb, loading: false };
+        }
+      } catch (e) {
+        if (lightboxAtt && lightboxAtt.attId === att.id) {
+          lightboxAtt = { ...lightboxAtt, loading: false };
+        }
+        store.showToast(`${e}`);
+      }
+      return;
+    }
+    await openAtt(att.id);
+  }
+
+  async function saveAttCopy(attId: string, e?: MouseEvent) {
+    e?.stopPropagation();
+    const det = store.selectedDetail;
+    if (!det) return;
+    try {
+      const savedPath = await api.saveAttachmentCopy(det.uid, attId);
+      if (savedPath) {
+        store.showToast(isEn() ? `Saved: ${savedPath}` : `Сохранено: ${savedPath}`);
+      }
+    } catch (err) {
+      store.showToast(isEn() ? `Save error: ${err}` : `Ошибка сохранения: ${err}`);
+    }
+  }
+
+  $effect(() => {
+    const unreg = store.registerBeforeSyncFlush(() => flushPendingSave());
+    const onVis = () => {
+      if (document.visibilityState === "hidden") void flushPendingSave();
+    };
+    const onHide = () => {
+      void flushPendingSave();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      unreg();
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", onHide);
+    };
+  });
+
+  $effect(() => {
+    if (!lightboxAtt) return;
+    return store.pushBackHandler(() => {
+      lightboxAtt = null;
+      return true;
+    });
+  });
+
   function snapshotDrafts(): DraftSnapshot {
     return {
       title: titleDraft,
@@ -1150,7 +1241,10 @@
       await api.upsertItem(payload);
       store.invalidateCache();
       if (!contentOnly) {
-        await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+        await Promise.all([
+          store.refreshSidebar(),
+          standalone ? Promise.resolve() : store.loadView(store.currentView, false, true),
+        ]);
       }
       store.scheduleAutoSync();
     } catch (err) {
@@ -1198,7 +1292,10 @@
       }
       store.invalidateCache();
       if (!contentOnly) {
-        await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+        await Promise.all([
+          store.refreshSidebar(),
+          standalone ? Promise.resolve() : store.loadView(store.currentView, false, true),
+        ]);
       }
       store.scheduleAutoSync();
     } catch (err) {
@@ -1242,7 +1339,10 @@
     store.markLocalMutation();
     store.selectedDetail = await api.addChecklistItem(det.uid, t);
     store.invalidateCache();
-    await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+    await Promise.all([
+      store.refreshSidebar(),
+      standalone ? Promise.resolve() : store.loadView(store.currentView, false, true),
+    ]);
     store.scheduleAutoSync();
   }
 
@@ -1264,8 +1364,17 @@
     }
     const picked = await openDialog({ multiple: false });
     if (typeof picked === "string" && picked) {
-      store.selectedDetail = await api.attachFileToItem(det.uid, picked);
-      store.showToast(isEn() ? "File attached" : "Файл прикреплён");
+      uploadingAtt = true;
+      store.showToast(isEn() ? "Uploading attachment…" : "Загрузка вложения…");
+      try {
+        store.selectedDetail = await api.attachFileToItem(det.uid, picked);
+        await store.refreshAfterMutation(det.uid);
+        store.showToast(isEn() ? "File attached" : "Файл прикреплён");
+      } catch (e) {
+        store.showToast(isEn() ? `Attachment error: ${e}` : `Ошибка прикрепления: ${e}`);
+      } finally {
+        uploadingAtt = false;
+      }
     }
   }
 
@@ -1322,6 +1431,11 @@
   onpointermove={onWindowPointerMove}
   onpointerup={onWindowPointerUp}
   onkeydown={(e) => {
+    if (e.key === "Escape" && lightboxAtt) {
+      e.preventDefault();
+      lightboxAtt = null;
+      return;
+    }
     if (e.key === "Escape" && compactOverlay && onCloseOverlay) {
       onCloseOverlay();
       return;
@@ -1622,19 +1736,6 @@
           title={isExpanded ? (isEn() ? "Show task list" : "Вернуть список задач") : (isEn() ? "Expand full width" : "Развернуть на всю ширину")}
         >
           <Icon name={isExpanded ? "minimize" : "maximize"} size={13} />
-        </button>
-      {/if}
-
-      {#if immediateParentUid()}
-        {@const parentUid = immediateParentUid()!}
-        <button
-          type="button"
-          class="hdr-btn hdr-parent-btn"
-          onclick={() => navigateToItem(parentUid)}
-          title={isEn() ? "Go to parent task (Alt+←)" : "К родительской задаче (Alt+←)"}
-        >
-          <Icon name="chevron-left" size={13} />
-          <span class="hdr-parent-lbl">{isEn() ? "Parent" : "Родитель"}</span>
         </button>
       {/if}
 
@@ -2240,7 +2341,11 @@
                 class="chk-mini"
                 class:checked={sub.status === "completed"}
                 onclick={async () => {
-                  await api.toggleComplete(sub.uid);
+                  const prevDone = sub.status === "completed";
+                  const res = await api.toggleComplete(sub.uid);
+                  if (!prevDone && res?.status === "completed") {
+                    store.playDoneSound();
+                  }
                   await store.refreshAfterMutation(det.uid);
                 }}
               >
@@ -2300,7 +2405,10 @@
                   store.markLocalMutation();
                   store.selectedDetail = await api.deleteChecklistItem(det.uid, chk.id);
                   store.invalidateCache();
-                  await Promise.all([store.refreshSidebar(), store.loadView(store.currentView, false, true)]);
+                  await Promise.all([
+                    store.refreshSidebar(),
+                    standalone ? Promise.resolve() : store.loadView(store.currentView, false, true),
+                  ]);
                   store.scheduleAutoSync();
                 }}
               >
@@ -2352,10 +2460,16 @@
           </button>
         </div>
       </div>
+      {#if uploadingAtt}
+        <div class="att-uploading-row" role="status" aria-live="polite">
+          <span class="att-spinner" aria-hidden="true"></span>
+          <span>{isEn() ? "Uploading and compressing attachment…" : "Загрузка и сжатие вложения…"}</span>
+        </div>
+      {/if}
       {#if det.attachments.length > 0}
         {#each det.attachments as att (att.id)}
           <div class="att-item">
-            <button type="button" class="att-main-btn" onclick={() => openAtt(att.id)} title={isEn() ? "Open attachment (or download from VPS)" : "Открыть вложение (или загрузить с VPS)"}>
+            <button type="button" class="att-main-btn" onclick={() => void openAttClick(att)} title={isImageAttachment(att.file_type, att.file_name) ? (isEn() ? "Preview image" : "Открыть просмотр изображения") : (isEn() ? "Open attachment (or download from VPS)" : "Открыть вложение (или загрузить с VPS)")}>
               {#if previewUrls[att.id]}
                 <img class="att-thumb" src={previewUrls[att.id]} alt={att.file_name ?? att.id} />
               {:else}
@@ -2371,6 +2485,15 @@
               </span>
               <button
                 type="button"
+                class="att-save-btn"
+                onclick={(e) => void saveAttCopy(att.id, e)}
+                title={isEn() ? "Save attachment" : "Сохранить вложение"}
+                aria-label={isEn() ? "Save attachment" : "Сохранить вложение"}
+              >
+                <Icon name="download" size={12} />
+              </button>
+              <button
+                type="button"
                 class="att-del-btn"
                 onclick={(e) => void removeAttachmentItem(att.id, e)}
                 title={isEn() ? "Delete attachment" : "Удалить вложение"}
@@ -2383,23 +2506,25 @@
       {/if}
     </div>
 
-    <div class="activity-box">
-      <button class="sub-toggle" onclick={toggleActivity}>
-        <Icon name={activityOpen ? "chevron-down" : "chevron-right"} size={12} />
-        <span>{t("activityLog")}{#if activityOpen} ({activityList.length}){/if}</span>
-      </button>
-      {#if activityOpen}
-        <div class="act-list">
-          {#each activityList as act (act.id)}
-            <div class="act-row tabular">
-              <span class="act-kind">{act.action}</span>
-              {#if act.detail}<span class="act-det truncate">{act.detail}</span>{/if}
-              <span class="act-tm">{formatDateTimeByPrefs(act.created_at, false, store.appPrefs.date_time, true)}</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
+    {#if store.appPrefs.show_activity_log !== false}
+      <div class="activity-box">
+        <button class="sub-toggle" onclick={toggleActivity}>
+          <Icon name={activityOpen ? "chevron-down" : "chevron-right"} size={12} />
+          <span>{t("activityLog")}{#if activityOpen} ({activityList.length}){/if}</span>
+        </button>
+        {#if activityOpen}
+          <div class="act-list">
+            {#each activityList as act (act.id)}
+              <div class="act-row tabular">
+                <span class="act-kind">{act.action}</span>
+                {#if act.detail}<span class="act-det truncate">{act.detail}</span>{/if}
+                <span class="act-tm">{formatDateTimeByPrefs(act.created_at, false, store.appPrefs.date_time, true)}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     </div>
 
@@ -2411,6 +2536,7 @@
             {isFullscreen}
             onToggleFullscreen={() => (isFullscreen = !isFullscreen)}
             onAttachFile={attachFile}
+            onCollapse={toggleToolbarGlobal}
           />
         </div>
       {/if}
@@ -2439,8 +2565,8 @@
           <button
             class="ft-btn"
             class:active={toolbarOpen}
-            onclick={() => (toolbarOpen = !toolbarOpen)}
-            title={isEn() ? "Text formatting toolbar" : "Панель форматирования текста"}
+            onclick={toggleToolbarGlobal}
+            title={isEn() ? "Text formatting toolbar (all tabs)" : "Панель форматирования текста (во всех вкладках)"}
           >
             <u>A</u>
           </button>
@@ -2514,6 +2640,77 @@
       currentTags={store.selectedDetail.tags}
       onClose={() => (metaPicker = null)}
     />
+  {/if}
+
+  {#if lightboxAtt}
+    <div
+      class="lb-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={lightboxAtt.name}
+      tabindex="-1"
+      onclick={() => (lightboxAtt = null)}
+      onkeydown={(e) => e.key === "Escape" && (lightboxAtt = null)}
+    >
+      <div class="lb-toolbar" role="presentation" onclick={(e) => e.stopPropagation()}>
+        <span class="lb-title truncate">{lightboxAtt.name}</span>
+        <div class="lb-actions">
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => {
+              if (lightboxAtt) lightboxAtt = { ...lightboxAtt, zoomed: !lightboxAtt.zoomed };
+            }}
+            title={lightboxAtt.zoomed ? (isEn() ? "Fit to screen" : "По размеру окна") : (isEn() ? "Zoom in" : "Увеличить")}
+          >
+            <Icon name={lightboxAtt.zoomed ? "minimize" : "maximize"} size={14} />
+          </button>
+          {#if platform.caps.is_desktop}
+            <button
+              type="button"
+              class="lb-btn"
+              onclick={() => lightboxAtt && void openAtt(lightboxAtt.attId)}
+              title={isEn() ? "Open in external app" : "Открыть во внешней программе"}
+            >
+              <Icon name="external-link" size={14} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => lightboxAtt && void saveAttCopy(lightboxAtt.attId)}
+            title={isEn() ? "Save / Download" : "Сохранить / Скачать"}
+          >
+            <Icon name="download" size={14} />
+          </button>
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => (lightboxAtt = null)}
+            title={isEn() ? "Close (Esc)" : "Закрыть (Esc)"}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+      </div>
+      <div class="lb-stage" role="presentation" onclick={(e) => e.stopPropagation()}>
+        {#if lightboxAtt.src}
+          <button
+            type="button"
+            class="lb-img-btn"
+            onclick={() => {
+              if (lightboxAtt) lightboxAtt = { ...lightboxAtt, zoomed: !lightboxAtt.zoomed };
+            }}
+          >
+            <img class="lb-img" class:zoomed={lightboxAtt.zoomed} src={lightboxAtt.src} alt={lightboxAtt.name} />
+          </button>
+        {:else if lightboxAtt.loading}
+          <div class="lb-loading"><span class="att-spinner"></span> {isEn() ? "Loading image…" : "Загрузка изображения…"}</div>
+        {:else}
+          <div class="lb-loading">{isEn() ? "Preview unavailable" : "Предпросмотр недоступен"}</div>
+        {/if}
+      </div>
+    </div>
   {/if}
 </section>
 
@@ -3158,14 +3355,21 @@
   .pb-crumb {
     display: inline-flex;
     align-items: center;
-    max-width: 240px;
+    max-width: 100%;
+    min-width: 0;
     padding: 2px 7px;
     border-radius: 6px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     color: var(--ink-secondary);
     font-size: 11.5px;
+    text-align: left;
     transition: border-color 0.14s, color 0.14s, background 0.14s;
+  }
+  .pb-crumb .truncate {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
   }
   .pb-crumb:hover {
     border-color: var(--accent-border);
@@ -4116,5 +4320,127 @@
       padding-top: var(--mobile-safe-top, env(safe-area-inset-top, 0px));
       padding-bottom: var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px));
     }
+  }
+  .att-uploading-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+  .att-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.22);
+    border-top-color: var(--accent-text);
+    animation: att-spin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+  @keyframes att-spin {
+    to { transform: rotate(360deg); }
+  }
+  .att-save-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    border: 1px solid transparent;
+  }
+  .att-save-btn:hover {
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
+    border-color: var(--border-default);
+  }
+  .lb-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    background: rgba(4, 4, 8, 0.92);
+    backdrop-filter: blur(8px);
+    display: flex;
+    flex-direction: column;
+    padding: calc(12px + var(--mobile-safe-top, env(safe-area-inset-top, 0px))) 14px calc(14px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+  .lb-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    margin-bottom: 10px;
+    min-width: 0;
+  }
+  .lb-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    min-width: 0;
+  }
+  .lb-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .lb-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-secondary);
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+  }
+  .lb-btn:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .lb-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .lb-img-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: zoom-in;
+  }
+  .lb-img {
+    max-width: 100%;
+    max-height: calc(100vh - 110px);
+    object-fit: contain;
+    border-radius: 8px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.7);
+  }
+  .lb-img.zoomed {
+    max-width: none;
+    max-height: none;
+    width: auto;
+    height: auto;
+    cursor: zoom-out;
+  }
+  .lb-loading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--ink-secondary);
+    font-size: 13px;
   }
 </style>

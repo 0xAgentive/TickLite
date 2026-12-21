@@ -236,6 +236,16 @@
   }
 
   let todayStamp = $derived(Number(store.todayKey.replace(/-/g, "")));
+
+  $effect(() => {
+    if (!active) return;
+    const tStamp = todayStamp;
+    if (!Number.isFinite(tStamp) || tStamp <= 0) return;
+    const sample = store.habits[0]?.last_7_days;
+    if (sample && sample.length > 0 && sample[sample.length - 1].stamp !== tStamp) {
+      void store.refreshHabits();
+    }
+  });
 </script>
 
 <section class="habits-shell">
@@ -316,7 +326,11 @@
                     style="border-color: {hCol}; {h.checked_today ? `background: ${hCol};` : ''}"
                     onclick={async (e) => {
                       e.stopPropagation();
+                      const wasDone = h.checked_today;
                       store.habits = await api.toggleHabitToday(h.uid);
+                      if (!wasDone) {
+                        store.playDoneSound();
+                      }
                       await store.notifyMutated({ sync: true, invalidate: true, habits: true });
                     }}
                     title={isEn() ? "Check in today" : "Отметить сегодня"}
@@ -337,6 +351,7 @@
                       <button
                         class="day-col"
                         class:done={day.done}
+                        class:today={day.stamp === todayStamp}
                         style={day.done ? `--hcolor: ${hCol}` : ""}
                         onclick={() => void toggleDay(h.uid, day.stamp)}
                         title="{day.date}: {day.done ? (isEn() ? 'Completed' : 'Выполнено') : (isEn() ? 'Check in' : 'Отметить')}"
@@ -378,6 +393,22 @@
           </div>
         </div>
         <div class="hd-actions">
+          <button
+            type="button"
+            class="hd-btn today-chk-btn"
+            class:done={h.checked_today}
+            onclick={async () => {
+              const wasDone = h.checked_today;
+              store.habits = await api.toggleHabitToday(h.uid);
+              if (!wasDone) store.playDoneSound();
+              await store.notifyMutated({ sync: true, invalidate: true, habits: true });
+              await loadMonthDetail();
+            }}
+            title={isEn() ? "Check in today" : "Отметить сегодня"}
+          >
+            <Icon name={h.checked_today ? "check" : "plus"} size={13} />
+            <span>{t("today")}</span>
+          </button>
           <button type="button" class="hd-btn" onclick={() => openEditModal(h)} title={isEn() ? "Edit habit" : "Редактировать привычку"}>
             <Icon name="edit" size={14} />
           </button>
@@ -705,10 +736,32 @@
     background: var(--bg-void);
     color: var(--ink-secondary);
   }
+  .day-col.today .dw {
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+  .day-col.today .dd {
+    border: 1.5px solid var(--accent-border);
+    color: var(--accent-text);
+    font-weight: 700;
+  }
   .day-col.done .dd {
     background: var(--hcolor, var(--accent));
+    border-color: var(--hcolor, var(--accent));
     color: #fff;
     font-weight: 700;
+  }
+  .today-chk-btn {
+    width: auto !important;
+    padding: 0 9px;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .today-chk-btn.done {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
   }
   .habits-detail {
     width: 410px;
@@ -885,6 +938,7 @@
   }
   :global(html.is-mobile-ui) .habits-left {
     border-right: none;
+    padding-bottom: calc(88px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   :global(html.is-mobile-ui) .add-habit-btn {
     background: var(--btn-primary-bg);
