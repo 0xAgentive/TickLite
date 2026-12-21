@@ -757,6 +757,8 @@ export interface AiPrefsDto {
   preferred_window_group_id: string | null;
   custom_system_prompt?: string;
   remote_relay_enabled?: boolean;
+  show_reasoning?: boolean;
+  history_limit?: number;
 }
 
 export interface AiModelDto {
@@ -886,6 +888,10 @@ export interface AiRunRecordDto {
   created_at: string;
   rolled_back_at: string | null;
   diff?: AiDiffPreviewDto | null;
+  scope?: string;
+  scope_id?: string | null;
+  changeset?: AiChangeSetDto | null;
+  est_input_tokens?: number;
 }
 
 export interface AiApplyResultDto {
@@ -1350,6 +1356,8 @@ export function defaultAppPrefs(): AppPrefsDto {
       preferred_window_group_id: null,
       custom_system_prompt: "",
       remote_relay_enabled: true,
+      show_reasoning: true,
+      history_limit: 20,
     },
     obsidian: {
       vault_dir: "",
@@ -1658,6 +1666,8 @@ let previewFiltersCache: CustomFilterDto[] = [
     kind: "task",
   },
 ];
+
+let previewAiRunsCache: AiRunRecordDto[] = [];
 
 let previewIntegrationsCache: IntegrationConnectionDto[] = [
   {
@@ -3107,7 +3117,7 @@ export const api = {
           },
         ],
       };
-      return {
+      const respObj: AiProposalResponseDto = {
         run_id: runId || `ai_prev_${Date.now()}`,
         provider: previewPrefsCache.ai.provider_kind,
         model_id: overrideModel || previewPrefsCache.ai.model_id,
@@ -3140,6 +3150,30 @@ export const api = {
         raw_output: JSON.stringify(changeset, null, 2),
         est_input_tokens: 312,
       };
+      const maxKeep = Math.min(200, Math.max(5, previewPrefsCache.ai.history_limit ?? 20));
+      previewAiRunsCache = [
+        {
+          id: respObj.run_id,
+          provider: respObj.provider,
+          model_id: respObj.model_id,
+          session_id: respObj.session_id,
+          prompt,
+          summary: respObj.diff.summary,
+          status: "proposed",
+          ops_applied: 0,
+          ops_blocked: 0,
+          can_rollback: false,
+          created_at: new Date().toISOString(),
+          rolled_back_at: null,
+          diff: respObj.diff,
+          scope,
+          scope_id: scopeId,
+          changeset: respObj.changeset,
+          est_input_tokens: respObj.est_input_tokens,
+        },
+        ...previewAiRunsCache.filter((r) => r.id !== respObj.run_id),
+      ].slice(0, maxKeep);
+      return respObj;
     }
     return invoke("ai_propose_changes", {
       scope,
@@ -3160,8 +3194,14 @@ export const api = {
     changeset: AiChangeSetDto,
   ): Promise<AiApplyResultDto> {
     if (!isTauriRuntime()) {
+      const rid = runId ?? `ai_prev_${Date.now()}`;
+      previewAiRunsCache = previewAiRunsCache.map((r) =>
+        r.id === rid
+          ? { ...r, status: "applied", ops_applied: changeset.ops.length, can_rollback: true }
+          : r,
+      );
       return {
-        run_id: runId ?? `ai_prev_${Date.now()}`,
+        run_id: rid,
         status: "applied",
         applied_count: changeset.ops.length,
         blocked_count: 0,
@@ -3180,6 +3220,9 @@ export const api = {
   },
   async aiRollbackRun(runId: string): Promise<AiApplyResultDto> {
     if (!isTauriRuntime()) {
+      previewAiRunsCache = previewAiRunsCache.map((r) =>
+        r.id === runId ? { ...r, status: "rolled_back", can_rollback: false, rolled_back_at: new Date().toISOString() } : r,
+      );
       return {
         run_id: runId,
         status: "rolled_back",
@@ -3191,9 +3234,22 @@ export const api = {
     }
     return invoke("ai_rollback_run", { runId });
   },
-  async aiListRuns(limit = 30): Promise<AiRunRecordDto[]> {
-    if (!isTauriRuntime()) return [];
-    return invoke("ai_list_runs", { limit });
+  async aiListRuns(limit?: number): Promise<AiRunRecordDto[]> {
+    if (!isTauriRuntime()) {
+      const lim = limit ?? (previewPrefsCache.ai.history_limit ?? 20);
+      return previewAiRunsCache.slice(0, lim);
+    }
+    return invoke("ai_list_runs", { limit: limit ?? null });
+  },
+  async aiDismissRun(runId: string): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      const before = previewAiRunsCache.length;
+      previewAiRunsCache = previewAiRunsCache.filter(
+        (r) => !(r.id === runId && (r.status === "proposed" || r.status === "failed" || r.status === "blocked")),
+      );
+      return previewAiRunsCache.length < before;
+    }
+    return invoke("ai_dismiss_run", { runId });
   },
   async aiCancelRun(runId: string): Promise<boolean> {
     if (!isTauriRuntime()) return true;

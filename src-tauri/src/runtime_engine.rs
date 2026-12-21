@@ -542,7 +542,7 @@ fn resolve_desktop_device_name() -> String {
 fn spawn_remote_ai_worker(app: AppHandle) {
     let busy = Arc::new(AtomicBool::new(false));
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
         let mut cached_provider = String::new();
         let mut cached_models_json = "[]".to_string();
         let mut last_discovery: Option<Instant> = None;
@@ -797,7 +797,8 @@ async fn execute_remote_ai_job(
     let tok_fwd = token.clone();
     let jid_fwd = job_id.clone();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(450));
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        let mut idle_ticks: u32 = 0;
         loop {
             tick.tick().await;
             let batch: Vec<String> = q_fwd
@@ -805,6 +806,15 @@ async fn execute_remote_ai_job(
                 .ok()
                 .map(|mut q| q.drain(..).collect())
                 .unwrap_or_default();
+            if batch.is_empty() {
+                idle_ticks = idle_ticks.saturating_add(1);
+                // Only send empty cancel-check every ~2s (4th tick) to avoid VPS spam.
+                if idle_ticks % 4 != 0 && !done_fwd.load(Ordering::SeqCst) {
+                    continue;
+                }
+            } else {
+                idle_ticks = 0;
+            }
             let msg = if !batch.is_empty() {
                 batch.join(" ")
             } else {
@@ -836,7 +846,7 @@ async fn execute_remote_ai_job(
 
     app.unlisten(listener_id);
     prog_done.store(true, Ordering::SeqCst);
-    let _ = fwd_handle.await;
+    fwd_handle.abort();
 
     if cancelled_flag.load(Ordering::SeqCst) {
         return;

@@ -714,6 +714,7 @@ async fn run_agy_cli_streaming(
         let mut discovered_sid: Option<String> = session_cl;
         let mut best_json_text: Option<String> = None;
         let mut agy_result_error: Option<String> = None;
+        let mut last_generic_event: String = String::new();
 
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
@@ -759,22 +760,60 @@ async fn run_agy_cli_streaming(
                     {
                         agy_result_error = Some(err_str.to_string());
                     }
-                    if let Some(delta) = val
+                    let extracted_delta = val
                         .pointer("/step_update/text_delta")
+                        .or_else(|| val.pointer("/step_update/thought_delta"))
+                        .or_else(|| val.pointer("/step_update/thought"))
+                        .or_else(|| val.pointer("/step_update/thinking"))
+                        .or_else(|| val.pointer("/step_update/content"))
+                        .or_else(|| val.pointer("/step_update/message"))
+                        .or_else(|| val.pointer("/step_update/status"))
+                        .or_else(|| val.get("thought_delta"))
+                        .or_else(|| val.get("thought"))
+                        .or_else(|| val.get("thinking"))
                         .or_else(|| val.get("delta"))
                         .or_else(|| val.get("text"))
                         .or_else(|| val.get("message"))
                         .and_then(|v| v.as_str())
-                    {
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(delta) = extracted_delta {
+                        last_generic_event.clear();
                         emit_progress(&app_cl, &run_id_cl, delta, "delta");
-                    } else if let Some(evt_t) = val
-                        .get("event")
-                        .or_else(|| val.get("type"))
-                        .and_then(|v| v.as_str())
-                    {
-                        emit_progress(&app_cl, &run_id_cl, evt_t, "event");
+                    } else {
+                        let step_type = val
+                            .pointer("/step_update/step_type")
+                            .or_else(|| val.pointer("/step_update/type"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let evt_t = val
+                            .get("event")
+                            .or_else(|| val.get("type"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let friendly = match step_type.or(evt_t) {
+                            Some("init") => Some("Подготовка модели..."),
+                            Some("thinking") | Some("reasoning") => Some("Модель рассуждает..."),
+                            Some("tool_call") | Some("tool") => Some("Анализ данных..."),
+                            Some("response") | Some("assistant_message") => {
+                                Some("Формирование ответа...")
+                            }
+                            Some("step_update") => Some("Модель анализирует задачи..."),
+                            Some("result") | Some("done") => Some("Финализация ответа..."),
+                            Some(other) => Some(other),
+                            None => None,
+                        };
+                        if let Some(label) = friendly {
+                            if label != last_generic_event {
+                                last_generic_event = label.to_string();
+                                emit_progress(&app_cl, &run_id_cl, label, "event");
+                            }
+                        }
                     }
                 } else {
+                    last_generic_event.clear();
                     emit_progress(&app_cl, &run_id_cl, trimmed, "stdout");
                 }
             }

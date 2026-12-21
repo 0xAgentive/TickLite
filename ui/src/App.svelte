@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { api, isTauriRuntime, type FocusSnapshot } from "./lib/api";
   import { initDiagHandlers, reportUiMounted } from "./lib/diag";
-  import { t } from "./lib/i18n.svelte";
+  import { isEn, t } from "./lib/i18n.svelte";
   import { playPomoSound } from "./lib/sound";
   import { store } from "./lib/store.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
@@ -508,6 +508,7 @@
     let unlistenWg: (() => void) | null = null;
     let unlistenLock: (() => void) | null = null;
     let unlistenOpenPanel: (() => void) | null = null;
+    let unlistenAiReady: (() => void) | null = null;
     let itemsDebounce: ReturnType<typeof setTimeout> | undefined;
     let pendingPrefs = false;
     let pendingItems = false;
@@ -627,13 +628,27 @@
           if (p.panel === "ai") {
             store.openAiPanel(p.scope ?? "all", p.scopeId ?? null, p.label ?? "");
           } else if (p.panel === "settings") {
-            if (p.section) store.settingsSection = p.section as typeof store.settingsSection;
+            if (p.section) {
+              store.settingsSection = p.section as typeof store.settingsSection;
+              store.settingsDirectOpen = true;
+            }
             store.settingsModalOpen = true;
           } else if (p.panel === "statistics") {
             store.activeTab = "statistics";
           }
         }).then((fn) => {
           unlistenOpenPanel = fn;
+        });
+        listen<{ run_id?: string; summary?: string }>("ai:proposal_ready", () => {
+          if (!store.aiPanelOpen) {
+            store.showToast(
+              isEn()
+                ? "AI response ready — saved to History"
+                : "Ответ AI готов и сохранён в Истории",
+            );
+          }
+        }).then((fn) => {
+          unlistenAiReady = fn;
         });
       }
       // Quick-Doze-safe sync when mobile/desktop app returns to foreground or goes background
@@ -650,6 +665,7 @@
       unlistenWg?.();
       unlistenLock?.();
       unlistenOpenPanel?.();
+      unlistenAiReady?.();
       window.visualViewport?.removeEventListener("resize", syncImeState);
       document.removeEventListener("focusin", onVvFocus);
       document.removeEventListener("focusout", onVvFocus);

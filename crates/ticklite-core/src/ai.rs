@@ -2103,20 +2103,22 @@ fn apply_changeset_inner(
 
     let snap_json = serde_json::to_string(&snap)?;
     let diff_json = serde_json::to_string(&diff)?;
+    let changeset_json = serde_json::to_string(changeset)?;
     let status = if applied_count > 0 {
         "applied"
     } else {
         "blocked"
     };
     db.conn.execute(
-        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, diff_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, diff_json, changeset_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            ops_applied = excluded.ops_applied,
            ops_blocked = excluded.ops_blocked,
            summary = excluded.summary,
-           diff_json = excluded.diff_json",
+           diff_json = excluded.diff_json,
+           changeset_json = COALESCE(excluded.changeset_json, agent_runs.changeset_json)",
         params![
             run_uid,
             provider,
@@ -2128,7 +2130,8 @@ fn apply_changeset_inner(
             applied_count as i64,
             diff.blocked_count as i64,
             now,
-            diff_json
+            diff_json,
+            changeset_json
         ],
     )?;
     if applied_count > 0 {
@@ -2138,6 +2141,11 @@ fn apply_changeset_inner(
             params![run_uid, snap_json],
         )?;
     }
+    let keep_limit = db
+        .get_app_prefs()
+        .map(|p| p.ai.history_limit)
+        .unwrap_or(20);
+    let _ = prune_agent_runs(db, keep_limit);
 
     Ok(AiApplyResultDto {
         run_id: run_uid,
@@ -2349,14 +2357,109 @@ fn rollback_agent_run_inner(
     })
 }
 
+pub fn prune_agent_runs(db: &Database, max_keep: usize) -> Result<usize> {
+    let keep = max_keep.clamp(5, 200) as i64;
+    let deleted = db.conn.execute(
+        "DELETE FROM agent_runs
+         WHERE id NOT IN (
+           SELECT id FROM agent_runs
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?1
+         )",
+        [keep],
+    )?;
+    if deleted > 0 {
+        db.conn.execute(
+            "DELETE FROM agent_run_snapshots WHERE run_id NOT IN (SELECT id FROM agent_runs)",
+            [],
+        )?;
+    }
+    Ok(deleted)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_proposed_agent_run(
+    db: &Database,
+    run_id: &str,
+    provider: &str,
+    model_id: &str,
+    session_id: Option<&str>,
+    scope: &str,
+    scope_id: Option<&str>,
+    prompt: &str,
+    changeset: &AiChangeSetDto,
+    diff: &AiDiffPreviewDto,
+    est_input_tokens: usize,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let changeset_json = serde_json::to_string(changeset)?;
+    let diff_json = serde_json::to_string(diff)?;
+    let scope_norm = if scope.trim().is_empty() { "all" } else { scope.trim() };
+    db.conn.execute(
+        "INSERT INTO agent_runs(
+            id, provider, model_id, session_id, prompt, summary, status,
+            ops_applied, ops_blocked, created_at, diff_json,
+            scope, scope_id, changeset_json, est_input_tokens
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'proposed', 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            provider = excluded.provider,
+            model_id = excluded.model_id,
+            session_id = excluded.session_id,
+            prompt = excluded.prompt,
+            summary = excluded.summary,
+            ops_blocked = excluded.ops_blocked,
+            diff_json = excluded.diff_json,
+            scope = excluded.scope,
+            scope_id = excluded.scope_id,
+            changeset_json = excluded.changeset_json,
+            est_input_tokens = excluded.est_input_tokens",
+        params![
+            run_id,
+            provider,
+            model_id,
+            session_id,
+            prompt,
+            changeset.summary,
+            diff.blocked_count as i64,
+            now,
+            diff_json,
+            scope_norm,
+            scope_id,
+            changeset_json,
+            est_input_tokens as i64
+        ],
+    )?;
+    let keep_limit = db
+        .get_app_prefs()
+        .map(|p| p.ai.history_limit)
+        .unwrap_or(20);
+    let _ = prune_agent_runs(db, keep_limit);
+    Ok(())
+}
+
+pub fn dismiss_agent_run(db: &Database, run_id: &str) -> Result<bool> {
+    let deleted = db.conn.execute(
+        "DELETE FROM agent_runs WHERE id = ?1 AND status IN ('proposed', 'failed', 'blocked')",
+        [run_id],
+    )?;
+    if deleted > 0 {
+        let _ = db
+            .conn
+            .execute("DELETE FROM agent_run_snapshots WHERE run_id = ?1", [run_id]);
+    }
+    Ok(deleted > 0)
+}
+
 pub fn list_agent_runs(db: &Database, limit: usize) -> Result<Vec<AiRunRecordDto>> {
     let mut stmt = db.conn.prepare(
         "SELECT r.id, r.provider, r.model_id, r.session_id, r.prompt, r.summary,
                 r.status, r.ops_applied, r.ops_blocked,
                 EXISTS(SELECT 1 FROM agent_run_snapshots s WHERE s.run_id = r.id) AS has_snap,
-                r.created_at, r.rolled_back_at, r.diff_json
+                r.created_at, r.rolled_back_at, r.diff_json,
+                COALESCE(r.scope, 'all'), r.scope_id, r.changeset_json, COALESCE(r.est_input_tokens, 0)
          FROM agent_runs r
-         ORDER BY r.created_at DESC
+         ORDER BY r.created_at DESC, r.rowid DESC
          LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit.clamp(1, 200) as i64], |r| {
@@ -2366,6 +2469,10 @@ pub fn list_agent_runs(db: &Database, limit: usize) -> Result<Vec<AiRunRecordDto
         let diff = diff_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<AiDiffPreviewDto>(s).ok());
+        let changeset_raw: Option<String> = r.get(15)?;
+        let changeset = changeset_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AiChangeSetDto>(s).ok());
         Ok(AiRunRecordDto {
             id: r.get(0)?,
             provider: r.get(1)?,
@@ -2380,6 +2487,10 @@ pub fn list_agent_runs(db: &Database, limit: usize) -> Result<Vec<AiRunRecordDto
             created_at: r.get(10)?,
             rolled_back_at: r.get(11)?,
             diff,
+            scope: r.get(13)?,
+            scope_id: r.get(14)?,
+            changeset,
+            est_input_tokens: r.get::<_, i64>(16)?.max(0) as usize,
         })
     })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -2396,9 +2507,15 @@ pub fn record_failed_agent_run(
     let now = Utc::now().to_rfc3339();
     db.conn.execute(
         "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at)
-         VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'failed', 0, 0, ?6)",
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'failed', 0, 0, ?6)
+         ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, status = 'failed'",
         params![run_id, provider, model_id, prompt, error_summary, now],
     )?;
+    let keep_limit = db
+        .get_app_prefs()
+        .map(|p| p.ai.history_limit)
+        .unwrap_or(20);
+    let _ = prune_agent_runs(db, keep_limit);
     Ok(())
 }
 
@@ -3033,5 +3150,83 @@ mod tests {
         assert_eq!(h_rb.total_checkins, 0);
         assert_eq!(db.load_focus_config().unwrap().pomo_minutes, orig_focus.pomo_minutes);
         assert_eq!(db.get_item_detail("br-ok").unwrap().unwrap().due_at.as_deref(), Some("2026-12-20T10:00:00+00:00"));
+    }
+
+    #[test]
+    fn test_proposed_agent_run_persists_reopens_transitions_and_prunes() {
+        let mut db = Database::open_in_memory("test_ai_hist").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let inbox = db.default_inbox_uid().unwrap();
+
+        let mut prefs = db.get_app_prefs().unwrap();
+        prefs.ai.history_limit = 5;
+        db.save_app_prefs(&prefs).unwrap();
+
+        // Seed 6 proposed runs so pruning enforces history_limit=5.
+        for i in 0..6 {
+            let cs = AiChangeSetDto {
+                summary: format!("Proposal {i}"),
+                ops: vec![AiProposalOpDto {
+                    op: "create_task".into(),
+                    title: Some(format!("Task from AI {i}")),
+                    list_uid: Some(inbox.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let diff = preview_changeset(&db, &cs).unwrap();
+            record_proposed_agent_run(
+                &db,
+                &format!("run_{i}"),
+                "desktop_relay",
+                "gemini-4-neon-high",
+                Some("sid-1"),
+                "today",
+                None,
+                &format!("Prompt {i}"),
+                &cs,
+                &diff,
+                1234 + i,
+            )
+            .unwrap();
+        }
+
+        let runs = list_agent_runs(&db, 20).unwrap();
+        assert_eq!(runs.len(), 5, "history_limit=5 should prune oldest run_0");
+        assert_eq!(runs[0].id, "run_5");
+        assert_eq!(runs[0].status, "proposed");
+        assert_eq!(runs[0].scope, "today");
+        assert_eq!(runs[0].est_input_tokens, 1239);
+        assert!(runs[0].changeset.is_some());
+        assert!(runs.iter().all(|r| r.id != "run_0"));
+
+        // Apply run_5 -> transitions in-place to applied, preserving scope & est_input_tokens.
+        let cs5 = runs[0].changeset.clone().unwrap();
+        let applied = apply_changeset(
+            &mut db,
+            Some("run_5"),
+            "desktop_relay",
+            "gemini-4-neon-high",
+            Some("sid-1"),
+            "Prompt 5",
+            &cs5,
+        )
+        .unwrap();
+        assert_eq!(applied.run_id, "run_5");
+        assert_eq!(applied.status, "applied");
+
+        let runs_after = list_agent_runs(&db, 20).unwrap();
+        let r5 = runs_after.iter().find(|r| r.id == "run_5").unwrap();
+        assert_eq!(r5.status, "applied");
+        assert_eq!(r5.scope, "today");
+        assert_eq!(r5.est_input_tokens, 1239);
+        assert!(r5.can_rollback);
+
+        // Dismissing applied run must fail-safe (delete nothing); dismissing proposed run works.
+        assert!(!dismiss_agent_run(&db, "run_5").unwrap());
+        assert!(dismiss_agent_run(&db, "run_4").unwrap());
+        let runs_final = list_agent_runs(&db, 20).unwrap();
+        assert_eq!(runs_final.len(), 4);
+        assert!(runs_final.iter().all(|r| r.id != "run_4"));
     }
 }

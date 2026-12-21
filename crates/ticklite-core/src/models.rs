@@ -1071,6 +1071,10 @@ fn default_ai_effort() -> String {
     "medium".into()
 }
 
+fn default_ai_history_limit() -> usize {
+    20
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiPrefsDto {
@@ -1094,6 +1098,10 @@ pub struct AiPrefsDto {
     pub custom_system_prompt: String,
     #[serde(default = "default_true")]
     pub remote_relay_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_reasoning: bool,
+    #[serde(default = "default_ai_history_limit")]
+    pub history_limit: usize,
 }
 
 impl Default for AiPrefsDto {
@@ -1112,6 +1120,8 @@ impl Default for AiPrefsDto {
             preferred_window_group_id: None,
             custom_system_prompt: String::new(),
             remote_relay_enabled: true,
+            show_reasoning: true,
+            history_limit: default_ai_history_limit(),
         }
     }
 }
@@ -1752,7 +1762,7 @@ pub struct AiRunRecordDto {
     pub session_id: Option<String>,
     pub prompt: String,
     pub summary: String,
-    pub status: String, // "proposed" | "applied" | "rolled_back" | "failed"
+    pub status: String, // "proposed" | "applied" | "rolled_back" | "failed" | "blocked"
     pub ops_applied: usize,
     pub ops_blocked: usize,
     pub can_rollback: bool,
@@ -1760,6 +1770,14 @@ pub struct AiRunRecordDto {
     pub rolled_back_at: Option<String>,
     #[serde(default)]
     pub diff: Option<AiDiffPreviewDto>,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    pub changeset: Option<AiChangeSetDto>,
+    #[serde(default)]
+    pub est_input_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

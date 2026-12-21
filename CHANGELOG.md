@@ -3,6 +3,18 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Added
+- **Native Android Camera QR Scanner (`BL-077`):** integrated ZXing (`zxing-android-embedded:4.3.0`) with optional `CAMERA` permission and JS bridge `scanQrCode()` → `window.__tickliteOnQrScanned`, plus camera scan button in Mobile `OnboardingWizard` Step 1 and `Settings → Integrations`, and mobile "Show QR for another device" when already paired.
+- **Persistent AI Proposal History & Configurable Limit (`BL-078`):** `agent_runs` now stores `proposed` runs (`scope`, `scope_id`, `changeset_json`, `diff_json`, `est_input_tokens`) and emits `ai:proposal_ready` across both remote relay and local execution. History tab splits into **Pending** (`Open & Apply`, `Delete`) and **Processed** (`Reuse`, `Rollback`, `Delete`) with configurable retention (`history_limit`, `5..200`, default `20`).
+- **Reasoning Toggle & Expanded Prompt Editor (`BL-079`):** added `show_reasoning` preference (Settings AI tab + inline AI panel toggle), live elapsed timer during generation, and doubled prompt editor height (`rows="5"`, `min-height: 120px`, Expand to `220px`, `Clear`).
+
+### Fixed
+- **Settings Gear Blocked Behind Mobile AI Panel (`BL-079`):** raised `SettingsSyncModal` backdrop `z-index` from `70` to `95` (above mobile `AiAgentPanel` `80`, below `OnboardingWizard` `110`).
+- **AI Relay Latency & Readable Progress (`BL-078`):** tightened desktop relay claim poll (`3s → 1.5s`) and mobile poll (`1.2s → 0.7s`), stopped empty `450ms` progress POST spam (cancel-check every ~2s + `abort()` on completion), removed the `< 60` progress-line cap, improved `agy` `stream-json` `step_update` parsing, and deduplicated consecutive generic event spam.
+- **Windows Release Packaging & Live Data Note:** added `-SkipCli` and stderr redirection safety to release packaging; verified updated `ticklite.exe` v0.2.1 with non-destructive data-dir migration to `app.ticklite.client`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

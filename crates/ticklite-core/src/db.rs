@@ -937,6 +937,22 @@ impl Database {
             self.conn
                 .execute("ALTER TABLE agent_runs ADD COLUMN diff_json TEXT", [])?;
         }
+        if !self.has_column("agent_runs", "scope")? {
+            self.conn
+                .execute("ALTER TABLE agent_runs ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'", [])?;
+        }
+        if !self.has_column("agent_runs", "scope_id")? {
+            self.conn
+                .execute("ALTER TABLE agent_runs ADD COLUMN scope_id TEXT", [])?;
+        }
+        if !self.has_column("agent_runs", "changeset_json")? {
+            self.conn
+                .execute("ALTER TABLE agent_runs ADD COLUMN changeset_json TEXT", [])?;
+        }
+        if !self.has_column("agent_runs", "est_input_tokens")? {
+            self.conn
+                .execute("ALTER TABLE agent_runs ADD COLUMN est_input_tokens INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         if !self.has_column("lists", "icon")? {
             self.conn.execute("ALTER TABLE lists ADD COLUMN icon TEXT", [])?;
         }

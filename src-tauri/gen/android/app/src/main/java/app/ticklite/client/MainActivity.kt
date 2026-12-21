@@ -30,6 +30,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -47,6 +49,23 @@ class MainActivity : TauriActivity() {
     scheduleReminderWorker()
     NativeDbExecutor.submit(applicationContext) {
       ReminderScheduler.scheduleNextAlarm(applicationContext)
+    }
+  }
+
+  private val scanQrLauncher = registerForActivityResult(ScanContract()) { result ->
+    val contents = result.contents?.trim()
+    if (!contents.isNullOrEmpty()) {
+      dispatchScannedQr(contents)
+    }
+  }
+
+  private fun dispatchScannedQr(raw: String) {
+    val quoted = JSONObject.quote(raw)
+    handler.post {
+      findWebView(window.decorView)?.evaluateJavascript(
+        "(function(){ try { var s=$quoted; if(typeof window.__tickliteOnQrScanned==='function'){ window.__tickliteOnQrScanned(s); return 'ok'; } if(typeof window.__tickliteReceivePair==='function'){ window.__tickliteReceivePair(s); return 'pair'; } } catch(_e){} return 'none'; })();",
+        null
+      )
     }
   }
 
@@ -71,6 +90,25 @@ class MainActivity : TauriActivity() {
         TodayWidgetProvider.refreshAllSync(appCtx)
         FocusWidgetProvider.refreshAllSync(appCtx)
       }
+    }
+
+    @JavascriptInterface
+    fun scanQrCode(): Boolean {
+      handler.post {
+        try {
+          val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("TickLite QR")
+            setBeepEnabled(false)
+            setBarcodeImageEnabled(false)
+            setOrientationLocked(false)
+          }
+          scanQrLauncher.launch(opts)
+        } catch (e: Throwable) {
+          ReminderScheduler.logDiag(applicationContext, "warn", "qr_scan_launch_err", e.message ?: "error")
+        }
+      }
+      return true
     }
 
     @JavascriptInterface

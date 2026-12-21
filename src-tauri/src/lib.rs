@@ -7,8 +7,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use ticklite_core::{
     ai::{
         apply_changeset, build_agent_prompt, build_changeset_json_schema, build_context_payload,
-        estimate_tokens, list_agent_runs, preview_changeset, record_failed_agent_run,
-        rollback_agent_run,
+        dismiss_agent_run, estimate_tokens, list_agent_runs, preview_changeset,
+        record_failed_agent_run, record_proposed_agent_run, rollback_agent_run,
     },
     db::{HabitMonthDetailDto, HabitViewDto, SaveIntegrationInput, SyncConfigDto, UpsertItemInput},
     integrations::{
@@ -4002,6 +4002,8 @@ async fn ai_propose_changes(
             Some(ai_prefs.custom_system_prompt.clone())
         };
         let fallback_str = serde_json::to_string(&ctx_val).ok();
+        let scope_saved = scope.clone();
+        let scope_id_saved = scope_id.clone();
         let req = CreateRemoteAiJobReq {
             job_id: Some(run_id.clone()),
             requester_device_id: dev_id,
@@ -4041,11 +4043,11 @@ async fn ai_propose_changes(
                 }
                 return Err(msg);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             let Ok(job) = get_remote_ai_job(&sync_ep, &sync_tok, &run_id).await else {
                 continue;
             };
-            if job.progress_lines.len() > seen_count && job.progress_lines.len() < 60 {
+            if job.progress_lines.len() > seen_count {
                 for line in &job.progress_lines[seen_count..] {
                     let _ = app.emit(
                         "ai:progress",
@@ -4082,9 +4084,32 @@ async fn ai_propose_changes(
                     resp.run_id = run_id;
                     let diff = {
                         let db = state.db.lock().map_err(|e| e.to_string())?;
-                        preview_changeset(&db, &resp.changeset).map_err(|e| e.to_string())?
+                        let d = preview_changeset(&db, &resp.changeset).map_err(|e| e.to_string())?;
+                        let _ = record_proposed_agent_run(
+                            &db,
+                            &resp.run_id,
+                            &resp.provider,
+                            &resp.model_id,
+                            resp.session_id.as_deref(),
+                            &scope_saved,
+                            scope_id_saved.as_deref(),
+                            &prompt,
+                            &resp.changeset,
+                            &d,
+                            resp.est_input_tokens,
+                        );
+                        d
                     };
                     resp.diff = diff;
+                    let _ = app.emit(
+                        "ai:proposal_ready",
+                        serde_json::json!({
+                            "run_id": resp.run_id,
+                            "summary": resp.changeset.summary,
+                            "ops_count": resp.changeset.ops.len(),
+                            "scope": scope_saved,
+                        }),
+                    );
                     return Ok(resp);
                 }
                 "failed" => {
@@ -4125,8 +4150,31 @@ async fn ai_propose_changes(
         Ok((raw_output, next_sid, changeset)) => {
             let diff = {
                 let db = state.db.lock().map_err(|e| e.to_string())?;
-                preview_changeset(&db, &changeset).map_err(|e| e.to_string())?
+                let d = preview_changeset(&db, &changeset).map_err(|e| e.to_string())?;
+                let _ = record_proposed_agent_run(
+                    &db,
+                    &run_id,
+                    &ai_prefs.provider_kind,
+                    &ai_prefs.model_id,
+                    next_sid.as_deref(),
+                    &scope,
+                    scope_id.as_deref(),
+                    &prompt,
+                    &changeset,
+                    &d,
+                    est_input_tokens,
+                );
+                d
             };
+            let _ = app.emit(
+                "ai:proposal_ready",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "summary": changeset.summary,
+                    "ops_count": changeset.ops.len(),
+                    "scope": scope,
+                }),
+            );
             Ok(AiProposalResponseDto {
                 run_id,
                 provider: ai_prefs.provider_kind,
@@ -4199,7 +4247,18 @@ fn ai_rollback_run(
 #[tauri::command]
 fn ai_list_runs(state: State<'_, SharedState>, limit: Option<usize>) -> Result<Vec<AiRunRecordDto>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    list_agent_runs(&db, limit.unwrap_or(40)).map_err(|e| e.to_string())
+    let default_lim = db
+        .get_app_prefs()
+        .map(|p| p.ai.history_limit)
+        .unwrap_or(20)
+        .clamp(5, 200);
+    list_agent_runs(&db, limit.unwrap_or(default_lim)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ai_dismiss_run(state: State<'_, SharedState>, run_id: String) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    dismiss_agent_run(&db, &run_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4553,6 +4612,7 @@ pub fn run() {
             ai_apply_proposal,
             ai_rollback_run,
             ai_list_runs,
+            ai_dismiss_run,
             ai_cancel_run,
             ai_launch_tui
         ])

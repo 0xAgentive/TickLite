@@ -484,7 +484,10 @@
       wasModalOpen = true;
       busyMsg = null;
       busyErr = null;
-      if (platform.caps.is_mobile && sec === lastClosedSection) {
+      if (store.settingsDirectOpen) {
+        store.settingsDirectOpen = false;
+        mobileOverviewActive = false;
+      } else if (platform.caps.is_mobile && sec === lastClosedSection) {
         mobileOverviewActive = true;
       } else {
         mobileOverviewActive = false;
@@ -1010,7 +1013,7 @@
     background: rgba(4, 4, 8, 0.72);
     display: grid;
     place-items: center;
-    z-index: 70;
+    z-index: 95;
   }
   .settings-shell {
     width: 880px;

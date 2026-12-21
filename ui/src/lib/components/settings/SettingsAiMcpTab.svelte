@@ -320,6 +320,42 @@
         onchange={(e) => void updateAiPrefs({ exclude_protected: (e.currentTarget as HTMLInputElement).checked })}
       />
     </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Show reasoning & progress log" : "Показывать рассуждения и лог прогресса"}</div>
+        <div class="st-note">
+          {isEn()
+            ? "Display live model steps and reasoning text inside the AI Assistant."
+            : "Отображать шаги выполнения и блок рассуждений внутри AI-ассистента."}
+        </div>
+      </div>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.ai.show_reasoning !== false}
+        onchange={(e) => void updateAiPrefs({ show_reasoning: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Recent AI requests kept in History" : "Лимит истории AI-запросов"}</div>
+        <div class="st-note">
+          {isEn()
+            ? "Maximum number of pending and processed proposals saved locally (5–200)."
+            : "Сколько последних неотработанных и отработанных запросов хранить локально (5–200)."}
+        </div>
+      </div>
+      <input
+        type="number"
+        min="5"
+        max="200"
+        style="width:76px;text-align:center;"
+        value={store.appPrefs.ai.history_limit ?? 20}
+        onchange={(e) => {
+          const v = Math.min(200, Math.max(5, Number((e.currentTarget as HTMLInputElement).value) || 20));
+          void updateAiPrefs({ history_limit: v });
+        }}
+      />
+    </div>
     {#if platform.caps.local_cli_ai}
       <div class="st-row">
         <div>

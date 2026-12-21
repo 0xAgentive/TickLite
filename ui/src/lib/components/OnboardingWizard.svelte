@@ -27,6 +27,7 @@
     isQuickBallRunning?: () => boolean;
     openNotificationChannelSettings?: () => void;
     getAndroidPermissionsStatus?: () => string;
+    scanQrCode?: () => boolean;
   }
 
   const TOTAL_STEPS = 5;
@@ -46,6 +47,7 @@
   let pairDraft = $state("");
   let qrSvg = $state("");
   let qrUri = $state("");
+  let showMobileQr = $state(false);
 
   // Desktop Step 2: Migration & Data Import
   let detectedDbPath = $state("");
@@ -150,6 +152,52 @@
       document.removeEventListener("visibilitychange", onVis);
     };
   });
+
+  // Listen for native Android camera QR scan result while wizard is open
+  $effect(() => {
+    if (!store.onboardingOpen) return;
+    const w = window as unknown as { __tickliteOnQrScanned?: (raw: string) => void };
+    const prev = w.__tickliteOnQrScanned;
+    w.__tickliteOnQrScanned = (raw: string) => {
+      const clean = (raw || "").trim();
+      if (!clean) return;
+      pairDraft = clean;
+      syncAuthTab = "qr";
+      void applyPairCode();
+    };
+    return () => {
+      if (prev) w.__tickliteOnQrScanned = prev;
+      else delete w.__tickliteOnQrScanned;
+    };
+  });
+
+  function launchNativeQrScanner() {
+    syncErr = null;
+    const br = getBridge();
+    if (typeof br?.scanQrCode === "function") {
+      br.scanQrCode();
+      return;
+    }
+    syncErr = isEn()
+      ? "Camera QR scanner is available in the Android APK. Paste the pairing URI below."
+      : "Сканер QR камерой доступен в Android APK. Вставьте URI привязки ниже.";
+  }
+
+  async function toggleMobileShareQr() {
+    if (showMobileQr && qrSvg) {
+      showMobileQr = false;
+      return;
+    }
+    syncErr = null;
+    try {
+      const uri = await api.getSyncPairingUri();
+      qrUri = uri;
+      qrSvg = renderQrSvg(uri, 2);
+      showMobileQr = true;
+    } catch (e) {
+      syncErr = String(e);
+    }
+  }
 
   // Back/Escape handler registered via store.pushBackHandler
   $effect(() => {
@@ -804,14 +852,36 @@
                   </div>
                 {/if}
               {:else}
-                <form class="wiz-form" onsubmit={applyPairCode}>
-                  <input type="text" class="wiz-input" bind:value={pairDraft} placeholder="ticklite://pair?e=...&t=..." />
+                <div class="wiz-form">
                   <div class="wiz-btn-row">
-                    <button type="submit" class="wiz-btn primary" disabled={syncBusy || !pairDraft.trim()}>
-                      {syncBusy ? "..." : (isEn() ? "Pair & Pull Database" : "Привязать и загрузить базу")}
+                    <button type="button" class="wiz-btn primary" disabled={syncBusy} onclick={launchNativeQrScanner}>
+                      <Icon name="camera" size={14} />
+                      <span>{isEn() ? "Scan QR with camera" : "Сканировать QR камерой"}</span>
                     </button>
+                    {#if store.syncConfigured}
+                      <button type="button" class="wiz-btn" onclick={() => void toggleMobileShareQr()}>
+                        {showMobileQr
+                          ? (isEn() ? "Hide QR" : "Скрыть QR")
+                          : (isEn() ? "Show QR for another device" : "Показать QR для другого устройства")}
+                      </button>
+                    {/if}
                   </div>
-                </form>
+                  {#if showMobileQr && qrSvg}
+                    <div class="wiz-qr-wrap">
+                      <div class="wiz-qr-box">{@html qrSvg}</div>
+                      <div class="wiz-muted">{isEn() ? "Scan this code from your other device" : "Отсканируйте этот код на другом устройстве"}</div>
+                    </div>
+                  {/if}
+                  <form class="wiz-form" onsubmit={applyPairCode}>
+                    <div class="wiz-muted">{isEn() ? "Or paste the pairing URI manually:" : "Или вставьте URI привязки вручную:"}</div>
+                    <input type="text" class="wiz-input" bind:value={pairDraft} placeholder="ticklite://pair?e=...&t=..." />
+                    <div class="wiz-btn-row">
+                      <button type="submit" class="wiz-btn" disabled={syncBusy || !pairDraft.trim()}>
+                        {syncBusy ? "..." : (isEn() ? "Pair & Pull Database" : "Привязать и загрузить базу")}
+                      </button>
+                    </div>
+                  </form>
+                </div>
               {/if}
             {:else if syncAuthTab === "token"}
               <form class="wiz-form" onsubmit={saveAndTestSync}>

@@ -58,6 +58,7 @@ export class AppStore {
   todayKey = $state(localIsoDate());
   commandPaletteOpen = $state(false);
   settingsModalOpen = $state(false);
+  settingsDirectOpen = $state(false);
   settingsSection = $state<
     | "modules"
     | "smart_list"
@@ -609,6 +610,7 @@ export class AppStore {
                   : "Не сохранён Bearer-токен устройства — введите токен или привяжите по QR",
             );
             this.settingsSection = "integrations";
+            this.settingsDirectOpen = true;
             this.settingsModalOpen = true;
           }
           return false;

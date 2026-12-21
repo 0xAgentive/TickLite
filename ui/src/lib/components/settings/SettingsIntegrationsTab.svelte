@@ -19,6 +19,7 @@
 
   interface TickLiteAndroidBridge {
     shareTextContent?: (title: string, text: string) => void;
+    scanQrCode?: () => boolean;
   }
 
   interface Props {
@@ -246,6 +247,34 @@
     onSyncEndpointChange(fresh.endpoint_url || "");
     await onRefreshVpsExtras();
     onBusyMsg(t("pairingSuccess"));
+  }
+
+  $effect(() => {
+    if (!pairInputOpen) return;
+    const w = window as unknown as { __tickliteOnQrScanned?: (raw: string) => void };
+    const prev = w.__tickliteOnQrScanned;
+    w.__tickliteOnQrScanned = (raw: string) => {
+      const clean = (raw || "").trim();
+      if (!clean) return;
+      pairInputDraft = clean;
+      void submitPairingCode();
+    };
+    return () => {
+      if (prev) w.__tickliteOnQrScanned = prev;
+      else delete w.__tickliteOnQrScanned;
+    };
+  });
+
+  function launchCameraQrFromSettings() {
+    pairErr = null;
+    const br = (window as unknown as { TickLiteAndroid?: TickLiteAndroidBridge }).TickLiteAndroid;
+    if (typeof br?.scanQrCode === "function") {
+      br.scanQrCode();
+      return;
+    }
+    pairErr = isEn()
+      ? "Camera QR scanner is available in the Android APK."
+      : "Сканер QR камерой доступен в Android APK.";
   }
 
   async function loginSyncAccountNow(e?: Event) {
@@ -872,10 +901,10 @@
       <button type="button" class="btn" onclick={() => { pairInputOpen = !pairInputOpen; qrOpen = false; }}>
         {t("pairViaQr")}
       </button>
+      <button type="button" class="btn" onclick={() => void toggleQrPairing()}>
+        {qrOpen ? t("hideQrPairing") : t("showQrPairing")}
+      </button>
       {#if platform.caps.is_desktop}
-        <button type="button" class="btn" onclick={() => void toggleQrPairing()}>
-          {qrOpen ? t("hideQrPairing") : t("showQrPairing")}
-        </button>
         <button type="button" class="btn" onclick={() => void pushSnapshot()}>{t("pushSnapshot")}</button>
       {/if}
       <button type="button" class="btn" onclick={() => void pullSnapshot()}>{t("pullSnapshot")}</button>
@@ -940,6 +969,13 @@
   {/if}
   {#if pairInputOpen}
     <form class="pair-input-box" onsubmit={submitPairingCode}>
+      {#if platform.caps.is_mobile}
+        <div class="btn-row">
+          <button type="button" class="btn primary" onclick={launchCameraQrFromSettings}>
+            {isEn() ? "Scan QR with camera" : "Сканировать QR камерой"}
+          </button>
+        </div>
+      {/if}
       <input
         type="text"
         bind:value={pairInputDraft}

@@ -24,6 +24,9 @@
   let { overlayMode = false }: Props = $props();
 
   let tab = $state<"assist" | "audit">("assist");
+  let historyBucket = $state<"pending" | "processed">("pending");
+  let composerExpanded = $state(false);
+  let elapsedSec = $state(0);
   let promptText = $state("");
   let selectedScope = $state("all");
   let selectedModel = $state(store.appPrefs.ai.model_id || "gemini-4-neon-high");
@@ -50,6 +53,11 @@
   let expandedAuditRuns = $state<Record<string, boolean>>({});
   let applying = $state(false);
   let runsHistory = $state<AiRunRecordDto[]>([]);
+  let showReasoning = $derived(store.appPrefs.ai.show_reasoning !== false);
+  let pendingRuns = $derived(runsHistory.filter((r) => r.status === "proposed"));
+  let processedRuns = $derived(runsHistory.filter((r) => r.status !== "proposed"));
+  let visibleRuns = $derived(historyBucket === "pending" ? pendingRuns : processedRuns);
+  let restoredScopeSkip: string | null = null;
 
   let providerLabels = $derived<Record<string, string>>({
     agy_cli: "AGY CLI",
@@ -1020,10 +1028,28 @@
     }
   });
 
+  // Live elapsed timer while generation is running
+  $effect(() => {
+    if (!running) {
+      elapsedSec = 0;
+      return;
+    }
+    elapsedSec = 0;
+    const id = setInterval(() => {
+      elapsedSec += 1;
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
   // Clear stale proposal & errors whenever active context changes (so old task plans never linger!)
   let lastCtxSig = "";
   $effect(() => {
     const sig = `${selectedScope}:${effectiveScopeId ?? ""}`;
+    if (restoredScopeSkip !== null && selectedScope === restoredScopeSkip) {
+      restoredScopeSkip = null;
+      lastCtxSig = sig;
+      return;
+    }
     if (lastCtxSig && sig !== lastCtxSig && !running) {
       proposal = null;
       lastProposalRef = null;
@@ -1039,12 +1065,19 @@
   onMount(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
+    let unlistenReady: (() => void) | undefined;
     void listen<{ run_id: string; line: string; kind: string }>("ai:progress", (e) => {
       if (!activeRunId || e.payload.run_id === activeRunId) {
         progressLog = [...progressLog.slice(-40), e.payload.line];
       }
     }).then((fn) => (unlisten = fn));
-    return () => unlisten?.();
+    void listen<{ run_id?: string }>("ai:proposal_ready", () => {
+      void loadAuditRuns();
+    }).then((fn) => (unlistenReady = fn));
+    return () => {
+      unlisten?.();
+      unlistenReady?.();
+    };
   });
 
   async function checkRemoteWorker() {
@@ -1087,9 +1120,73 @@
 
   async function loadAuditRuns() {
     try {
-      runsHistory = await api.aiListRuns(30);
+      const lim = Math.min(200, Math.max(5, store.appPrefs.ai.history_limit ?? 20));
+      runsHistory = await api.aiListRuns(lim);
     } catch {
       runsHistory = [];
+    }
+  }
+
+  function reopenProposedRun(run: AiRunRecordDto) {
+    if (!run.changeset) {
+      store.showToast(
+        isEn() ? "Proposal payload unavailable" : "Контекст этого запроса недоступен",
+      );
+      return;
+    }
+    const diff = run.diff ?? {
+      summary: run.summary || run.prompt,
+      reasoning: run.changeset.reasoning ?? null,
+      advisory_markdown: run.changeset.advisory_markdown ?? null,
+      insights: run.changeset.insights ?? [],
+      follow_ups: run.changeset.follow_ups ?? [],
+      ops: [],
+      allowed_count: 0,
+      blocked_count: 0,
+    };
+    const targetScope = run.scope || "all";
+    restoredScopeSkip = targetScope === selectedScope ? null : targetScope;
+    selectedScope = targetScope;
+    promptText = run.prompt;
+    errorMsg = null;
+    refineOpen = false;
+    refineDraft = "";
+    proposal = {
+      run_id: run.id,
+      provider: run.provider,
+      model_id: run.model_id,
+      session_id: run.session_id,
+      changeset: run.changeset,
+      diff,
+      raw_output: "",
+      est_input_tokens: run.est_input_tokens ?? 0,
+    };
+    lastProposalRef = {
+      summary: diff.summary || run.prompt.slice(0, 120),
+      opsSummary: diff.ops
+        .slice(0, 8)
+        .map((o) => `${o.op}(${o.target_title})`)
+        .join(", "),
+    };
+    const initSel: Record<number, boolean> = {};
+    const initExpand: Record<number, boolean> = {};
+    for (const op of diff.ops) {
+      if (op.allowed) initSel[op.index] = true;
+      if ((op.detail_lines?.length ?? 0) > 0) initExpand[op.index] = true;
+    }
+    selectedOps = initSel;
+    expandedDiffDetails = initExpand;
+    activeRunId = run.id;
+    tab = "assist";
+  }
+
+  async function dismissHistoryRun(runId: string) {
+    try {
+      await api.aiDismissRun(runId);
+      await loadAuditRuns();
+      store.showToast(isEn() ? "Removed from History" : "Удалено из Истории");
+    } catch (e) {
+      store.showToast(`${isEn() ? "Delete failed" : "Ошибка удаления"}: ${e}`);
     }
   }
 
@@ -1147,6 +1244,7 @@
       selectedOps = initSel;
       expandedDiffDetails = initExpand;
       activeRunId = res.run_id;
+      await loadAuditRuns();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
       await loadAuditRuns();
@@ -1294,6 +1392,7 @@
           class="ai-icon-btn"
           onclick={() => {
             store.settingsSection = "mcp";
+            store.settingsDirectOpen = true;
             store.settingsModalOpen = true;
           }}
           title={isEn() ? "AI settings & system prompt" : "Настройки ИИ и системного промпта"}
@@ -1309,7 +1408,15 @@
     <div class="ai-subbar">
       <div class="ai-seg">
         <button type="button" class:active={tab === "assist"} onclick={() => (tab = "assist")}>{t("assistantTab")}</button>
-        <button type="button" class:active={tab === "audit"} onclick={() => { tab = "audit"; void loadAuditRuns(); }}>
+        <button
+          type="button"
+          class:active={tab === "audit"}
+          onclick={async () => {
+            tab = "audit";
+            await loadAuditRuns();
+            historyBucket = pendingRuns.length > 0 ? "pending" : "processed";
+          }}
+        >
           {t("historyTab")} ({runsHistory.length})
         </button>
       </div>
@@ -1320,6 +1427,7 @@
             class="sys-pill"
             onclick={() => {
               store.settingsSection = "mcp";
+              store.settingsDirectOpen = true;
               store.settingsModalOpen = true;
             }}
             title={isEn() ? "Custom system prompt active (click to edit)" : "Активен ваш системный промпт (нажмите для редактирования)"}
@@ -1403,6 +1511,7 @@
               class="warn-cfg-btn"
               onclick={() => {
                 store.settingsSection = "mcp";
+                store.settingsDirectOpen = true;
                 store.settingsModalOpen = true;
               }}
             >
@@ -1417,6 +1526,7 @@
               class="warn-cfg-btn"
               onclick={() => {
                 store.settingsSection = "mcp";
+                store.settingsDirectOpen = true;
                 store.settingsModalOpen = true;
               }}
             >
@@ -1429,12 +1539,32 @@
           <div class="ai-error">{errorMsg}</div>
         {/if}
 
-        {#if progressLog.length > 0 && running}
-          <div class="ai-progress">
-            {#each progressLog as ln}
-              <div class="prog-line">{ln}</div>
-            {/each}
+        {#if running}
+          <div class="ai-live-bar">
+            <span class="ai-live-dot"></span>
+            <span class="ai-live-txt truncate">
+              {progressLog.length > 0
+                ? progressLog[progressLog.length - 1]
+                : (isEn() ? "Thinking..." : "Выполнение...")}
+            </span>
+            <span class="ai-live-tm tabular">{elapsedSec}{isEn() ? "s" : "с"}</span>
+            <button
+              type="button"
+              class="ai-reason-toggle"
+              onclick={() => void persistAiPatch({ show_reasoning: !showReasoning })}
+            >
+              {showReasoning
+                ? (isEn() ? "Hide steps" : "Скрыть ход")
+                : (isEn() ? "Show steps" : "Показать ход")}
+            </button>
           </div>
+          {#if progressLog.length > 0 && showReasoning}
+            <div class="ai-progress">
+              {#each progressLog as ln}
+                <div class="prog-line">{ln}</div>
+              {/each}
+            </div>
+          {/if}
         {/if}
 
         {#if proposal}
@@ -1451,7 +1581,20 @@
             </div>
             <div class="diff-summary">{proposal.diff.summary}</div>
             {#if proposal.diff.reasoning}
-              <div class="diff-reason">{proposal.diff.reasoning}</div>
+              <div class="diff-reason-wrap">
+                <button
+                  type="button"
+                  class="ai-reason-toggle"
+                  onclick={() => void persistAiPatch({ show_reasoning: !showReasoning })}
+                >
+                  {showReasoning
+                    ? (isEn() ? "Hide reasoning" : "Скрыть рассуждения")
+                    : (isEn() ? "Show reasoning" : "Показать рассуждения")}
+                </button>
+                {#if showReasoning}
+                  <div class="diff-reason">{proposal.diff.reasoning}</div>
+                {/if}
+              </div>
             {/if}
 
             {#if hasAdvisory}
@@ -1647,9 +1790,38 @@
           {/if}
         </div>
 
+        <div class="ai-composer-bar">
+          <span class="ai-composer-lbl">{isEn() ? "Prompt" : "Запрос к AI"}</span>
+          <div class="ai-composer-tools">
+            {#if promptText}
+              <button
+                type="button"
+                class="ai-tool-btn"
+                onclick={() => (promptText = "")}
+                title={isEn() ? "Clear prompt" : "Очистить поле"}
+              >
+                {isEn() ? "Clear" : "Очистить"}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="ai-tool-btn"
+              onclick={() => (composerExpanded = !composerExpanded)}
+              title={composerExpanded
+                ? (isEn() ? "Collapse editor" : "Свернуть поле")
+                : (isEn() ? "Expand editor" : "Развернуть поле")}
+            >
+              {composerExpanded
+                ? (isEn() ? "Collapse" : "Свернуть")
+                : (isEn() ? "Expand" : "Развернуть")}
+            </button>
+          </div>
+        </div>
+
         <textarea
           class="ai-prompt"
-          rows="3"
+          class:expanded={composerExpanded}
+          rows={composerExpanded ? 9 : 5}
           bind:value={promptText}
           placeholder={platform.caps.is_desktop
             ? (isEn() ? "Ask the assistant (Ctrl+Enter) — edits go to Diff first..." : "Поручение для ассистента (Ctrl+Enter) — изменения сначала попадут в Diff...")
@@ -1674,18 +1846,52 @@
       </footer>
     {:else}
       <div class="ai-scroll">
-        {#if runsHistory.length === 0}
-          <div class="ai-empty">{isEn() ? "No AI runs yet" : "Запусков AI-ассистента пока не было"}</div>
+        <div class="hist-seg">
+          <button
+            type="button"
+            class:active={historyBucket === "pending"}
+            onclick={() => (historyBucket = "pending")}
+          >
+            {isEn() ? `Pending (${pendingRuns.length})` : `Неотработанные (${pendingRuns.length})`}
+          </button>
+          <button
+            type="button"
+            class:active={historyBucket === "processed"}
+            onclick={() => (historyBucket = "processed")}
+          >
+            {isEn() ? `Processed (${processedRuns.length})` : `Отработанные (${processedRuns.length})`}
+          </button>
+        </div>
+
+        {#if visibleRuns.length === 0}
+          <div class="ai-empty">
+            {historyBucket === "pending"
+              ? (isEn() ? "No pending proposals" : "Неотработанных запросов нет")
+              : (isEn() ? "No processed runs yet" : "Отработанных запросов пока не было")}
+          </div>
         {:else}
           <div class="audit-list">
-            {#each runsHistory as run (run.id)}
+            {#each visibleRuns as run (run.id)}
               <div class="audit-row">
                 <div class="audit-top">
-                  <span class="audit-status st-{run.status}">{run.status}</span>
+                  <span class="audit-status st-{run.status}">
+                    {run.status === "proposed"
+                      ? (isEn() ? "PENDING" : "ЖДЁТ")
+                      : run.status === "applied"
+                        ? (isEn() ? "APPLIED" : "ПРИМЕНЁН")
+                        : run.status === "rolled_back"
+                          ? (isEn() ? "UNDONE" : "ОТКАЧЕН")
+                          : run.status === "failed"
+                            ? (isEn() ? "FAILED" : "ОШИБКА")
+                            : run.status}
+                  </span>
                   <span class="audit-model">{run.model_id}</span>
                   <span class="audit-tm tabular">{new Date(run.created_at).toLocaleString(isEn() ? "en-US" : "ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
                 </div>
                 <div class="audit-sum">{run.summary || run.prompt}</div>
+                {#if run.summary && run.prompt && run.summary !== run.prompt}
+                  <div class="audit-prompt-hint truncate">{run.prompt}</div>
+                {/if}
                 {#if run.diff && run.diff.ops.length > 0}
                   <button
                     type="button"
@@ -1724,12 +1930,45 @@
                   {/if}
                 {/if}
                 <div class="audit-foot">
-                  <span class="tabular">{isEn() ? `Applied: ${run.ops_applied}` : `Применено: ${run.ops_applied}`}{run.ops_blocked > 0 ? ` · ${isEn() ? "Blocked" : "Блок"}: ${run.ops_blocked}` : ""}</span>
-                  {#if run.can_rollback}
-                    <button type="button" class="btn-rb" onclick={() => void rollbackRun(run.id)}>
-                      <Icon name="rotate-ccw" size={12} /> {isEn() ? "Rollback" : "Откатить"}
-                    </button>
-                  {/if}
+                  <span class="tabular">
+                    {#if run.status === "proposed"}
+                      {isEn() ? `Ops: ${run.diff?.ops.length ?? run.changeset?.ops.length ?? 0}` : `Операций: ${run.diff?.ops.length ?? run.changeset?.ops.length ?? 0}`}
+                    {:else}
+                      {isEn() ? `Applied: ${run.ops_applied}` : `Применено: ${run.ops_applied}`}{run.ops_blocked > 0 ? ` · ${isEn() ? "Blocked" : "Блок"}: ${run.ops_blocked}` : ""}
+                    {/if}
+                  </span>
+                  <div class="audit-actions">
+                    {#if run.status === "proposed"}
+                      {#if run.changeset}
+                        <button type="button" class="btn-rb" onclick={() => reopenProposedRun(run)}>
+                          {isEn() ? "Open & Apply" : "Открыть и выполнить"}
+                        </button>
+                      {/if}
+                      <button type="button" class="btn-del-run" onclick={() => void dismissHistoryRun(run.id)}>
+                        {isEn() ? "Delete" : "Удалить"}
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="btn-del-run"
+                        onclick={() => {
+                          promptText = run.prompt;
+                          tab = "assist";
+                        }}
+                      >
+                        {isEn() ? "Reuse" : "Повторить"}
+                      </button>
+                      {#if run.can_rollback}
+                        <button type="button" class="btn-rb" onclick={() => void rollbackRun(run.id)}>
+                          <Icon name="rotate-ccw" size={12} /> {isEn() ? "Rollback" : "Откатить"}
+                        </button>
+                      {:else if run.status === "failed" || run.status === "blocked"}
+                        <button type="button" class="btn-del-run" onclick={() => void dismissHistoryRun(run.id)}>
+                          {isEn() ? "Delete" : "Удалить"}
+                        </button>
+                      {/if}
+                    {/if}
+                  </div>
                 </div>
               </div>
             {/each}
@@ -2150,19 +2389,148 @@
   .effort-sel {
     flex: 0 0 72px;
   }
+  .ai-composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ai-composer-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    letter-spacing: 0.02em;
+  }
+  .ai-composer-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ai-tool-btn,
+  .ai-reason-toggle {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-text);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 2px 7px;
+    flex-shrink: 0;
+  }
+  .ai-tool-btn:hover,
+  .ai-reason-toggle:hover {
+    border-color: var(--accent-border);
+  }
   .ai-prompt {
     width: 100%;
+    min-height: 120px;
+    max-height: 300px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
     border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 12.5px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+    line-height: 1.45;
     color: var(--ink-primary);
-    resize: none;
+    resize: vertical;
+    overflow-y: auto;
     outline: none;
+  }
+  .ai-prompt.expanded {
+    min-height: 220px;
+  }
+  :global(html.is-mobile-ui) .ai-prompt {
+    font-size: 15px;
+    resize: none;
   }
   .ai-prompt:focus {
     border-color: var(--accent);
+  }
+  .ai-live-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 9px;
+    background: var(--bg-void);
+    border: 1px solid var(--accent-border);
+    border-radius: 8px;
+    font-size: 11.5px;
+  }
+  .ai-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: aiPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes aiPulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+  }
+  .ai-live-txt {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-primary);
+  }
+  .ai-live-tm {
+    color: var(--ink-muted);
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .diff-reason-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .hist-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 3px;
+    margin-bottom: 8px;
+  }
+  .hist-seg button {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 8px;
+    border-radius: 6px;
+    color: var(--ink-secondary);
+  }
+  .hist-seg button.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .st-proposed {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .audit-prompt-hint {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  .audit-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .btn-del-run {
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    font-size: 11px;
+  }
+  .btn-del-run:hover {
+    border-color: var(--border-default);
+    color: var(--ink-primary);
   }
   .ai-run-row {
     display: flex;
