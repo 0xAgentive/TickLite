@@ -4,7 +4,7 @@
 
 # TickLite
 
-### *Локально-первый (Local-First) менеджер задач, заметок, привычек, Помодоро и аналитики с безопасным AI-агентом, удалённым запуском CLI с телефона, мультиаккаунтной VPS-синхронизацией и нативным Android-приложением.*
+### *Local-First менеджер задач, заметок, привычек, Помодоро и аналитики с безопасным AI-агентом, удалённым запуском CLI с телефона, мультиаккаунтной VPS-синхронизацией и нативным Android-приложением.*
 
 [![Release](https://img.shields.io/badge/release-v0.1.0-7c3aed.svg?style=flat-square)](https://github.com/0xAgentive/TickLite/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux%20VPS-0ea5e9.svg?style=flat-square)](#%EF%B8%8F-скачать-готовые-приложения-v010)
