@@ -9511,6 +9511,12 @@ mod tests {
     fn test_drain_native_complete_preserves_recurrence() {
         let mut db = Database::open_in_memory("native-recur").unwrap();
         db.ensure_default_inbox().unwrap();
+        let base_day = (Utc::now() + Duration::days(2)).date_naive();
+        let base_day_str = base_day.format("%Y-%m-%d").to_string();
+        let next_day_str = (base_day + Duration::days(1)).format("%Y-%m-%d").to_string();
+        let start_iso = format!("{base_day_str}T09:00:00+03:00");
+        let due_iso = format!("{base_day_str}T09:00:00+03:00");
+        let action_created_iso = format!("{base_day_str}T09:05:00Z");
         let item = db
             .upsert_item(UpsertItemInput {
                 uid: Some("nat_rec_1".into()),
@@ -9524,8 +9530,8 @@ mod tests {
                 priority: None,
                 pinned: None,
                 tags: vec![],
-                start_at: Some("2026-12-20T09:00:00+03:00".into()),
-                due_at: Some("2026-12-20T09:00:00+03:00".into()),
+                start_at: Some(start_iso),
+                due_at: Some(due_iso),
                 all_day: Some(false),
                 timezone: Some("Europe/Moscow".into()),
                 repeat_rrule: Some("FREQ=DAILY".into()),
@@ -9545,8 +9551,8 @@ mod tests {
             .unwrap();
         db.conn
             .execute(
-                "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', ?1, '', '2026-12-20T09:05:00Z')",
-                [&item.uid],
+                "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', ?1, '', ?2)",
+                [&item.uid, &action_created_iso],
             )
             .unwrap();
         let drained = db.drain_native_pending_actions().unwrap();
@@ -9562,8 +9568,8 @@ mod tests {
             .unwrap();
         assert_eq!(status, "open", "recurring task must stay open after native complete");
         assert!(
-            due_after.as_deref().unwrap_or("").starts_with("2026-12-21"),
-            "due_at should roll forward to 2026-12-21, got {due_after:?}"
+            due_after.as_deref().unwrap_or("").starts_with(&next_day_str),
+            "due_at should roll forward to {next_day_str}, got {due_after:?}"
         );
         let rem_cnt: i64 = db
             .conn
