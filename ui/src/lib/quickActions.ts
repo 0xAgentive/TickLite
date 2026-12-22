@@ -107,7 +107,7 @@ export async function runQuickAction(actionId: string, item: ItemSummaryDto, e?:
       return;
     }
     case "add_subtask":
-      store.contextMenu = { x, y, item, initialSub: "subtask" };
+      store.startSubtaskQuickAdd(item.uid, item.title);
       return;
     case "link_parent":
       store.contextMenu = { x, y, item, initialSub: "parent" };

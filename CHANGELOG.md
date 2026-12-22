@@ -3,6 +3,26 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Interactive Day Productivity Dashboard (`BL-093`):** dedicated `Statistics → Overview → Day` dashboard with day stepper (`◀ / date / Today / ▶`), 4 KPI cards with progress bars & deltas vs yesterday/7d avg, 24h combined focus+tasks SVG chart with peak hour highlight & tooltips, clickable activity timeline (`All / Focus / Done / Planned`), list/priority breakdowns, habits status strip, clickable 7-day context sparkline, and action-oriented empty state (Desktop & Mobile, RU/EN).
+- **Desktop 24h Time-Blocking Calendar (`BL-099`):** full `Week` and `Day` 24-hour time grid with collapsible All-Day strip, auto-scroll to current/working hour, live red time line, overlap side-by-side lanes, LMB vertical drag zoom on the left time axis (`28–120 px/h`, plus `Ctrl+Wheel`, persisted to `calendar_hour_height`), 15-minute snap drag/cross-day/resize with ghost preview, All-Day ↔ timed drag conversion, and click/drag slot quick-add (while preserving the clean Mobile week/agenda view).
+- **Multi-Profile Custom Themes (`BL-098`):** added `custom_theme_profiles` and `active_custom_profile_id` in `AppPrefsDto` with full CRUD in `Settings → Appearance` (save, 1-click apply, update/overwrite, delete) and synced accent-token consistency across UI components (`--accent-text`).
+- **Interactive Checklists (`BL-089`):** inline title editing (`Enter`/blur/`Esc`), drag-and-drop reorder on Desktop + ↑/↓ buttons on Mobile backed by `update_checklist_item_title` and `reorder_checklist_items` sync ops, and clickable inline links/Windows paths without duplicating into top title link chips.
+- **Expanded Note Focus Mode & Footer Activity Toggle (`BL-097`):** auto-height notes editor (`min-height: 64px`, `max-height: min(42vh, 380px)`, double-click handle reset), in-window expanded reading/editing mode (`max-width: 72ch`, `Esc`), and 1-click footer clock toggle for `show_activity_log`.
+- **Bulk Window Group Controls (`BL-092`) & Continuous Popout Attach (`BL-091`):** added `minimize_all_window_groups` and `close_all_windows_except_main` in `WINDOW GROUPS` header; moved `+` button first in popout headers, removed misleading `.wg-hdr-cnt` badge, added multi-group tooltip, and auto-launched continuous click-to-attach pick loop on new group creation.
+- **Android Quick Ball Trash Target & Opacity Slider (`BL-087`):** dragging Quick Ball reveals a bottom-center translucent trash dismiss target with highlight & haptic feedback (persisting `mobile_quick_ball = false` to SQLite + WebView callback); added live `20%–100%` opacity slider in Mobile `Settings → More`.
+- **Synced AI History (`BL-081`) & Cost-Ordered Models (`BL-082`):** replicated `agent_runs` across devices via `sync_entity_hlc` with `source_device` badge (preserving local snapshots); ordered all AI provider & fallback models cheapest/low-tier first using token-boundary matching.
+
+### Fixed
+- **Windows `agy` CLI Hang on User MCP (`BL-080`):** isolated `agy --no-server` under an empty `%TEMP%\ticklite_agy_home` `USERPROFILE` (with auth fallback to default profile), added background `stderr` drain thread, extended `stream-json` step mapping, and reinforced tool-ban system rule.
+- **Due-Date Pill & Bidirectional Edit/Read (`BL-083`):** clickable `.due-pill` reschedule popover, `showPicker?.()` date trigger, start/due clamping (`due >= start`), and bidirectional double-click Read ↔ Edit toggle.
+- **Bulk Selection & Collapsed Groups (`BL-084`, `BL-095`):** fixed `selectedUids` pruning against all loaded items (`mergedItems` + `subtaskTreeMap`) so collapsed group checkboxes work; added `Ctrl+A`/`Cmd+A` guard, `All` button in `.bulk-bar`, mobile bulk bar positioning, and View Options `Select all tasks`.
+- **Subtask Quick-Add Chip & Context Menu Parity (`BL-085`, `BL-090`):** routed "Add subtask" to Quick-Add with removable `↳ parent` chip, auto-expanded parent on create, deduplicated list/view chips, fixed subtask context-menu refresh target (`refreshUid`), and lazy-loaded parent candidates even in popout windows.
+- **Pomodoro Controls & Focus Transitions (`BL-086`, `BL-088`, `BL-094`):** centered mode toggle, container-query compact ring sizing, unified `--accent-text` controls; `start_focus` now forces `FocusPhase::Focus` from `ShortBreak`/`LongBreak`, and `skip_break` immediately starts focus (`running = true`) regardless of `auto_pomo`.
+- **Today `200+` Completed Archive Overflow (`BL-096`):** scoped `SmartView::Today` with `include_completed = true` strictly to items due or completed today so historical archives never drown the Today view or diverge from sidebar counts.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added

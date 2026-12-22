@@ -14,7 +14,7 @@ use tauri_plugin_notification::NotificationExt;
 use ticklite_core::{
     ai::{
         build_agent_prompt, build_changeset_json_schema, build_context_payload, estimate_tokens,
-        preview_changeset,
+        preview_changeset, record_failed_agent_run, record_proposed_agent_run,
     },
     sync_client::{
         claim_remote_ai_job, complete_remote_ai_job, post_ai_worker_heartbeat,
@@ -596,9 +596,10 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                 } else {
                     Some(ai_prefs.api_key.as_str())
                 };
-                let disc =
+                let mut disc =
                     crate::ai_runner::discover_models(&ai_prefs.provider_kind, api_base, api_key)
                         .await;
+                crate::ai_runner::sort_ai_models(&mut disc.models);
                 cached_provider = ai_prefs.provider_kind.clone();
                 cached_models_json =
                     serde_json::to_string(&disc.models).unwrap_or_else(|_| "[]".into());
@@ -687,6 +688,19 @@ async fn execute_remote_ai_job(
     job: RemoteAiJobDto,
 ) {
     let job_id = job.id.clone();
+    let job_started = Instant::now();
+    diag::log_trace(
+        "ai_relay",
+        "job_start",
+        "Executing remote AI job",
+        serde_json::json!({
+            "job_id": job_id,
+            "requester_device_id": job.requester_device_id,
+            "scope": job.scope,
+            "model_id": job.model_id,
+            "effort": job.effort,
+        }),
+    );
     let _ = push_remote_ai_job_progress(
         &endpoint,
         &token,
@@ -860,10 +874,49 @@ async fn execute_remote_ai_job(
                     .db
                     .lock()
                     .map_err(|e| e.to_string())
-                    .and_then(|db| preview_changeset(&db, &changeset).map_err(|e| e.to_string()))
+                    .and_then(|mut db| {
+                        let d = preview_changeset(&db, &changeset).map_err(|e| e.to_string())?;
+                        let _ = record_proposed_agent_run(
+                            &mut db,
+                            &job_id,
+                            &ai_prefs.provider_kind,
+                            &ai_prefs.model_id,
+                            next_sid.as_deref(),
+                            &job.scope,
+                            job.scope_id.as_deref(),
+                            &job.prompt,
+                            &changeset,
+                            &d,
+                            est_input_tokens,
+                            Some(&job.requester_device_id),
+                        );
+                        Ok(d)
+                    })
             };
             match diff_res {
                 Ok(diff) => {
+                    let _ = app.emit(
+                        "ai:proposal_ready",
+                        serde_json::json!({
+                            "run_id": job_id,
+                            "summary": changeset.summary,
+                            "ops_count": changeset.ops.len(),
+                            "scope": job.scope,
+                            "source_device": job.requester_device_id,
+                        }),
+                    );
+                    diag::log_trace(
+                        "ai_relay",
+                        "job_done",
+                        "Remote AI job completed",
+                        serde_json::json!({
+                            "job_id": job_id,
+                            "status": "completed",
+                            "model_id": ai_prefs.model_id,
+                            "duration_ms": job_started.elapsed().as_millis() as u64,
+                            "ops_count": changeset.ops.len(),
+                        }),
+                    );
                     let resp = AiProposalResponseDto {
                         run_id: job_id.clone(),
                         provider: ai_prefs.provider_kind,
@@ -888,6 +941,17 @@ async fn execute_remote_ai_job(
                     .await;
                 }
                 Err(err_msg) => {
+                    diag::log_trace(
+                        "ai_relay",
+                        "job_done",
+                        "Remote AI job preview failed",
+                        serde_json::json!({
+                            "job_id": job_id,
+                            "status": "failed",
+                            "duration_ms": job_started.elapsed().as_millis() as u64,
+                            "error": err_msg,
+                        }),
+                    );
                     let _ = complete_remote_ai_job(
                         &endpoint,
                         &token,
@@ -904,6 +968,32 @@ async fn execute_remote_ai_job(
         }
         Err(err_msg) => {
             diag::log_err("ai_relay.execute", &err_msg);
+            diag::log_trace(
+                "ai_relay",
+                "job_done",
+                "Remote AI job failed",
+                serde_json::json!({
+                    "job_id": job_id,
+                    "status": "failed",
+                    "model_id": ai_prefs.model_id,
+                    "duration_ms": job_started.elapsed().as_millis() as u64,
+                    "error": err_msg,
+                }),
+            );
+            {
+                let state = app.state::<SharedState>();
+                if let Ok(mut db) = state.db.lock() {
+                    let _ = record_failed_agent_run(
+                        &mut db,
+                        &job_id,
+                        &ai_prefs.provider_kind,
+                        &ai_prefs.model_id,
+                        &job.prompt,
+                        &err_msg,
+                        Some(&job.requester_device_id),
+                    );
+                };
+            }
             let _ = complete_remote_ai_job(
                 &endpoint,
                 &token,

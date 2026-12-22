@@ -14,6 +14,7 @@
 
   interface TickLiteAndroidBridge {
     setQuickBallEnabled?: (enabled: boolean) => string;
+    setQuickBallOpacity?: (percent: number) => number;
     isQuickBallRunning?: () => boolean;
     getAndroidPermissionsStatus?: () => string;
     openOverlayPermissionSettings?: () => void;
@@ -48,6 +49,27 @@
 
   let quickBallRunning = $state<boolean | null>(null);
   let canDrawOverlays = $state<boolean | null>(null);
+  let quickBallOpacityDraft = $state<number>(store.appPrefs.mobile_quick_ball_opacity ?? 85);
+
+  $effect(() => {
+    quickBallOpacityDraft = store.appPrefs.mobile_quick_ball_opacity ?? 85;
+  });
+
+  function previewQuickBallOpacity(pct: number) {
+    const clamped = Math.max(20, Math.min(100, Math.round(pct)));
+    quickBallOpacityDraft = clamped;
+    try {
+      getBridge()?.setQuickBallOpacity?.(clamped);
+    } catch {
+      // ignore outside Android WebView
+    }
+  }
+
+  function commitQuickBallOpacity(pct: number) {
+    const clamped = Math.max(20, Math.min(100, Math.round(pct)));
+    quickBallOpacityDraft = clamped;
+    void store.saveAppPrefs({ mobile_quick_ball_opacity: clamped });
+  }
 
   let defaultListCur = $derived(
     (store.sidebar?.lists ?? []).find((l) => l.uid === store.appPrefs.defaults.default_list_uid) ?? null,
@@ -348,6 +370,24 @@
         </div>
       </div>
       <input type="checkbox" checked={Boolean(store.appPrefs.mobile_quick_ball)} onchange={(e) => toggleQuickBall((e.currentTarget as HTMLInputElement).checked)} />
+    </div>
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Quick Ball opacity" : "Прозрачность Быстрого мяча"}</div>
+        <div class="st-note">{isEn() ? "Applied live to the floating bubble (drag down to trash to hide)." : "Применяется мгновенно (перетащите вниз в корзину, чтобы скрыть)."}</div>
+      </div>
+      <div class="st-ctrl qb-opacity-ctrl">
+        <input
+          type="range"
+          min="20"
+          max="100"
+          step="5"
+          value={quickBallOpacityDraft}
+          oninput={(e) => previewQuickBallOpacity(Number((e.currentTarget as HTMLInputElement).value))}
+          onchange={(e) => commitQuickBallOpacity(Number((e.currentTarget as HTMLInputElement).value))}
+        />
+        <span class="qb-pct tabular">{quickBallOpacityDraft}%</span>
+      </div>
     </div>
     <div class="st-row">
       <div>
@@ -737,6 +777,23 @@
     background: rgba(34, 197, 94, 0.14);
     border-color: rgba(34, 197, 94, 0.36);
     color: var(--ok);
+  }
+  .qb-opacity-ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 140px;
+  }
+  .qb-opacity-ctrl input[type="range"] {
+    width: 100px;
+    accent-color: var(--accent-solid);
+  }
+  .qb-pct {
+    min-width: 36px;
+    text-align: right;
+    font-size: 12px;
+    color: var(--accent-text);
+    font-weight: 600;
   }
   .shortcut-pick-grid {
     display: flex;

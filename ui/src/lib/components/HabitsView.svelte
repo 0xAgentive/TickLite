@@ -272,7 +272,7 @@
             onclick={() => store.openAiPanel("habits", null, t("habits"))}
             title={t("aiAgent")}
           >
-            <Icon name="sparkles" size={15} color="var(--accent)" />
+            <Icon name="sparkles" size={15} color="var(--accent-text)" />
           </button>
         {/if}
         <button class="add-habit-btn" onclick={openCreateModal} title={t("createHabit")}>

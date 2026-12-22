@@ -475,6 +475,81 @@ export interface StatsHabitSectionDto {
   habits: StatsHabitRowDto[];
 }
 
+export interface StatsDayTaskDto {
+  uid: string;
+  title: string;
+  list_uid: string;
+  list_name: string | null;
+  list_color: string | null;
+  priority: string;
+  status: string;
+  completed_at: string | null;
+  due_at: string | null;
+  time_label: string | null;
+}
+
+export interface StatsDaySessionDto {
+  id: string;
+  item_uid: string | null;
+  item_title: string | null;
+  list_name: string | null;
+  list_color: string | null;
+  started_at: string;
+  ended_at: string;
+  start_label: string;
+  end_label: string;
+  duration_min: number;
+  mode: string;
+}
+
+export interface StatsDayHabitDto {
+  uid: string;
+  name: string;
+  icon: string | null;
+  color: string | null;
+  value: number;
+  goal: number;
+  unit: string | null;
+  done: boolean;
+  current_streak: number;
+}
+
+export interface StatsDayHourDto {
+  hour: number;
+  label: string;
+  focus_minutes: number;
+  pomo_count: number;
+  tasks_completed: number;
+}
+
+export interface StatsDayDetailDto {
+  date: string;
+  completed_count: number;
+  planned_open_count: number;
+  overdue_count: number;
+  focus_minutes: number;
+  pomo_count: number;
+  daily_goal_pomo: number;
+  avg_7d_completed: number;
+  avg_7d_focus_minutes: number;
+  prev_day_completed: number;
+  prev_day_focus_minutes: number;
+  habits_done: number;
+  habits_total: number;
+  day_score: number;
+  peak_hour: number | null;
+  peak_hour_minutes: number;
+  hourly: StatsDayHourDto[];
+  completed_tasks: StatsDayTaskDto[];
+  planned_tasks: StatsDayTaskDto[];
+  focus_sessions: StatsDaySessionDto[];
+  habits: StatsDayHabitDto[];
+  by_list_focus: StatsBreakdownRow[];
+  by_list_tasks: StatsBreakdownRow[];
+  by_priority_tasks: StatsBreakdownRow[];
+  last_7_days: StatsTrendPoint[];
+}
+
 export interface StatisticsBundleDto {
   period: string;
   from_date: string;
@@ -484,6 +559,7 @@ export interface StatisticsBundleDto {
   tasks: StatsTaskSectionDto;
   focus: StatsFocusSectionDto;
   habits: StatsHabitSectionDto;
+  day_detail?: StatsDayDetailDto | null;
 }
 
 export interface DueReminderDto {
@@ -768,6 +844,42 @@ export interface AiModelDto {
   supports_effort: boolean;
 }
 
+function modelFamilyTier(modelId: string): number {
+  const id = (modelId || "").trim().toLowerCase();
+  const tokens = id.split(/[^a-z0-9]+/).filter(Boolean);
+  const has = (w: string) => tokens.includes(w);
+  if (id.includes("flash-lite") || id.includes("flash_lite") || has("nano") || (has("flash") && has("lite"))) return 10;
+  if (has("flash") || has("mini") || has("haiku") || has("hydrogen")) return 20;
+  if (has("helium")) return 30;
+  if (has("carbon")) return 40;
+  if (has("neon")) return 50;
+  if (has("orchestrator")) return 90;
+  if (has("opus")) return 80;
+  if (has("sonnet") || has("pro") || id.includes("gpt-4o") || id.includes("gpt-4.1") || id.includes("gpt-5") || has("o3") || has("o4")) return 60;
+  return 55;
+}
+
+function modelEffortTier(modelId: string): number {
+  const id = (modelId || "").trim().toLowerCase();
+  if (id.endsWith("-none")) return 0;
+  if (id.endsWith("-low")) return 1;
+  if (id.endsWith("-medium") || id.endsWith("-med")) return 2;
+  if (id.endsWith("-xhigh")) return 4;
+  if (id.endsWith("-high")) return 3;
+  if (id.endsWith("-max")) return 5;
+  return 2;
+}
+
+export function sortAiModels(models: AiModelDto[]): AiModelDto[] {
+  return [...models].sort((a, b) => {
+    const fa = modelFamilyTier(a.id) - modelFamilyTier(b.id);
+    if (fa !== 0) return fa;
+    const ea = modelEffortTier(a.id) - modelEffortTier(b.id);
+    if (ea !== 0) return ea;
+    return a.id.toLowerCase().localeCompare(b.id.toLowerCase());
+  });
+}
+
 export interface AiModelsDiscoveryDto {
   agy_detected: boolean;
   agy_path: string | null;
@@ -892,6 +1004,7 @@ export interface AiRunRecordDto {
   scope_id?: string | null;
   changeset?: AiChangeSetDto | null;
   est_input_tokens?: number;
+  source_device?: string | null;
 }
 
 export interface AiApplyResultDto {
@@ -1011,6 +1124,17 @@ export interface ToastOverlayPayload {
   subtasks?: ItemSummaryDto[];
 }
 
+export interface CustomThemeProfileDto {
+  id: string;
+  name: string;
+  base_theme: "plum" | "obsidian-neon" | string;
+  accent?: string | null;
+  background?: string | null;
+  foreground?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AppPrefsDto {
   theme: "plum" | "obsidian-neon";
   custom_accent?: string | null;
@@ -1053,6 +1177,10 @@ export interface AppPrefsDto {
   mobile_ongoing_notif?: boolean;
   mobile_bottom_nav_labels?: boolean;
   onboarding_completed?: boolean;
+  custom_theme_profiles?: CustomThemeProfileDto[];
+  active_custom_profile_id?: string | null;
+  mobile_quick_ball_opacity?: number;
+  calendar_hour_height?: number;
 }
 
 export interface TaskTemplateDto {
@@ -1432,6 +1560,10 @@ export function defaultAppPrefs(): AppPrefsDto {
     mobile_ongoing_notif: false,
     mobile_bottom_nav_labels: true,
     onboarding_completed: false,
+    custom_theme_profiles: [],
+    active_custom_profile_id: null,
+    mobile_quick_ball_opacity: 85,
+    calendar_hour_height: 56,
   };
 }
 
@@ -1736,6 +1868,7 @@ export interface QuickAddOptions {
   tags?: string[];
   repeatRrule?: string | null;
   ignoreViewContext?: boolean;
+  parentUid?: string | null;
 }
 
 export const api = {
@@ -1928,6 +2061,25 @@ export const api = {
   async deleteChecklistItem(itemUid: string, checklistId: string): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return previewDetail;
     return invoke("delete_checklist_item", { itemUid, checklistId });
+  },
+  async updateChecklistItemTitle(itemUid: string, checklistId: string, title: string): Promise<ItemDetailDto | null> {
+    if (!isTauriRuntime()) {
+      previewDetail.checklist = previewDetail.checklist.map((c) => (c.id === checklistId ? { ...c, title } : c));
+      return { ...previewDetail };
+    }
+    return invoke("update_checklist_item_title", { itemUid, checklistId, title });
+  },
+  async reorderChecklistItems(itemUid: string, orderedIds: string[]): Promise<ItemDetailDto | null> {
+    if (!isTauriRuntime()) {
+      const map = new Map(previewDetail.checklist.map((c) => [c.id, c]));
+      const next = orderedIds.map((id, idx) => {
+        const row = map.get(id);
+        return row ? { ...row, sort_order: idx * 512 } : null;
+      }).filter((x): x is ChecklistItem => Boolean(x));
+      if (next.length > 0) previewDetail.checklist = next;
+      return { ...previewDetail };
+    }
+    return invoke("reorder_checklist_items", { itemUid, orderedIds });
   },
   async searchFts(query: string, includeCompleted = true, limit = 40): Promise<SearchResponseDto> {
     if (!isTauriRuntime()) {
@@ -2721,6 +2873,14 @@ export const api = {
     }
     return invoke("update_window_group_layout", { id });
   },
+  async minimizeAllWindowGroups(): Promise<number> {
+    if (!isTauriRuntime()) return previewWindowGroups.length;
+    return invoke("minimize_all_window_groups");
+  },
+  async closeAllWindowsExceptMain(minimizeOnly = false): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return invoke("close_all_windows_except_main", { minimizeOnly });
+  },
   async pickWindowForGroup(groupId: string): Promise<WindowGroupMemberDto | null> {
     if (!isTauriRuntime()) return null;
     return invoke("pick_window_for_group", { groupId });
@@ -3062,19 +3222,23 @@ export const api = {
         claude_detected: false,
         claude_path: null,
         provider_kind: providerKind,
-        models: [
+        models: sortAiModels([
           { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", provider: providerKind, supports_effort: true },
-          { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", provider: providerKind, supports_effort: true },
+          { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)", provider: providerKind, supports_effort: true },
+          { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)", provider: providerKind, supports_effort: true },
+          { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)", provider: providerKind, supports_effort: true },
           { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)", provider: providerKind, supports_effort: true },
-        ],
+          { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", provider: providerKind, supports_effort: true },
+        ]),
         warning: null,
       };
     }
-    return invoke("ai_list_models", {
+    const res = await invoke<AiModelsDiscoveryDto>("ai_list_models", {
       providerKind,
       apiBaseUrl: apiBaseUrl ?? null,
       apiKey: apiKey ?? null,
     });
+    return { ...res, models: sortAiModels(res.models ?? []) };
   },
   async aiRegisterMcp(): Promise<string> {
     if (!isTauriRuntime()) return "MCP зарегистрирован в agy (preview)";
@@ -3488,6 +3652,111 @@ function buildPreviewStatistics(
         completion_rate_pct: 68.0,
       })),
     },
+    day_detail:
+      period === "day" || (Boolean(customFrom) && customFrom === customTo)
+        ? {
+            date: customFrom || todayIso,
+            completed_count: 5,
+            planned_open_count: 3,
+            overdue_count: 1,
+            focus_minutes: 100,
+            pomo_count: 4,
+            daily_goal_pomo: 6,
+            avg_7d_completed: 4.4,
+            avg_7d_focus_minutes: 85,
+            prev_day_completed: 4,
+            prev_day_focus_minutes: 75,
+            habits_done: 2,
+            habits_total: Math.max(2, previewHabitsCache.length),
+            day_score: 27,
+            peak_hour: 11,
+            peak_hour_minutes: 50,
+            hourly: Array.from({ length: 24 }, (_, h) => ({
+              hour: h,
+              label: String(h).padStart(2, "0"),
+              focus_minutes: h === 10 ? 25 : h === 11 ? 50 : h === 15 ? 25 : 0,
+              pomo_count: h === 10 ? 1 : h === 11 ? 2 : h === 15 ? 1 : 0,
+              tasks_completed: h === 10 ? 1 : h === 12 ? 2 : h === 16 ? 2 : 0,
+            })),
+            completed_tasks: previewItems.slice(0, 2).map((it, idx) => ({
+              uid: it.uid,
+              title: it.title,
+              list_uid: it.list_uid,
+              list_name: it.list_name,
+              list_color: idx === 0 ? "#8A04ED" : "#22C55E",
+              priority: it.priority,
+              status: "completed",
+              completed_at: `${todayIso}T${idx === 0 ? "12:10" : "16:30"}:00Z`,
+              due_at: it.due_at,
+              time_label: idx === 0 ? "12:10" : "16:30",
+            })),
+            planned_tasks: previewItems.slice(1, 3).map((it) => ({
+              uid: it.uid,
+              title: it.title,
+              list_uid: it.list_uid,
+              list_name: it.list_name,
+              list_color: "#38BDF8",
+              priority: it.priority,
+              status: "open",
+              completed_at: null,
+              due_at: it.due_at,
+              time_label: "14:00",
+            })),
+            focus_sessions: [
+              {
+                id: "fs-1",
+                item_uid: previewItems[0].uid,
+                item_title: previewItems[0].title,
+                list_name: previewItems[0].list_name,
+                list_color: "#8A04ED",
+                started_at: `${todayIso}T10:00:00Z`,
+                ended_at: `${todayIso}T10:25:00Z`,
+                start_label: "10:00",
+                end_label: "10:25",
+                duration_min: 25,
+                mode: "pomo",
+              },
+              {
+                id: "fs-2",
+                item_uid: previewItems[0].uid,
+                item_title: previewItems[0].title,
+                list_name: previewItems[0].list_name,
+                list_color: "#8A04ED",
+                started_at: `${todayIso}T11:00:00Z`,
+                ended_at: `${todayIso}T11:50:00Z`,
+                start_label: "11:00",
+                end_label: "11:50",
+                duration_min: 50,
+                mode: "pomo",
+              },
+            ],
+            habits: previewHabitsCache.map((h, idx) => ({
+              uid: h.uid,
+              name: h.name,
+              icon: h.icon ?? "✨",
+              color: h.color ?? "#9A7CE0",
+              value: idx < 2 ? h.goal : 0,
+              goal: h.goal,
+              unit: h.unit,
+              done: idx < 2,
+              current_streak: h.current_streak,
+            })),
+            by_list_focus: [
+              { uid: "w", label: "Работа и проекты", color: "#8A04ED", value: 75, share_pct: 75 },
+              { uid: "t", label: "Разработка", color: "#38BDF8", value: 25, share_pct: 25 },
+            ],
+            by_list_tasks: [
+              { uid: "w", label: "Работа и проекты", color: "#8A04ED", value: 3, share_pct: 60 },
+              { uid: "h", label: "Здоровье и спорт", color: "#22C55E", value: 2, share_pct: 40 },
+            ],
+            by_priority_tasks: [
+              { uid: "Высокий", label: "Высокий", color: "#FF4D6D", value: 2, share_pct: 40 },
+              { uid: "Средний", label: "Средний", color: "#F59E0B", value: 2, share_pct: 40 },
+              { uid: "Низкий", label: "Низкий", color: "#3B82F6", value: 1, share_pct: 20 },
+            ],
+            last_7_days: trends.slice(-7),
+          }
+        : null,
   };
 }
 

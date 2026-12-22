@@ -29,6 +29,478 @@
   let calTouchStartX = 0;
   let calTouchStartY = 0;
 
+  // BL-099: Desktop 24h time-blocking state
+  const TB_MIN_HOUR_H = 28;
+  const TB_MAX_HOUR_H = 120;
+  const TB_LS_KEY = "ticklite_cal_hour_height";
+  function readSavedHourHeight(): number {
+    try {
+      const fromPrefs = store.appPrefs.calendar_hour_height;
+      if (typeof fromPrefs === "number" && fromPrefs >= TB_MIN_HOUR_H && fromPrefs <= TB_MAX_HOUR_H) {
+        return Math.round(fromPrefs);
+      }
+      const raw = typeof localStorage !== "undefined" ? Number(localStorage.getItem(TB_LS_KEY)) : NaN;
+      if (Number.isFinite(raw) && raw >= TB_MIN_HOUR_H && raw <= TB_MAX_HOUR_H) return Math.round(raw);
+    } catch {
+      // ignore storage errors
+    }
+    return 56;
+  }
+  let hourHeight = $state<number>(readSavedHourHeight());
+  let allDayExpanded = $state(true);
+  let nowMinutes = $state(new Date().getHours() * 60 + new Date().getMinutes());
+  let tbScrollEl = $state<HTMLDivElement | null>(null);
+  let tbColsEl = $state<HTMLDivElement | null>(null);
+  let tbAllDayColsEl = $state<HTMLDivElement | null>(null);
+  let lastAutoScrollMode = "";
+  let zoomActive = $state(false);
+  let zoomWheelTimer: ReturnType<typeof setTimeout> | null = null;
+  let tbCreateDraft = $state<{ dayIdx: number; startMin: number; endMin: number; title: string } | null>(null);
+  let tbGhost = $state<{
+    type: "move" | "resize-start" | "resize-end" | "create";
+    dayIdx: number;
+    startMin: number;
+    endMin: number;
+    title: string;
+    color: string;
+  } | null>(null);
+  let allDayDragOverIdx = $state<number | null>(null);
+  let isDesktopUi = $state(
+    typeof document !== "undefined" ? !document.documentElement.classList.contains("is-mobile-ui") : true,
+  );
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const sync = () => {
+      isDesktopUi = !document.documentElement.classList.contains("is-mobile-ui");
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    return () => obs.disconnect();
+  });
+
+  $effect(() => {
+    const p = store.appPrefs.calendar_hour_height;
+    if (!zoomActive && typeof p === "number" && p >= TB_MIN_HOUR_H && p <= TB_MAX_HOUR_H) {
+      hourHeight = Math.round(p);
+    }
+  });
+
+  $effect(() => {
+    const iv = setInterval(() => {
+      const n = new Date();
+      nowMinutes = n.getHours() * 60 + n.getMinutes();
+    }, 30_000);
+    return () => clearInterval(iv);
+  });
+
+  $effect(() => {
+    if (!active || !isDesktopUi || (mode !== "week" && mode !== "day")) {
+      lastAutoScrollMode = "";
+      return;
+    }
+    if (tbScrollEl && lastAutoScrollMode !== mode) {
+      lastAutoScrollMode = mode;
+      const targetHour = Math.max(6, Math.min(18, Math.floor(nowMinutes / 60) - 2));
+      tbScrollEl.scrollTop = Math.max(0, targetHour * hourHeight - 24);
+    }
+  });
+
+  function persistHourHeight(nextH: number) {
+    const clamped = Math.max(TB_MIN_HOUR_H, Math.min(TB_MAX_HOUR_H, Math.round(nextH)));
+    hourHeight = clamped;
+    try {
+      localStorage.setItem(TB_LS_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+    void store.saveAppPrefs({ calendar_hour_height: clamped });
+  }
+
+  function startAxisZoomDrag(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = hourHeight;
+    const sc = tbScrollEl;
+    const anchorMin = sc ? ((sc.scrollTop + sc.clientHeight * 0.3) / startH) * 60 : 8 * 60;
+    zoomActive = true;
+    const onMove = (ev: PointerEvent) => {
+      const dy = ev.clientY - startY;
+      const next = Math.max(TB_MIN_HOUR_H, Math.min(TB_MAX_HOUR_H, Math.round(startH + dy * 0.35)));
+      if (next !== hourHeight) {
+        hourHeight = next;
+        if (sc) {
+          sc.scrollTop = Math.max(0, (anchorMin / 60) * next - sc.clientHeight * 0.3);
+        }
+      }
+    };
+    const onUp = () => {
+      zoomActive = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      persistHourHeight(hourHeight);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function onTbWheel(e: WheelEvent) {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const sc = tbScrollEl;
+    const oldH = hourHeight;
+    const next = Math.max(TB_MIN_HOUR_H, Math.min(TB_MAX_HOUR_H, oldH + (e.deltaY < 0 ? 6 : -6)));
+    if (next === oldH) return;
+    const anchorMin = sc ? ((sc.scrollTop + e.offsetY) / oldH) * 60 : 8 * 60;
+    hourHeight = next;
+    if (sc) {
+      sc.scrollTop = Math.max(0, (anchorMin / 60) * next - e.offsetY);
+    }
+    if (zoomWheelTimer) clearTimeout(zoomWheelTimer);
+    zoomWheelTimer = setTimeout(() => persistHourHeight(hourHeight), 300);
+  }
+
+  function snap15(mins: number): number {
+    return Math.max(0, Math.min(1440, Math.round(mins / 15) * 15));
+  }
+
+  function fmtMinHm(mins: number): string {
+    const clamped = Math.max(0, Math.min(1440, Math.round(mins)));
+    const h = clamped === 1440 ? 24 : Math.floor(clamped / 60);
+    const m = clamped === 1440 ? 0 : clamped % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  function dateWithMinutesIso(d: Date, mins: number): string {
+    const clamped = Math.max(0, Math.min(1439, Math.round(mins)));
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(clamped / 60), clamped % 60, 0).toISOString();
+  }
+
+  function isItemAllDayForGrid(it: ItemSummaryDto): boolean {
+    if (it.all_day) return true;
+    if (!it.due_at) return true;
+    const d = new Date(it.due_at);
+    if (Number.isNaN(d.getTime())) return true;
+    if (d.getHours() === 0 && d.getMinutes() === 0) {
+      if (!it.start_at) return true;
+      const s = new Date(it.start_at);
+      if (Number.isNaN(s.getTime()) || (s.getHours() === 0 && s.getMinutes() === 0)) return true;
+    }
+    return false;
+  }
+
+  interface TbTimedBlock {
+    key: string;
+    isExt: boolean;
+    item?: ItemSummaryDto;
+    ext?: ExternalCalendarEventDto;
+    title: string;
+    startMin: number;
+    endMin: number;
+    lane: number;
+    laneCount: number;
+    bg: string;
+    border: string;
+    done: boolean;
+  }
+
+  function computeDayTimedBlocks(d: Date, items: ItemSummaryDto[], exts: ExternalCalendarEventDto[]): TbTimedBlock[] {
+    const dayStartMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0).getTime();
+    const raw: Omit<TbTimedBlock, "lane" | "laneCount">[] = [];
+    for (const it of items) {
+      if (isItemAllDayForGrid(it) || !it.due_at) continue;
+      const due = new Date(it.due_at);
+      if (Number.isNaN(due.getTime())) continue;
+      const endMinRaw = Math.round((due.getTime() - dayStartMs) / 60_000);
+      let startMinRaw = endMinRaw - 60;
+      if (it.start_at) {
+        const s = new Date(it.start_at);
+        if (!Number.isNaN(s.getTime()) && s.getTime() < due.getTime()) {
+          startMinRaw = Math.round((s.getTime() - dayStartMs) / 60_000);
+        }
+      }
+      const startMin = Math.max(0, Math.min(1410, startMinRaw));
+      const endMin = Math.max(startMin + 30, Math.min(1440, endMinRaw));
+      raw.push({
+        key: `t-${it.uid}`,
+        isExt: false,
+        item: it,
+        title: it.title,
+        startMin,
+        endMin,
+        bg: pillBg(it),
+        border: pillBorder(it),
+        done: it.status === "completed",
+      });
+    }
+    for (const ev of exts) {
+      if (ev.all_day) continue;
+      const s = new Date(ev.start_at);
+      const e = ev.end_at ? new Date(ev.end_at) : new Date(s.getTime() + 3_600_000);
+      if (Number.isNaN(s.getTime())) continue;
+      const startMin = Math.max(0, Math.min(1410, Math.round((s.getTime() - dayStartMs) / 60_000)));
+      const endMin = Math.max(startMin + 30, Math.min(1440, Math.round((e.getTime() - dayStartMs) / 60_000)));
+      raw.push({
+        key: `e-${ev.id}`,
+        isExt: true,
+        ext: ev,
+        title: ev.title,
+        startMin,
+        endMin,
+        bg: ev.color ? `${ev.color}28` : "var(--accent-soft)",
+        border: ev.color || "var(--chart-cyan, #00d2ff)",
+        done: false,
+      });
+    }
+    raw.sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin);
+    const out: TbTimedBlock[] = [];
+    let cluster: Omit<TbTimedBlock, "lane" | "laneCount">[] = [];
+    let clusterEnd = -1;
+    const flushCluster = () => {
+      if (cluster.length === 0) return;
+      const laneEnds: number[] = [];
+      const placed = cluster.map((blk) => {
+        let lane = laneEnds.findIndex((le) => le <= blk.startMin);
+        if (lane === -1) {
+          lane = laneEnds.length;
+          laneEnds.push(blk.endMin);
+        } else {
+          laneEnds[lane] = blk.endMin;
+        }
+        return { ...blk, lane };
+      });
+      const laneCount = Math.max(1, laneEnds.length);
+      for (const p of placed) out.push({ ...p, laneCount });
+      cluster = [];
+      clusterEnd = -1;
+    };
+    for (const blk of raw) {
+      if (cluster.length > 0 && blk.startMin >= clusterEnd) flushCluster();
+      cluster.push(blk);
+      clusterEnd = Math.max(clusterEnd, blk.endMin);
+    }
+    flushCluster();
+    return out;
+  }
+
+  async function persistItemSchedule(
+    uid: string,
+    startIso: string | null,
+    dueIso: string,
+    allDay: boolean,
+  ) {
+    try {
+      const base = await api.getItemDetail(uid);
+      if (!base) {
+        await api.setItemDue(uid, dueIso, allDay);
+      } else {
+        await api.upsertItem({
+          uid: base.uid,
+          kind: base.kind,
+          title: base.title,
+          desc: base.desc,
+          content: base.content ?? "",
+          list_uid: base.list_uid,
+          section_uid: base.section_uid,
+          parent_uid: base.parent_uid,
+          priority: base.priority,
+          pinned: base.pinned,
+          tags: base.tags,
+          start_at: startIso,
+          due_at: dueIso,
+          all_day: allDay,
+          timezone: base.timezone,
+          repeat_rrule: base.repeat_rrule,
+          reminders: base.reminders ?? [],
+        });
+      }
+      store.invalidateCache();
+      await store.refreshAfterMutation(uid);
+      store.scheduleAutoSync();
+      await loadRange(true);
+    } catch (err) {
+      store.showToast(isEn() ? `Schedule update failed: ${err}` : `Ошибка обновления времени: ${err}`);
+      await loadRange(true);
+    }
+  }
+
+  function pointerToDayIdx(clientX: number, fallbackIdx: number): number {
+    if (!tbColsEl) return fallbackIdx;
+    const rect = tbColsEl.getBoundingClientRect();
+    if (rect.width <= 0 || gridDates.length === 0) return fallbackIdx;
+    const frac = (clientX - rect.left) / rect.width;
+    return Math.max(0, Math.min(gridDates.length - 1, Math.floor(frac * gridDates.length)));
+  }
+
+  function startBlockPointer(
+    e: PointerEvent,
+    type: "move" | "resize-start" | "resize-end",
+    blk: TbTimedBlock,
+    dayIdx: number,
+  ) {
+    if (e.button !== 0 || blk.isExt || !blk.item) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const item = blk.item;
+    const origStart = blk.startMin;
+    const origEnd = blk.endMin;
+    const dur = Math.max(15, origEnd - origStart);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+    let overAllDay = false;
+    let curDayIdx = dayIdx;
+    let curStart = origStart;
+    let curEnd = origEnd;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+      moved = true;
+      const deltaMin = Math.round(((dy / hourHeight) * 60) / 15) * 15;
+      if (type === "move") {
+        curDayIdx = pointerToDayIdx(ev.clientX, dayIdx);
+        const adRect = tbAllDayColsEl?.getBoundingClientRect();
+        overAllDay = Boolean(
+          adRect &&
+          ev.clientY >= adRect.top - 8 &&
+          ev.clientY <= adRect.bottom + 8 &&
+          ev.clientX >= adRect.left &&
+          ev.clientX <= adRect.right,
+        );
+        if (overAllDay) {
+          allDayDragOverIdx = curDayIdx;
+          tbGhost = null;
+          return;
+        }
+        allDayDragOverIdx = null;
+        curStart = Math.max(0, Math.min(1440 - dur, snap15(origStart + deltaMin)));
+        curEnd = Math.min(1440, curStart + dur);
+      } else if (type === "resize-start") {
+        curStart = Math.max(0, Math.min(origEnd - 15, snap15(origStart + deltaMin)));
+        curEnd = origEnd;
+      } else {
+        curStart = origStart;
+        curEnd = Math.max(origStart + 15, Math.min(1440, snap15(origEnd + deltaMin)));
+      }
+      tbGhost = {
+        type,
+        dayIdx: curDayIdx,
+        startMin: curStart,
+        endMin: curEnd,
+        title: item.title,
+        color: blk.border,
+      };
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const dropToAllDay = overAllDay ? allDayDragOverIdx : null;
+      allDayDragOverIdx = null;
+      tbGhost = null;
+      if (!moved) {
+        if (type === "move") openCalItem(item);
+        return;
+      }
+      const targetDate = gridDates[dropToAllDay ?? curDayIdx];
+      if (!targetDate) return;
+      if (dropToAllDay !== null) {
+        const dueIso = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0).toISOString();
+        void persistItemSchedule(item.uid, null, dueIso, true);
+        return;
+      }
+      const sIso = dateWithMinutesIso(targetDate, curStart);
+      const eIso = dateWithMinutesIso(targetDate, Math.min(1439, curEnd));
+      void persistItemSchedule(item.uid, sIso, eIso, false);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startSlotCreatePointer(e: PointerEvent, dayIdx: number) {
+    if (e.button !== 0 || tbCreateDraft) return;
+    const colEl = e.currentTarget as HTMLElement;
+    const rect = colEl.getBoundingClientRect();
+    const anchorMin = Math.max(0, Math.min(1425, Math.floor((((e.clientY - rect.top) / hourHeight) * 60) / 15) * 15));
+    const startY = e.clientY;
+    let curStart = anchorMin;
+    let curEnd = Math.min(1440, anchorMin + 60);
+
+    const onMove = (ev: PointerEvent) => {
+      if (Math.abs(ev.clientY - startY) < 6) return;
+      const endMin = Math.max(0, Math.min(1440, Math.round((((ev.clientY - rect.top) / hourHeight) * 60) / 15) * 15));
+      curStart = Math.min(anchorMin, endMin);
+      curEnd = Math.max(curStart + 15, Math.max(anchorMin + 15, endMin));
+      tbGhost = {
+        type: "create",
+        dayIdx,
+        startMin: curStart,
+        endMin: curEnd,
+        title: isEn() ? "New task" : "Новая задача",
+        color: "var(--accent-solid)",
+      };
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      tbGhost = null;
+      tbCreateDraft = { dayIdx, startMin: curStart, endMin: Math.max(curStart + 30, curEnd), title: "" };
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  async function submitTbCreate(e: Event) {
+    e.preventDefault();
+    const draft = tbCreateDraft;
+    tbCreateDraft = null;
+    if (!draft || !draft.title.trim()) return;
+    const targetDate = gridDates[draft.dayIdx];
+    if (!targetDate) return;
+    const startIso = dateWithMinutesIso(targetDate, draft.startMin);
+    const dueIso = dateWithMinutesIso(targetDate, Math.min(1439, draft.endMin));
+    const created = await store.quickAdd(draft.title.trim(), { dueAt: dueIso, allDay: false, ignoreViewContext: true });
+    if (created && created.uid) {
+      await persistItemSchedule(created.uid, startIso, dueIso, false);
+    } else {
+      await loadRange(true);
+    }
+  }
+
+  function dropOnTimedColumn(e: DragEvent, dayIdx: number) {
+    if (!draggedUid) return;
+    const uid = draggedUid;
+    draggedUid = null;
+    const targetDate = gridDates[dayIdx];
+    if (!targetDate) return;
+    const colEl = e.currentTarget as HTMLElement;
+    const rect = colEl.getBoundingClientRect();
+    const dropMin = Math.max(0, Math.min(1380, Math.floor((((e.clientY - rect.top) / hourHeight) * 60) / 15) * 15));
+    const startIso = dateWithMinutesIso(targetDate, dropMin);
+    const dueIso = dateWithMinutesIso(targetDate, Math.min(1439, dropMin + 60));
+    void persistItemSchedule(uid, startIso, dueIso, false);
+  }
+
+  function dropOnAllDayColumn(dayIdx: number) {
+    allDayDragOverIdx = null;
+    if (!draggedUid) return;
+    const uid = draggedUid;
+    draggedUid = null;
+    const targetDate = gridDates[dayIdx];
+    if (!targetDate) return;
+    const dueIso = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0).toISOString();
+    void persistItemSchedule(uid, null, dueIso, true);
+  }
+
+  const TB_HOURS = Array.from({ length: 24 }, (_, i) => i);
+
   const MAX_RANGE_CACHE = 16;
   const rangeCache = new Map<
     string,
@@ -326,6 +798,7 @@
     const dueIso = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hours, mins, 0).toISOString();
     await api.setItemDue(uid, dueIso, keepAllDay);
     await store.refreshAfterMutation(uid);
+    store.scheduleAutoSync();
     await loadRange(true);
   }
 
@@ -385,7 +858,7 @@
           onclick={() => store.openAiPanel("calendar", null, isEn() ? "Calendar & Schedule" : "Календарь и расписание")}
           title={isEn() ? "Calendar AI assistant" : "AI-ассистент по календарю"}
         >
-          <Icon name="sparkles" size={13} color="var(--accent)" />
+          <Icon name="sparkles" size={13} color="var(--accent-text)" />
           <span>AI</span>
         </button>
       {/if}
@@ -471,6 +944,241 @@
           </div>
         {/if}
       {/each}
+    </div>
+  {:else if isDesktopUi && (mode === "week" || mode === "day")}
+    <div class="tb-shell">
+      <div class="tb-header-row" style="--tb-cols: {gridDates.length};">
+        <div class="tb-corner">
+          <button
+            type="button"
+            class="tb-allday-toggle"
+            onclick={() => (allDayExpanded = !allDayExpanded)}
+            title={isEn() ? "Toggle all-day strip" : "Свернуть/развернуть «Весь день»"}
+          >
+            <span>{isEn() ? "All day" : "Весь день"}</span>
+            <Icon name={allDayExpanded ? "chevron-up" : "chevron-down"} size={11} />
+          </button>
+          <span class="tb-zoom-badge tabular" title={isEn() ? "Drag left time axis (LMB) or Ctrl+Wheel to zoom" : "Тяните левую шкалу времени ЛКМ или Ctrl+Колесо для масштаба"}>{hourHeight}px</span>
+        </div>
+        <div class="tb-days-head">
+          {#each gridDates as td (dayKey(td))}
+            {@const tk = dayKey(td)}
+            {@const isToday = tk === todayKey}
+            <div class="tb-day-hd" class:is-today={isToday}>
+              <span class="tb-dow">{td.toLocaleDateString(localeCode(), { weekday: "short" })}</span>
+              <span class="day-num tabular" class:today-badge={isToday}>{td.getDate()}</span>
+              {#if store.appPrefs.date_time.show_week_numbers}
+                <span class="week-num tabular">W{isoWeekNumber(td)}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+
+      {#if allDayExpanded}
+        <div class="tb-allday-row" style="--tb-cols: {gridDates.length};">
+          <div class="tb-allday-lbl">{isEn() ? "00–24h" : "Весь д."}</div>
+          <div class="tb-allday-cols" bind:this={tbAllDayColsEl}>
+            {#each gridDates as td, dIdx (dayKey(td))}
+              {@const tk = dayKey(td)}
+              {@const dayAllItems = (itemsByDay.get(tk) ?? []).filter((it) => isItemAllDayForGrid(it))}
+              {@const dayAllExt = (extByDay.get(tk) ?? []).filter((ev) => ev.all_day)}
+              <div
+                class="tb-allday-col"
+                class:drag-over={allDayDragOverIdx === dIdx}
+                role="region"
+                ondragover={(e) => { e.preventDefault(); allDayDragOverIdx = dIdx; }}
+                ondragleave={() => { if (allDayDragOverIdx === dIdx) allDayDragOverIdx = null; }}
+                ondrop={() => dropOnAllDayColumn(dIdx)}
+              >
+                {#each dayAllExt as ev (ev.id)}
+                  <div class="ext-pill" style="border-left: 2.5px solid {ev.color || 'var(--chart-cyan, #00d2ff)'}">
+                    <span class="truncate">{ev.title}</span>
+                  </div>
+                {/each}
+                {#each dayAllItems as it (it.uid)}
+                  <div
+                    class="cal-pill tb-allday-pill"
+                    class:done={it.status === "completed"}
+                    style="background: {pillBg(it)}; border-left: 2.5px solid {pillBorder(it)};"
+                    draggable="true"
+                    role="button"
+                    tabindex="0"
+                    ondragstart={() => (draggedUid = it.uid)}
+                    onclick={() => openCalItem(it)}
+                    onkeydown={(e) => e.key === "Enter" && openCalItem(it)}
+                    oncontextmenu={(e) => {
+                      e.preventDefault();
+                      store.contextMenu = { x: e.clientX, y: e.clientY, item: it };
+                    }}
+                  >
+                    <span class="truncate cal-t">{it.title}</span>
+                  </div>
+                {/each}
+                {#if addingDayKey === tk}
+                  <form class="cell-quick-form" onsubmit={(e) => submitDayQuickAdd(td, e)}>
+                    <input
+                      type="text"
+                      bind:value={addingTitle}
+                      placeholder={t("taskPlaceholder")}
+                      autofocus
+                      onblur={() => (addingDayKey = null)}
+                      onkeydown={(e) => e.key === "Escape" && (addingDayKey = null)}
+                    />
+                  </form>
+                {:else}
+                  <button type="button" class="tb-allday-add" onclick={() => createOnDay(tk)} title={t("add")}>+</button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      <div
+        class="tb-scroll"
+        bind:this={tbScrollEl}
+        onwheel={onTbWheel}
+      >
+        <div class="tb-canvas" style="height: {24 * hourHeight}px; --tb-cols: {gridDates.length};">
+          <div
+            class="tb-axis"
+            class:zooming={zoomActive}
+            role="separator"
+            aria-orientation="vertical"
+            title={isEn() ? "Drag vertically with LMB to zoom hour height (28–120px)" : "Тяните вверх/вниз с зажатой ЛКМ для изменения масштаба (28–120px)"}
+            onpointerdown={startAxisZoomDrag}
+          >
+            {#each TB_HOURS as hr (hr)}
+              <div class="tb-axis-hr tabular" style="top: {hr * hourHeight}px; height: {hourHeight}px;">
+                {#if hr > 0}<span>{String(hr).padStart(2, "0")}:00</span>{/if}
+              </div>
+            {/each}
+          </div>
+
+          <div class="tb-cols" bind:this={tbColsEl}>
+            {#each gridDates as td, dIdx (dayKey(td))}
+              {@const tk = dayKey(td)}
+              {@const isToday = tk === todayKey}
+              {@const blocks = computeDayTimedBlocks(td, itemsByDay.get(tk) ?? [], extByDay.get(tk) ?? [])}
+              <div
+                class="tb-col"
+                class:is-today={isToday}
+                role="region"
+                onpointerdown={(e) => startSlotCreatePointer(e, dIdx)}
+                ondragover={(e) => e.preventDefault()}
+                ondrop={(e) => dropOnTimedColumn(e, dIdx)}
+              >
+                {#each TB_HOURS as hr (hr)}
+                  <div class="tb-hour-line" style="top: {hr * hourHeight}px;"></div>
+                  <div class="tb-half-line" style="top: {(hr + 0.5) * hourHeight}px;"></div>
+                {/each}
+
+                {#if isToday}
+                  <div class="tb-now-line" style="top: {(nowMinutes / 60) * hourHeight}px;">
+                    <span class="tb-now-dot"></span>
+                  </div>
+                {/if}
+
+                {#each blocks as blk (blk.key)}
+                  {@const topPx = (blk.startMin / 60) * hourHeight}
+                  {@const heightPx = Math.max(22, ((blk.endMin - blk.startMin) / 60) * hourHeight - 2)}
+                  {@const widthPct = 100 / blk.laneCount}
+                  {@const leftPct = blk.lane * widthPct}
+                  <div
+                    class="tb-block"
+                    class:is-ext={blk.isExt}
+                    class:done={blk.done}
+                    style="top: {topPx}px; height: {heightPx}px; left: calc({leftPct}% + 2px); width: calc({widthPct}% - 4px); background: {blk.bg}; border-left-color: {blk.border};"
+                    role="button"
+                    tabindex="0"
+                    onpointerdown={(e) => startBlockPointer(e, "move", blk, dIdx)}
+                    oncontextmenu={(e) => {
+                      if (!blk.isExt && blk.item) {
+                        e.preventDefault();
+                        store.contextMenu = { x: e.clientX, y: e.clientY, item: blk.item };
+                      }
+                    }}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter" && !blk.isExt && blk.item) openCalItem(blk.item);
+                    }}
+                  >
+                    {#if !blk.isExt}
+                      <div
+                        class="tb-rh tb-rh-top"
+                        role="presentation"
+                        onpointerdown={(e) => startBlockPointer(e, "resize-start", blk, dIdx)}
+                      ></div>
+                    {/if}
+                    <div class="tb-blk-body">
+                      <div class="tb-blk-head">
+                        {#if !blk.isExt && blk.item}
+                          <button
+                            type="button"
+                            class="cal-chk"
+                            onpointerdown={(e) => e.stopPropagation()}
+                            onclick={async (e) => {
+                              e.stopPropagation();
+                              await store.toggleComplete(blk.item!.uid);
+                              await loadRange(true);
+                            }}
+                            title={isEn() ? "Mark complete" : "Отметить"}
+                          >
+                            {#if blk.done}<Icon name="check" size={9} strokeWidth={2.5} />{/if}
+                          </button>
+                        {/if}
+                        <span class="tb-blk-title truncate">{blk.title}</span>
+                      </div>
+                      {#if heightPx >= 36}
+                        <div class="tb-blk-time tabular">{fmtMinHm(blk.startMin)}–{fmtMinHm(blk.endMin)}</div>
+                      {/if}
+                    </div>
+                    {#if !blk.isExt}
+                      <div
+                        class="tb-rh tb-rh-bot"
+                        role="presentation"
+                        onpointerdown={(e) => startBlockPointer(e, "resize-end", blk, dIdx)}
+                      ></div>
+                    {/if}
+                  </div>
+                {/each}
+
+                {#if tbGhost && tbGhost.dayIdx === dIdx}
+                  <div
+                    class="tb-ghost"
+                    style="top: {(tbGhost.startMin / 60) * hourHeight}px; height: {Math.max(18, ((tbGhost.endMin - tbGhost.startMin) / 60) * hourHeight)}px; border-color: {tbGhost.color};"
+                  >
+                    <span class="truncate">{tbGhost.title}</span>
+                    <span class="tabular">{fmtMinHm(tbGhost.startMin)}–{fmtMinHm(tbGhost.endMin)}</span>
+                  </div>
+                {/if}
+
+                {#if tbCreateDraft && tbCreateDraft.dayIdx === dIdx}
+                  <form
+                    class="tb-create-pop"
+                    style="top: {Math.min(24 * hourHeight - 76, (tbCreateDraft.startMin / 60) * hourHeight)}px;"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onsubmit={submitTbCreate}
+                  >
+                    <div class="tb-create-time tabular">{fmtMinHm(tbCreateDraft.startMin)}–{fmtMinHm(tbCreateDraft.endMin)}</div>
+                    <input
+                      type="text"
+                      bind:value={tbCreateDraft.title}
+                      placeholder={t("taskPlaceholder")}
+                      autofocus
+                      onkeydown={(e) => { if (e.key === "Escape") tbCreateDraft = null; }}
+                    />
+                    <div class="tb-create-btns">
+                      <button type="button" onclick={() => (tbCreateDraft = null)}>{t("cancel")}</button>
+                      <button type="submit" class="primary">{t("add")}</button>
+                    </div>
+                  </form>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </div>
+      </div>
     </div>
   {:else}
     {#if mode === "month" || mode === "week"}
@@ -1238,5 +1946,311 @@
     font-size: 11.5px;
     font-weight: 600;
     margin-bottom: 2px;
+  }
+
+  /* BL-099: Desktop 24h time-blocking grid */
+  .tb-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-canvas);
+  }
+  .tb-header-row,
+  .tb-allday-row {
+    display: grid;
+    grid-template-columns: 74px 1fr;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    flex-shrink: 0;
+  }
+  .tb-corner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    border-right: 1px solid var(--border-subtle);
+  }
+  .tb-allday-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 9.5px;
+    color: var(--ink-muted);
+    padding: 1px 3px;
+    border-radius: 4px;
+  }
+  .tb-allday-toggle:hover {
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
+  }
+  .tb-zoom-badge {
+    font-size: 9.5px;
+    color: var(--accent-text);
+    opacity: 0.8;
+  }
+  .tb-days-head,
+  .tb-allday-cols {
+    display: grid;
+    grid-template-columns: repeat(var(--tb-cols, 7), minmax(0, 1fr));
+  }
+  .tb-day-hd {
+    padding: 6px 8px;
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tb-day-hd.is-today {
+    background: var(--accent-soft);
+  }
+  .tb-dow {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+  }
+  .tb-allday-lbl {
+    font-size: 10px;
+    color: var(--ink-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-right: 1px solid var(--border-subtle);
+    padding: 4px 2px;
+  }
+  .tb-allday-col {
+    border-right: 1px solid var(--border-subtle);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-height: 30px;
+    max-height: 110px;
+    overflow-y: auto;
+  }
+  .tb-allday-col.drag-over {
+    background: var(--accent-soft);
+    outline: 1px dashed var(--accent-border);
+    outline-offset: -1px;
+  }
+  .tb-allday-pill {
+    cursor: grab;
+  }
+  .tb-allday-add {
+    font-size: 11px;
+    color: var(--ink-muted);
+    text-align: left;
+    padding: 0 4px;
+    border-radius: 4px;
+    opacity: 0;
+  }
+  .tb-allday-col:hover .tb-allday-add {
+    opacity: 1;
+    background: var(--bg-interactive);
+  }
+  .tb-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    position: relative;
+  }
+  .tb-canvas {
+    display: grid;
+    grid-template-columns: 74px 1fr;
+    position: relative;
+    width: 100%;
+  }
+  .tb-axis {
+    position: relative;
+    border-right: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    cursor: ns-resize;
+    user-select: none;
+    touch-action: none;
+  }
+  .tb-axis:hover,
+  .tb-axis.zooming {
+    background: var(--accent-soft);
+  }
+  .tb-axis-hr {
+    position: absolute;
+    left: 0;
+    right: 0;
+    padding-right: 6px;
+    text-align: right;
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    transform: translateY(-7px);
+    pointer-events: none;
+  }
+  .tb-cols {
+    display: grid;
+    grid-template-columns: repeat(var(--tb-cols, 7), minmax(0, 1fr));
+    position: relative;
+    height: 100%;
+  }
+  .tb-col {
+    position: relative;
+    border-right: 1px solid var(--border-subtle);
+    height: 100%;
+    min-width: 0;
+    user-select: none;
+  }
+  .tb-col.is-today {
+    background: color-mix(in srgb, var(--accent-soft) 35%, transparent);
+  }
+  .tb-hour-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--border-subtle);
+    pointer-events: none;
+  }
+  .tb-half-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 1px dashed color-mix(in srgb, var(--border-subtle) 55%, transparent);
+    pointer-events: none;
+  }
+  .tb-now-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 2px solid var(--danger);
+    z-index: 6;
+    pointer-events: none;
+  }
+  .tb-now-dot {
+    position: absolute;
+    left: -4px;
+    top: -5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+  }
+  .tb-block {
+    position: absolute;
+    z-index: 4;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--border-default) 70%, transparent);
+    border-left: 3px solid var(--accent-solid);
+    overflow: hidden;
+    cursor: grab;
+    display: flex;
+    flex-direction: column;
+    transition: box-shadow 0.12s ease;
+  }
+  .tb-block:hover {
+    z-index: 8;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+  }
+  .tb-block.is-ext {
+    cursor: default;
+    opacity: 0.9;
+  }
+  .tb-block.done {
+    opacity: 0.48;
+    text-decoration: line-through;
+  }
+  .tb-blk-body {
+    padding: 3px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .tb-blk-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .tb-blk-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .tb-blk-time {
+    font-size: 9.5px;
+    color: var(--ink-secondary);
+  }
+  .tb-rh {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 6px;
+    cursor: ns-resize;
+    z-index: 2;
+  }
+  .tb-rh-top { top: 0; }
+  .tb-rh-bot { bottom: 0; }
+  .tb-ghost {
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    z-index: 12;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    border: 1.5px dashed var(--accent-border);
+    padding: 3px 6px;
+    display: flex;
+    flex-direction: column;
+    font-size: 10.5px;
+    color: var(--accent-text);
+    font-weight: 600;
+    pointer-events: none;
+  }
+  .tb-create-pop {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    z-index: 20;
+    background: var(--bg-overlay);
+    border: 1px solid var(--accent-border);
+    border-radius: 8px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  }
+  .tb-create-time {
+    font-size: 10.5px;
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .tb-create-pop input {
+    width: 100%;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+    outline: none;
+  }
+  .tb-create-btns {
+    display: flex;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .tb-create-btns button {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    color: var(--ink-secondary);
+  }
+  .tb-create-btns button.primary {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    font-weight: 600;
   }
 </style>

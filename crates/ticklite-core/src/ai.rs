@@ -501,6 +501,7 @@ pub fn build_agent_prompt(
 2. Запрещено изменять сущности с ai_protected/prot=true.\n\
 3. Для существующих объектов передавай точные uid/habit_uid/list_uid из контекста. При замене чек-листа (set_checklist/split_checklist, checklist_mode:\"replace\") не удаляй нужные пункты без причины, убирай явные дубли.\n\
 4. Для аналитических/рекомендательных вопросов можно вернуть ops:[] с содержательным advisory_markdown (Markdown), 2-5 insights и 2-4 follow_ups, либо совместить анализ с конкретными ops.\n\
+5. НЕ вызывай внешние инструменты, MCP-серверы, команды терминала или веб-поиск — все нужные данные уже переданы в КОНТЕКСТ ниже; сразу верни один JSON-объект.\n\
 Операции: create_task, create_subtask(parent_uid), update_task, move_task, set_priority, pin_task(pinned), set_schedule(start_at,due_at,clear_due,all_day,repeat_rrule,clear_repeat,reminders), batch_reschedule(item_uids,due_at,start_at,all_day,clear_due), add_tag, remove_tag, split_checklist, set_checklist(checklist,checklist_mode), complete_task, reopen_task, cancel_task, create_list, create_section(list_uid,section_name), create_tag, pin_tag(pinned), create_habit(title,goal,unit,repeat_rrule), update_habit(habit_uid,name,description,goal_value,goal_unit,target_days,reminder_times,section_name,repeat_rrule,archived), checkin_habit(habit_uid,day_key,value,status,note), update_focus_config(pomo_minutes,short_break_minutes,long_break_minutes,long_break_interval,daily_goal,auto_start_break,auto_start_pomo,pink_noise_enabled), create_filter(title,date_scope), create_template(title,checklist).{custom_block}\n\n\
 ЗАПРОС:\n{user_prompt}\n\n\
 КОНТЕКСТ:\n{ctx_str}"
@@ -2110,15 +2111,16 @@ fn apply_changeset_inner(
         "blocked"
     };
     db.conn.execute(
-        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, diff_json, changeset_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, diff_json, changeset_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?10)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            ops_applied = excluded.ops_applied,
            ops_blocked = excluded.ops_blocked,
            summary = excluded.summary,
            diff_json = excluded.diff_json,
-           changeset_json = COALESCE(excluded.changeset_json, agent_runs.changeset_json)",
+           changeset_json = COALESCE(excluded.changeset_json, agent_runs.changeset_json),
+           updated_at = excluded.updated_at",
         params![
             run_uid,
             provider,
@@ -2141,6 +2143,7 @@ fn apply_changeset_inner(
             params![run_uid, snap_json],
         )?;
     }
+    let _ = db.append_agent_run_op(&run_uid);
     let keep_limit = db
         .get_app_prefs()
         .map(|p| p.ai.history_limit)
@@ -2343,9 +2346,10 @@ fn rollback_agent_run_inner(
 
     let now = Utc::now().to_rfc3339();
     db.conn.execute(
-        "UPDATE agent_runs SET status = 'rolled_back', rolled_back_at = ?2 WHERE id = ?1",
+        "UPDATE agent_runs SET status = 'rolled_back', rolled_back_at = ?2, updated_at = ?2 WHERE id = ?1",
         params![run_id, now],
     )?;
+    let _ = db.append_agent_run_op(run_id);
 
     Ok(AiApplyResultDto {
         run_id: run_id.to_string(),
@@ -2379,7 +2383,7 @@ pub fn prune_agent_runs(db: &Database, max_keep: usize) -> Result<usize> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_proposed_agent_run(
-    db: &Database,
+    db: &mut Database,
     run_id: &str,
     provider: &str,
     model_id: &str,
@@ -2390,18 +2394,24 @@ pub fn record_proposed_agent_run(
     changeset: &AiChangeSetDto,
     diff: &AiDiffPreviewDto,
     est_input_tokens: usize,
+    source_device: Option<&str>,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     let changeset_json = serde_json::to_string(changeset)?;
     let diff_json = serde_json::to_string(diff)?;
     let scope_norm = if scope.trim().is_empty() { "all" } else { scope.trim() };
+    let src_dev = source_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| db.device_id().to_string());
     db.conn.execute(
         "INSERT INTO agent_runs(
             id, provider, model_id, session_id, prompt, summary, status,
             ops_applied, ops_blocked, created_at, diff_json,
-            scope, scope_id, changeset_json, est_input_tokens
+            scope, scope_id, changeset_json, est_input_tokens, source_device, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'proposed', 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'proposed', 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?8)
          ON CONFLICT(id) DO UPDATE SET
             provider = excluded.provider,
             model_id = excluded.model_id,
@@ -2413,7 +2423,9 @@ pub fn record_proposed_agent_run(
             scope = excluded.scope,
             scope_id = excluded.scope_id,
             changeset_json = excluded.changeset_json,
-            est_input_tokens = excluded.est_input_tokens",
+            est_input_tokens = excluded.est_input_tokens,
+            source_device = COALESCE(excluded.source_device, agent_runs.source_device),
+            updated_at = excluded.updated_at",
         params![
             run_id,
             provider,
@@ -2427,9 +2439,11 @@ pub fn record_proposed_agent_run(
             scope_norm,
             scope_id,
             changeset_json,
-            est_input_tokens as i64
+            est_input_tokens as i64,
+            src_dev
         ],
     )?;
+    let _ = db.append_agent_run_op(run_id);
     let keep_limit = db
         .get_app_prefs()
         .map(|p| p.ai.history_limit)
@@ -2438,7 +2452,7 @@ pub fn record_proposed_agent_run(
     Ok(())
 }
 
-pub fn dismiss_agent_run(db: &Database, run_id: &str) -> Result<bool> {
+pub fn dismiss_agent_run(db: &mut Database, run_id: &str) -> Result<bool> {
     let deleted = db.conn.execute(
         "DELETE FROM agent_runs WHERE id = ?1 AND status IN ('proposed', 'failed', 'blocked')",
         [run_id],
@@ -2447,6 +2461,7 @@ pub fn dismiss_agent_run(db: &Database, run_id: &str) -> Result<bool> {
         let _ = db
             .conn
             .execute("DELETE FROM agent_run_snapshots WHERE run_id = ?1", [run_id]);
+        let _ = db.append_agent_run_delete_op(run_id);
     }
     Ok(deleted > 0)
 }
@@ -2457,7 +2472,8 @@ pub fn list_agent_runs(db: &Database, limit: usize) -> Result<Vec<AiRunRecordDto
                 r.status, r.ops_applied, r.ops_blocked,
                 EXISTS(SELECT 1 FROM agent_run_snapshots s WHERE s.run_id = r.id) AS has_snap,
                 r.created_at, r.rolled_back_at, r.diff_json,
-                COALESCE(r.scope, 'all'), r.scope_id, r.changeset_json, COALESCE(r.est_input_tokens, 0)
+                COALESCE(r.scope, 'all'), r.scope_id, r.changeset_json,
+                COALESCE(r.est_input_tokens, 0), r.source_device
          FROM agent_runs r
          ORDER BY r.created_at DESC, r.rowid DESC
          LIMIT ?1",
@@ -2491,26 +2507,39 @@ pub fn list_agent_runs(db: &Database, limit: usize) -> Result<Vec<AiRunRecordDto
             scope_id: r.get(14)?,
             changeset,
             est_input_tokens: r.get::<_, i64>(16)?.max(0) as usize,
+            source_device: r.get(17)?,
         })
     })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_failed_agent_run(
-    db: &Database,
+    db: &mut Database,
     run_id: &str,
     provider: &str,
     model_id: &str,
     prompt: &str,
     error_summary: &str,
+    source_device: Option<&str>,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
+    let src_dev = source_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| db.device_id().to_string());
     db.conn.execute(
-        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at)
-         VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'failed', 0, 0, ?6)
-         ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, status = 'failed'",
-        params![run_id, provider, model_id, prompt, error_summary, now],
+        "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, source_device, updated_at)
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'failed', 0, 0, ?6, ?7, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+            summary = excluded.summary,
+            status = 'failed',
+            source_device = COALESCE(excluded.source_device, agent_runs.source_device),
+            updated_at = excluded.updated_at",
+        params![run_id, provider, model_id, prompt, error_summary, now, src_dev],
     )?;
+    let _ = db.append_agent_run_op(run_id);
     let keep_limit = db
         .get_app_prefs()
         .map(|p| p.ai.history_limit)
@@ -3176,7 +3205,7 @@ mod tests {
             };
             let diff = preview_changeset(&db, &cs).unwrap();
             record_proposed_agent_run(
-                &db,
+                &mut db,
                 &format!("run_{i}"),
                 "desktop_relay",
                 "gemini-4-neon-high",
@@ -3187,6 +3216,7 @@ mod tests {
                 &cs,
                 &diff,
                 1234 + i,
+                Some("phone-1"),
             )
             .unwrap();
         }
@@ -3223,10 +3253,86 @@ mod tests {
         assert!(r5.can_rollback);
 
         // Dismissing applied run must fail-safe (delete nothing); dismissing proposed run works.
-        assert!(!dismiss_agent_run(&db, "run_5").unwrap());
-        assert!(dismiss_agent_run(&db, "run_4").unwrap());
+        assert!(!dismiss_agent_run(&mut db, "run_5").unwrap());
+        assert!(dismiss_agent_run(&mut db, "run_4").unwrap());
         let runs_final = list_agent_runs(&db, 20).unwrap();
         assert_eq!(runs_final.len(), 4);
         assert!(runs_final.iter().all(|r| r.id != "run_4"));
+    }
+
+    #[test]
+    fn test_agent_run_sync_op_roundtrip() {
+        let mut phone = Database::open_in_memory("phone-dev").unwrap();
+        phone.ensure_default_inbox().unwrap();
+        let inbox = phone.default_inbox_uid().unwrap();
+
+        let cs = AiChangeSetDto {
+            summary: "Plan from phone".into(),
+            ops: vec![AiProposalOpDto {
+                op: "create_task".into(),
+                title: Some("Synced AI Task".into()),
+                list_uid: Some(inbox.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let diff = preview_changeset(&phone, &cs).unwrap();
+        record_proposed_agent_run(
+            &mut phone,
+            "sync_run_1",
+            "desktop_relay",
+            "gemini-4-neon-low",
+            Some("sid-sync"),
+            "today",
+            None,
+            "Organize today",
+            &cs,
+            &diff,
+            888,
+            Some("phone-dev"),
+        )
+        .unwrap();
+
+        let ops1: Vec<ticklite_sync_proto::SyncOp> = phone.pending_ops(50).unwrap().into_iter().map(|(_, o)| o).collect();
+        assert!(ops1.iter().any(|o| o.entity_type == "agent_run" && o.entity_uid == "sync_run_1"));
+
+        let mut desktop = Database::open_in_memory("desktop-dev").unwrap();
+        desktop.ensure_default_inbox().unwrap();
+        desktop.apply_remote_ops(&ops1).unwrap();
+
+        let d_runs = list_agent_runs(&desktop, 20).unwrap();
+        assert_eq!(d_runs.len(), 1);
+        assert_eq!(d_runs[0].id, "sync_run_1");
+        assert_eq!(d_runs[0].status, "proposed");
+        assert_eq!(d_runs[0].source_device.as_deref(), Some("phone-dev"));
+        assert_eq!(d_runs[0].est_input_tokens, 888);
+        assert!(d_runs[0].changeset.is_some());
+
+        // Apply on desktop -> status transitions to applied and propagates back
+        let cs_re = d_runs[0].changeset.clone().unwrap();
+        apply_changeset(
+            &mut desktop,
+            Some("sync_run_1"),
+            "desktop_relay",
+            "gemini-4-neon-low",
+            Some("sid-sync"),
+            "Organize today",
+            &cs_re,
+        )
+        .unwrap();
+        let ops2: Vec<ticklite_sync_proto::SyncOp> = desktop.pending_ops(50).unwrap().into_iter().map(|(_, o)| o).collect();
+        phone.apply_remote_ops(&ops2).unwrap();
+        let p_runs = list_agent_runs(&phone, 20).unwrap();
+        assert_eq!(p_runs[0].status, "applied");
+        assert_eq!(p_runs[0].ops_applied, 1);
+
+        // Snapshot export/import also carries recent agent_runs
+        let (gz, _) = desktop.export_sync_snapshot_gz().unwrap();
+        let mut fresh = Database::open_in_memory("fresh-dev").unwrap();
+        fresh.import_sync_snapshot_gz(&gz).unwrap();
+        let f_runs = list_agent_runs(&fresh, 20).unwrap();
+        assert_eq!(f_runs.len(), 1);
+        assert_eq!(f_runs[0].id, "sync_run_1");
+        assert_eq!(f_runs[0].status, "applied");
     }
 }

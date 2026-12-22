@@ -187,7 +187,18 @@ impl FocusStateMachine {
             self.linked_item_title = item_title;
         }
         let mut transitions = Vec::new();
-        if self.phase == FocusPhase::Idle {
+        if matches!(self.phase, FocusPhase::Idle | FocusPhase::ShortBreak | FocusPhase::LongBreak) {
+            if matches!(self.phase, FocusPhase::ShortBreak | FocusPhase::LongBreak) && self.elapsed_secs > 0 {
+                transitions.push(FocusTransition {
+                    signal: FocusSignal::BreakEnd {
+                        is_long: self.phase == FocusPhase::LongBreak,
+                    },
+                    item_uid: self.linked_item_uid.clone(),
+                    item_title: self.linked_item_title.clone(),
+                    duration_secs: self.elapsed_secs,
+                    completed_in_cycle: self.completed_in_cycle,
+                });
+            }
             self.mode = FocusMode::Pomodoro;
             self.phase = FocusPhase::Focus;
             self.elapsed_secs = 0;
@@ -302,27 +313,27 @@ impl FocusStateMachine {
         }
         let was_long = self.phase == FocusPhase::LongBreak;
         let elapsed = self.elapsed_secs;
+        self.mode = FocusMode::Pomodoro;
         self.phase = FocusPhase::Focus;
         self.elapsed_secs = 0;
         self.target_secs = self.config.pomo_minutes * 60;
-        self.running = self.config.auto_pomo;
-        let mut transitions = vec![FocusTransition {
-            signal: FocusSignal::BreakEnd { is_long: was_long },
-            item_uid: self.linked_item_uid.clone(),
-            item_title: self.linked_item_title.clone(),
-            duration_secs: elapsed,
-            completed_in_cycle: self.completed_in_cycle,
-        }];
-        if self.config.auto_pomo {
-            transitions.push(FocusTransition {
+        self.running = true;
+        vec![
+            FocusTransition {
+                signal: FocusSignal::BreakEnd { is_long: was_long },
+                item_uid: self.linked_item_uid.clone(),
+                item_title: self.linked_item_title.clone(),
+                duration_secs: elapsed,
+                completed_in_cycle: self.completed_in_cycle,
+            },
+            FocusTransition {
                 signal: FocusSignal::PomoStart,
                 item_uid: self.linked_item_uid.clone(),
                 item_title: self.linked_item_title.clone(),
                 duration_secs: self.target_secs,
                 completed_in_cycle: self.completed_in_cycle,
-            });
-        }
-        transitions
+            },
+        ]
     }
 
     pub fn stop_series(&mut self) -> Vec<FocusTransition> {
@@ -743,19 +754,18 @@ mod tests {
         assert_eq!(sm.phase, FocusPhase::ShortBreak);
         assert_eq!(sm.completed_in_cycle, 1);
 
-        // Skip break: enters Focus ready state and preserves cycle + linked task
+        // Skip break: immediately enters & starts Focus, preserving cycle + linked task
         let t_skip = sm.skip_break();
-        assert_eq!(t_skip.len(), 1);
+        assert_eq!(t_skip.len(), 2);
         assert_eq!(t_skip[0].signal, FocusSignal::BreakEnd { is_long: false });
+        assert_eq!(t_skip[1].signal, FocusSignal::PomoStart);
         assert_eq!(sm.phase, FocusPhase::Focus);
-        assert!(!sm.running);
+        assert!(sm.running);
         assert_eq!(sm.remaining_secs_for_test(), 60);
         assert_eq!(sm.completed_in_cycle, 1);
         assert_eq!(sm.linked_item_uid.as_deref(), Some("t1"));
 
-        // Start second focus, then stop entire series
-        sm.toggle_pause();
-        assert!(sm.running);
+        // Stop entire series
         let t_stop = sm.stop_series();
         assert_eq!(t_stop.len(), 1);
         assert_eq!(t_stop[0].signal, FocusSignal::PomoStop);
@@ -828,6 +838,84 @@ mod tests {
         assert!(sm5_r.running);
         assert_eq!(sm5_r.phase, FocusPhase::Stopwatch);
         assert_eq!(sm5_r.elapsed_secs, 130);
+    }
+
+    #[test]
+    fn test_start_focus_from_break_forces_focus_phase() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 1;
+        cfg.short_break_minutes = 5;
+        cfg.long_break_minutes = 15;
+        cfg.long_break_interval = 2;
+        cfg.auto_break = false;
+
+        let mut sm = FocusStateMachine::new(cfg);
+        // Idle -> Focus -> finish -> paused ShortBreak
+        sm.start_focus(Some("t1".into()), Some("Task 1".into()));
+        for _ in 0..60 {
+            sm.tick_one_sec();
+        }
+        assert_eq!(sm.phase, FocusPhase::ShortBreak);
+        assert!(!sm.running);
+
+        // Starting focus on a new task while in ShortBreak forces Focus immediately
+        let tr = sm.start_focus(Some("t2".into()), Some("Task 2".into()));
+        assert_eq!(sm.phase, FocusPhase::Focus);
+        assert!(sm.running);
+        assert_eq!(sm.elapsed_secs, 0);
+        assert_eq!(sm.target_secs, 60);
+        assert_eq!(sm.linked_item_uid.as_deref(), Some("t2"));
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].signal, FocusSignal::PomoStart);
+
+        // Finish 2nd focus -> paused LongBreak
+        for _ in 0..60 {
+            sm.tick_one_sec();
+        }
+        assert_eq!(sm.phase, FocusPhase::LongBreak);
+        assert!(!sm.running);
+
+        // Start active break, advance 10s, then force-start focus on t3
+        sm.toggle_pause();
+        for _ in 0..10 {
+            sm.tick_one_sec();
+        }
+        assert!(sm.running);
+        let tr2 = sm.start_focus(Some("t3".into()), Some("Task 3".into()));
+        assert_eq!(sm.phase, FocusPhase::Focus);
+        assert!(sm.running);
+        assert_eq!(sm.elapsed_secs, 0);
+        assert_eq!(sm.target_secs, 60);
+        assert_eq!(sm.linked_item_uid.as_deref(), Some("t3"));
+        assert_eq!(tr2.len(), 2);
+        assert_eq!(tr2[0].signal, FocusSignal::BreakEnd { is_long: true });
+        assert_eq!(tr2[1].signal, FocusSignal::PomoStart);
+    }
+
+    #[test]
+    fn test_skip_break_immediately_starts_next_focus_regardless_of_auto_pomo() {
+        for auto_pomo in [false, true] {
+            let mut cfg = FocusConfig::default();
+            cfg.pomo_minutes = 2;
+            cfg.short_break_minutes = 1;
+            cfg.auto_pomo = auto_pomo;
+
+            let mut sm = FocusStateMachine::new(cfg);
+            sm.start_focus(Some("t1".into()), Some("Task".into()));
+            for _ in 0..120 {
+                sm.tick_one_sec();
+            }
+            assert_eq!(sm.phase, FocusPhase::ShortBreak);
+
+            let tr = sm.skip_break();
+            assert_eq!(sm.phase, FocusPhase::Focus);
+            assert!(sm.running, "auto_pomo={auto_pomo} must still start Focus on skip_break");
+            assert_eq!(sm.elapsed_secs, 0);
+            assert_eq!(sm.target_secs, 120);
+            assert_eq!(tr.len(), 2);
+            assert_eq!(tr[0].signal, FocusSignal::BreakEnd { is_long: false });
+            assert_eq!(tr[1].signal, FocusSignal::PomoStart);
+        }
     }
 }
 

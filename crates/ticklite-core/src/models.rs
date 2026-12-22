@@ -1126,6 +1126,27 @@ impl Default for AiPrefsDto {
     }
 }
 
+fn default_mobile_quick_ball_opacity() -> u8 {
+    85
+}
+
+fn default_calendar_hour_height() -> u16 {
+    56
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct CustomThemeProfileDto {
+    pub id: String,
+    pub name: String,
+    pub base_theme: String,
+    pub accent: Option<String>,
+    pub background: Option<String>,
+    pub foreground: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPrefsDto {
@@ -1198,6 +1219,14 @@ pub struct AppPrefsDto {
     pub mobile_bottom_nav_labels: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub custom_theme_profiles: Vec<CustomThemeProfileDto>,
+    #[serde(default)]
+    pub active_custom_profile_id: Option<String>,
+    #[serde(default = "default_mobile_quick_ball_opacity")]
+    pub mobile_quick_ball_opacity: u8,
+    #[serde(default = "default_calendar_hour_height")]
+    pub calendar_hour_height: u16,
 }
 
 impl Default for AppPrefsDto {
@@ -1265,6 +1294,10 @@ impl Default for AppPrefsDto {
             mobile_ongoing_notif: false,
             mobile_bottom_nav_labels: true,
             onboarding_completed: false,
+            custom_theme_profiles: Vec::new(),
+            active_custom_profile_id: None,
+            mobile_quick_ball_opacity: default_mobile_quick_ball_opacity(),
+            calendar_hour_height: default_calendar_hour_height(),
         }
     }
 }
@@ -1778,6 +1811,8 @@ pub struct AiRunRecordDto {
     pub changeset: Option<AiChangeSetDto>,
     #[serde(default)]
     pub est_input_tokens: usize,
+    #[serde(default)]
+    pub source_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2015,6 +2050,91 @@ pub struct StatsHabitSectionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct StatsDayTaskDto {
+    pub uid: String,
+    pub title: String,
+    pub list_uid: String,
+    pub list_name: Option<String>,
+    pub list_color: Option<String>,
+    pub priority: String,
+    pub status: String,
+    pub completed_at: Option<String>,
+    pub due_at: Option<String>,
+    pub time_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsDaySessionDto {
+    pub id: String,
+    pub item_uid: Option<String>,
+    pub item_title: Option<String>,
+    pub list_name: Option<String>,
+    pub list_color: Option<String>,
+    pub started_at: String,
+    pub ended_at: String,
+    pub start_label: String,
+    pub end_label: String,
+    pub duration_min: i64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsDayHabitDto {
+    pub uid: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub value: f64,
+    pub goal: f64,
+    pub unit: Option<String>,
+    pub done: bool,
+    pub current_streak: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsDayHourDto {
+    pub hour: u32,
+    pub label: String,
+    pub focus_minutes: i64,
+    pub pomo_count: i64,
+    pub tasks_completed: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsDayDetailDto {
+    pub date: String,
+    pub completed_count: i64,
+    pub planned_open_count: i64,
+    pub overdue_count: i64,
+    pub focus_minutes: i64,
+    pub pomo_count: i64,
+    pub daily_goal_pomo: u32,
+    pub avg_7d_completed: f64,
+    pub avg_7d_focus_minutes: f64,
+    pub prev_day_completed: i64,
+    pub prev_day_focus_minutes: i64,
+    pub habits_done: i64,
+    pub habits_total: i64,
+    pub day_score: i64,
+    pub peak_hour: Option<u32>,
+    pub peak_hour_minutes: i64,
+    pub hourly: Vec<StatsDayHourDto>,
+    pub completed_tasks: Vec<StatsDayTaskDto>,
+    pub planned_tasks: Vec<StatsDayTaskDto>,
+    pub focus_sessions: Vec<StatsDaySessionDto>,
+    pub habits: Vec<StatsDayHabitDto>,
+    pub by_list_focus: Vec<StatsBreakdownRow>,
+    pub by_list_tasks: Vec<StatsBreakdownRow>,
+    pub by_priority_tasks: Vec<StatsBreakdownRow>,
+    pub last_7_days: Vec<StatsTrendPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct StatisticsBundleDto {
     pub period: String,
     pub from_date: String,
@@ -2024,4 +2144,6 @@ pub struct StatisticsBundleDto {
     pub tasks: StatsTaskSectionDto,
     pub focus: StatsFocusSectionDto,
     pub habits: StatsHabitSectionDto,
+    #[serde(default)]
+    pub day_detail: Option<StatsDayDetailDto>,
 }

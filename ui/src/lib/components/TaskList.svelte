@@ -551,11 +551,15 @@
   });
 
   $effect(() => {
-    const present = new Set(
-      flatRows.rows
-        .filter((r): r is Extract<FlatRow, { kind: "item" }> => r.kind === "item")
-        .map((r) => r.item.uid),
-    );
+    const present = new Set<string>();
+    for (const it of mergedItems) {
+      present.add(it.uid);
+    }
+    for (const list of Object.values(subtaskTreeMap)) {
+      for (const s of list) {
+        present.add(s.uid);
+      }
+    }
     const cur = selectedUids;
     const keys = Object.keys(cur);
     if (keys.some((k) => !present.has(k))) {
@@ -564,6 +568,39 @@
         if (cur[k] && present.has(k)) next[k] = true;
       }
       selectedUids = next;
+    }
+  });
+
+  function selectAllInCurrentView() {
+    const next: Record<string, boolean> = {};
+    for (const it of mergedItems) {
+      next[it.uid] = true;
+    }
+    for (const list of Object.values(subtaskTreeMap)) {
+      for (const s of list) {
+        next[s.uid] = true;
+      }
+    }
+    selectedUids = next;
+    window.getSelection()?.removeAllRanges();
+  }
+
+  let lastSelectAllSeq = 0;
+  $effect(() => {
+    const seq = store.mobileSelectAllSeq;
+    if (seq > lastSelectAllSeq) {
+      lastSelectAllSeq = seq;
+      selectAllInCurrentView();
+    }
+  });
+
+  $effect(() => {
+    const pUid = store.lastCreatedSubtaskParentUid;
+    if (pUid) {
+      if (collapsedParents[pUid]) {
+        collapsedParents = { ...collapsedParents, [pUid]: false };
+      }
+      store.lastCreatedSubtaskParentUid = null;
     }
   });
 
@@ -584,6 +621,13 @@
   });
 
   let viewCtx = $derived(store.deriveQuickAddContext());
+  let qaListObj = $derived(qaListUid ? store.sidebar?.lists.find((l) => l.uid === qaListUid) ?? null : null);
+  let qaDupListChip = $derived(
+    Boolean(qaGroupChipLabel && qaListObj && qaGroupChipLabel.trim().toLowerCase() === qaListObj.name.trim().toLowerCase()),
+  );
+  let qaDupViewChip = $derived(
+    Boolean(qaGroupChipLabel && viewCtx.label && qaGroupChipLabel.trim().toLowerCase() === viewCtx.label.trim().toLowerCase()),
+  );
   let ignoreViewContext = $state(false);
 
   $effect(() => {
@@ -1029,6 +1073,7 @@
     previewSeq += 1;
     const txt = quickInput.trim();
     if (!txt) return;
+    const parentUid = store.quickAddParent?.uid ?? null;
     const opts = {
       listUid: qaListUid ?? undefined,
       sectionUid: qaSectionUid ?? undefined,
@@ -1038,6 +1083,7 @@
       tags: qaTags.length > 0 ? [...qaTags] : undefined,
       repeatRrule: qaRepeatRrule ?? undefined,
       ignoreViewContext: ignoreViewContext || undefined,
+      parentUid: parentUid ?? undefined,
     };
     quickInput = "";
     nlpPreview = null;
@@ -1051,6 +1097,7 @@
     qaRepeatRrule = null;
     qaPicker = null;
     ignoreViewContext = false;
+    store.clearSubtaskQuickAdd();
     store.closeMobileQuickAdd();
     await store.quickAdd(txt, opts);
   }
@@ -1155,9 +1202,35 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && selectedCount > 0) {
-      selectedUids = {};
-      bulkSubMode = "none";
+    if ((e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A")) {
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target?.closest('input, textarea, select, [contenteditable="true"], .cm-editor, .modal-backdrop, .cp-backdrop, .ai-drawer'),
+      );
+      if (
+        !inEditable &&
+        store.activeTab === "tasks" &&
+        !store.settingsModalOpen &&
+        !store.commandPaletteOpen &&
+        !store.aiPanelOpen &&
+        !store.focusSettingsOpen &&
+        !store.onboardingOpen &&
+        !store.contextMenu &&
+        !platform.caps.is_mobile
+      ) {
+        e.preventDefault();
+        selectAllInCurrentView();
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      if (store.quickAddParent) {
+        store.clearSubtaskQuickAdd();
+      } else if (selectedCount > 0) {
+        selectedUids = {};
+        bulkSubMode = "none";
+        store.mobileSelectMode = false;
+      }
     }
   }}
 />
@@ -1327,8 +1400,17 @@
     onclick={(e) => e.stopPropagation()}
   >
     <form class="quick-card" class:focused={qaFocused} onsubmit={submitQuickAdd}>
-      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaGroupChipLabel || qaListUid || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+      {#if store.quickAddParent || ((viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip) || qaGroupChipLabel || (qaListUid && !qaDupListChip) || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
         <div class="qa-chips">
+          {#if store.quickAddParent}
+            <span class="qa-chip accent qa-parent-chip" title={isEn() ? "Creating subtask for this parent task" : "Создание подзадачи для родительской задачи"}>
+              <Icon name="subtask" size={11} />
+              <span class="truncate">↳ {store.quickAddParent.title}</span>
+              <button type="button" class="chip-x" onclick={() => store.clearSubtaskQuickAdd()} aria-label={isEn() ? "Cancel subtask mode" : "Отменить режим подзадачи"}>
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          {/if}
           {#if qaGroupChipLabel}
             <span class="qa-chip accent">
               <Icon name="plus" size={10} />
@@ -1349,7 +1431,7 @@
               </button>
             </span>
           {/if}
-          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip}
             <span class="qa-chip ctx-chip" title={isEn() ? "Current view context (click × to add without binding)" : "Контекст текущего раздела (нажмите ×, чтобы добавить без привязки)"}>
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "sparkles"} size={11} />
               <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
@@ -1363,11 +1445,10 @@
               </button>
             </span>
           {/if}
-          {#if qaListUid}
-            {@const lst = store.sidebar?.lists.find((l) => l.uid === qaListUid)}
+          {#if qaListUid && !qaDupListChip}
             <span class="qa-chip">
               <Icon name="folder" size={11} />
-              <span>{lst?.name ?? (isEn() ? "List" : "Список")}</span>
+              <span>{qaListObj?.name ?? (isEn() ? "List" : "Список")}</span>
               <button type="button" class="chip-x" onclick={() => (qaListUid = null)}><Icon name="close" size={10} /></button>
             </span>
           {/if}
@@ -1531,7 +1612,7 @@
               {@const checked = qaTags.some((t) => t.toLowerCase() === tg.label.toLowerCase())}
               <button type="button" onclick={() => toggleQaTag(tg.label)}>
                 <span>#{tg.label}</span>
-                {#if checked}<Icon name="check" size={13} color="var(--accent)" />{/if}
+                {#if checked}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
               </button>
             {/each}
           </div>
@@ -1540,7 +1621,7 @@
             {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
               <button type="button" onclick={() => { qaListUid = lst.uid; qaPicker = null; }}>
                 <span>{lst.name}</span>
-                {#if qaListUid === lst.uid}<Icon name="check" size={13} color="var(--accent)" />{/if}
+                {#if qaListUid === lst.uid}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
               </button>
             {/each}
           </div>
@@ -1607,7 +1688,7 @@
     >
       {#if pullDistance > 8 || store.syncing}
         <div class="pull-sync-bar" style={pullDistance > 8 ? `height:${Math.max(28, pullDistance)}px;` : "height:28px;"}>
-          <Icon name="refresh" size={14} color="var(--accent)" />
+          <Icon name="refresh" size={14} color="var(--accent-text)" />
           <span>{store.syncing ? t("syncing") : pullDistance >= 64 ? t("releaseToSync") : t("pullToRefresh")}</span>
         </div>
       {/if}
@@ -1803,8 +1884,8 @@
 
                 <div class="row-main">
                   <div class="row-title">
-                    {#if item.pinned}<span class="pin"><Icon name="pin" size={12} color="var(--accent)" /></span>{/if}
-                    {#if item.ai_protected}<span class="pin" title={isEn() ? "Protected by AI shield" : "Защищено щитом AI"}><Icon name="shield" size={11} color="var(--accent)" /></span>{/if}
+                    {#if item.pinned}<span class="pin"><Icon name="pin" size={12} color="var(--accent-text)" /></span>{/if}
+                    {#if item.ai_protected}<span class="pin" title={isEn() ? "Protected by AI shield" : "Защищено щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>{/if}
                     {#if item.kind === "note"}<span class="kind-pill"><Icon name="note" size={12} color="var(--accent-text)" /></span>{/if}
                     <span class="title-text">{item.title}</span>
                   </div>
@@ -2003,6 +2084,9 @@
       onclick={(e) => e.stopPropagation()}
     >
       <span class="bulk-cnt tabular">{isEn() ? "Selected:" : "Выбрано:"} {selectedCount}</span>
+      <button type="button" onclick={selectAllInCurrentView} title={isEn() ? "Select all in view (Ctrl+A)" : "Выделить все в списке (Ctrl+A)"}>
+        <Icon name="check-square" size={13} /> {isEn() ? "All" : "Все"}
+      </button>
       <button type="button" onclick={() => { const d = new Date(); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for today" : "На сегодня"}>
         <Icon name="sun" size={13} /> {isEn() ? "Today" : "Сегодня"}
       </button>
@@ -2170,8 +2254,17 @@
           autocomplete="off"
         />
       </div>
-      {#if ((viewCtx.label || contextTagLabel) && !ignoreViewContext) || qaGroupChipLabel || qaListUid || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
+      {#if store.quickAddParent || ((viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip) || qaGroupChipLabel || qaListUid || qaSectionUid || qaDueAt || qaPriority !== "none" || qaRepeatRrule || qaTags.length > 0 || (nlpPreview && (nlpPreview.due_at || nlpPreview.tags.length > 0 || nlpPreview.priority !== "none" || nlpPreview.repeat_rrule))}
         <div class="qa-chips mqa-chips">
+          {#if store.quickAddParent}
+            <span class="qa-chip accent qa-parent-chip">
+              <Icon name="subtask" size={11} />
+              <span class="truncate">↳ {store.quickAddParent.title}</span>
+              <button type="button" class="chip-x" onclick={() => store.clearSubtaskQuickAdd()}>
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          {/if}
           {#if qaGroupChipLabel}
             <span class="qa-chip accent">
               <Icon name="plus" size={10} />
@@ -2192,7 +2285,7 @@
               </button>
             </span>
           {/if}
-          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext}
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip}
             <span class="qa-chip ctx-chip">
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "calendar"} size={11} />
               <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
@@ -3617,7 +3710,19 @@
     padding-bottom: 98px;
   }
   :global(html.is-mobile-ui) .virtual-scroll.has-bulk-bar {
-    padding-bottom: 164px;
+    padding-bottom: 184px;
+  }
+  :global(html.is-mobile-ui) .bulk-bar {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: calc(68px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    z-index: 62;
+    padding: 8px;
+    gap: 5px;
+  }
+  .qa-parent-chip {
+    max-width: 260px;
   }
   :global(html.is-mobile-ui) .mobile-fab {
     display: grid;

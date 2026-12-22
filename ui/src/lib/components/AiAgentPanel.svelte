@@ -4,6 +4,7 @@
   import {
     api,
     isTauriRuntime,
+    sortAiModels,
     type AiModelDto,
     type AiPrefsDto,
     type AiProposalResponseDto,
@@ -1103,9 +1104,10 @@
       claudeDetected = Boolean(disc.claude_detected);
       claudePath = disc.claude_path ?? null;
       discoveryWarn = disc.warning;
-      availableModels = disc.models;
-      if (disc.models.length > 0 && !disc.models.some((m) => m.id === selectedModel)) {
-        selectedModel = disc.models[0].id;
+      const sorted = sortAiModels(disc.models ?? []);
+      availableModels = sorted;
+      if (sorted.length > 0 && !sorted.some((m) => m.id === selectedModel)) {
+        selectedModel = sorted[0].id;
       }
     } catch {
       availableModels = [];
@@ -1184,6 +1186,7 @@
     try {
       await api.aiDismissRun(runId);
       await loadAuditRuns();
+      store.scheduleAutoSync();
       store.showToast(isEn() ? "Removed from History" : "Удалено из Истории");
     } catch (e) {
       store.showToast(`${isEn() ? "Delete failed" : "Ошибка удаления"}: ${e}`);
@@ -1245,9 +1248,11 @@
       expandedDiffDetails = initExpand;
       activeRunId = res.run_id;
       await loadAuditRuns();
+      store.scheduleAutoSync();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
       await loadAuditRuns();
+      store.scheduleAutoSync();
     } finally {
       running = false;
     }
@@ -1335,6 +1340,7 @@
       );
       await store.refreshAfterMutation(res.affected_uids[0] ?? store.selectedUid ?? undefined);
       await loadAuditRuns();
+      store.scheduleAutoSync();
       store.showToast(
         isEn()
           ? `Applied operations: ${res.applied_count}${res.blocked_count > 0 ? ` (blocked by shield: ${res.blocked_count})` : ""}`
@@ -1354,6 +1360,7 @@
       const res = await api.aiRollbackRun(runId);
       await store.refreshAfterMutation(res.affected_uids[0] ?? store.selectedUid ?? undefined);
       await loadAuditRuns();
+      store.scheduleAutoSync();
       store.showToast(
         isEn()
           ? `Rolled back (${res.applied_count} objects restored)`
@@ -1370,7 +1377,7 @@
     <header class="ai-head" class:with-wc={isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
       <div class="ai-title-row" data-tauri-drag-region>
         <span class="ai-logo-dot" class:ok={providerReady} title={platform.caps.is_desktop ? (agyPath ?? providerLabel) : providerLabel}>
-          <Icon name="sparkles" size={14} color="var(--accent)" />
+          <Icon name="sparkles" size={14} color="var(--accent-text)" />
         </span>
         <h3>{t("aiAgent")}</h3>
         <span class="ai-prov-badge" title={platform.caps.is_desktop ? (agyPath ?? undefined) : providerLabel}>
@@ -1623,7 +1630,7 @@
                   <div class="adv-followups">
                     {#each proposal.diff.follow_ups as fu}
                       <button type="button" class="fu-chip" onclick={() => void runProposal(fu, true)}>
-                        <Icon name="sparkles" size={11} color="var(--accent)" />
+                        <Icon name="sparkles" size={11} color="var(--accent-text)" />
                         <span>{fu}</span>
                       </button>
                     {/each}
@@ -1736,7 +1743,7 @@
               {#each quickActions as qa}
                 <div class="qa-card-wrap">
                   <button type="button" class="qa-card" onclick={() => void runProposal(qa.prompt)}>
-                    <span class="qa-ico"><Icon name={qa.icon} size={14} color="var(--accent)" /></span>
+                    <span class="qa-ico"><Icon name={qa.icon} size={14} color="var(--accent-text)" /></span>
                     <div class="qa-txt">
                       <span class="qa-lbl">{qa.label}</span>
                       <span class="qa-sub">{qa.sub}</span>
@@ -1886,6 +1893,9 @@
                             : run.status}
                   </span>
                   <span class="audit-model">{run.model_id}</span>
+                  {#if run.source_device}
+                    <span class="audit-dev" title={run.source_device}>{run.source_device.slice(0, 12)}</span>
+                  {/if}
                   <span class="audit-tm tabular">{new Date(run.created_at).toLocaleString(isEn() ? "en-US" : "ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
                 </div>
                 <div class="audit-sum">{run.summary || run.prompt}</div>
@@ -2808,6 +2818,19 @@
     color: var(--ink-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .audit-dev {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-interactive);
+    color: var(--ink-muted);
+    max-width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .audit-tm {
     color: var(--ink-muted);

@@ -291,7 +291,7 @@
             <div class="grp-title">{t("filters")}</div>
             {#each matchedFilters as f}
               <button class="res-row" onclick={() => pickView(f.view)}>
-                <span class="hist-left"><Icon name="layers" size={14} color="var(--accent)" /> {f.label}</span>
+                <span class="hist-left"><Icon name="layers" size={14} color="var(--accent-text)" /> {f.label}</span>
                 <span class="res-meta">{isEn() ? "Filter" : "Фильтр"}</span>
               </button>
             {/each}

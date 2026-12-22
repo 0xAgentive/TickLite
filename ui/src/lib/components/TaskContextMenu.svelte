@@ -17,7 +17,21 @@
   let addingSubtask = $state(false);
   let customDateVal = $state("");
   let parentSearch = $state("");
+  let extraParentCands = $state.raw<import("../api").ItemSummaryDto[]>([]);
   let clampedPos = $state({ x: 8, y: 8 });
+
+  $effect(() => {
+    if (subMode === "parent" && store.contextMenu && store.items.length === 0 && extraParentCands.length === 0) {
+      void api.querySmartView({ kind: "all_open" }, 80, 0).then((rows) => {
+        extraParentCands = rows;
+      });
+    }
+  });
+
+  function refreshTargetUid(fallbackUid: string): string {
+    const cm = store.contextMenu as ({ refreshUid?: string | null } | null);
+    return cm?.refreshUid ?? fallbackUid;
+  }
 
   let isBulk = $derived((store.contextMenu?.bulkUids?.length ?? 0) > 1);
   let activeUids = $derived.by(() => {
@@ -34,8 +48,10 @@
       return;
     }
     if (cm.initialSub === "subtask") {
-      subMode = "main";
-      addingSubtask = true;
+      const target = cm.item;
+      store.contextMenu = null;
+      store.startSubtaskQuickAdd(target.uid, target.title);
+      return;
     } else if (cm.initialSub) {
       subMode = cm.initialSub;
       addingSubtask = false;
@@ -91,13 +107,14 @@
     }
     const iso = target.toISOString();
     const uids = [...activeUids];
+    const refUid = refreshTargetUid(uids[0]);
     close();
     if (uids.length > 1) {
       await api.bulkUpdateItems({ uids, action: "set_due", due_at: iso, all_day: allDay });
       await store.refreshAfterMutation();
     } else {
       await api.setItemDue(uids[0], iso, allDay);
-      await store.refreshAfterMutation(uids[0]);
+      await store.refreshAfterMutation(refUid);
     }
   }
 
@@ -105,13 +122,14 @@
     const cm = store.contextMenu;
     if (!cm) return;
     const uids = [...activeUids];
+    const refUid = refreshTargetUid(uids[0]);
     close();
     if (uids.length > 1) {
       await api.bulkUpdateItems({ uids, action: "set_due", due_at: null, all_day: false });
       await store.refreshAfterMutation();
     } else {
       await api.setItemDue(uids[0], null, false);
-      await store.refreshAfterMutation(uids[0]);
+      await store.refreshAfterMutation(refUid);
     }
   }
 
@@ -120,6 +138,7 @@
     if (!cm || !customDateVal) return;
     const d = new Date(customDateVal);
     const uids = [...activeUids];
+    const refUid = refreshTargetUid(uids[0]);
     close();
     if (!Number.isNaN(d.getTime())) {
       if (uids.length > 1) {
@@ -127,7 +146,7 @@
         await store.refreshAfterMutation();
       } else {
         await api.setItemDue(uids[0], d.toISOString(), false);
-        await store.refreshAfterMutation(uids[0]);
+        await store.refreshAfterMutation(refUid);
       }
     }
   }
@@ -136,6 +155,7 @@
     const cm = store.contextMenu;
     if (!cm) return;
     const uids = [...activeUids];
+    const refUid = refreshTargetUid(uids[0]);
     close();
     if (uids.length > 1) {
       await api.bulkUpdateItems({ uids, action: "set_priority", priority: prio });
@@ -144,7 +164,7 @@
       const det = await api.getItemDetail(uids[0]);
       if (det) {
         await api.upsertItem({ ...det, priority: prio });
-        await store.refreshAfterMutation(uids[0]);
+        await store.refreshAfterMutation(refUid);
       }
     }
   }
@@ -175,7 +195,7 @@
       ? cur.filter((t) => t.toLowerCase() !== tagLabel.toLowerCase())
       : [...cur, tagLabel];
     await api.setItemTags(cm.item.uid, next);
-    await store.refreshAfterMutation(cm.item.uid);
+    await store.refreshAfterMutation(refreshTargetUid(cm.item.uid));
     cm.item = { ...cm.item, tags: next };
   }
 
@@ -298,21 +318,21 @@
         <div class="sep"></div>
 
         {#if !isBulk}
-          {#if addingSubtask}
-            <form class="sub-form" onsubmit={submitSubtask}>
-              <input type="text" bind:value={newSubtaskTitle} placeholder={isEn() ? "Subtask title..." : "Название подзадачи..."} autofocus />
-              <button type="submit" class="mini-ok">OK</button>
-            </form>
-          {:else}
-            <div class="ctx-item-wrap">
-              <button class="ctx-row" onclick={() => (addingSubtask = true)}>
-                <span class="ctx-left"><Icon name="subtask" size={14} /><span>{isEn() ? "Add subtask" : "Добавить подзадачу"}</span></span>
-              </button>
-              <button class="pin-action-btn" class:pinned={isPinnedAction("add_subtask")} onclick={() => togglePinnedQuickAction("add_subtask")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
-                <Icon name="paperclip" size={12} />
-              </button>
-            </div>
-          {/if}
+          <div class="ctx-item-wrap">
+            <button
+              class="ctx-row"
+              onclick={() => {
+                const target = item;
+                close();
+                store.startSubtaskQuickAdd(target.uid, target.title);
+              }}
+            >
+              <span class="ctx-left"><Icon name="subtask" size={14} /><span>{isEn() ? "Add subtask" : "Добавить подзадачу"}</span></span>
+            </button>
+            <button class="pin-action-btn" class:pinned={isPinnedAction("add_subtask")} onclick={() => togglePinnedQuickAction("add_subtask")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
+              <Icon name="paperclip" size={12} />
+            </button>
+          </div>
 
           <div class="ctx-item-wrap">
             <button class="ctx-row" onclick={() => (subMode = "parent")}>
@@ -325,7 +345,7 @@
           </div>
 
           <div class="ctx-item-wrap">
-            <button class="ctx-row" onclick={async () => { await api.toggleItemPin(item.uid); await store.refreshAfterMutation(item.uid); close(); }}>
+            <button class="ctx-row" onclick={async () => { const ref = refreshTargetUid(item.uid); await api.toggleItemPin(item.uid); await store.refreshAfterMutation(ref); close(); }}>
               <span class="ctx-left"><Icon name="pin" size={14} /><span>{item.pinned ? t("unpin") : t("pin")}</span></span>
             </button>
             <button class="pin-action-btn" class:pinned={isPinnedAction("pin")} onclick={() => togglePinnedQuickAction("pin")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
@@ -351,8 +371,9 @@
                 await api.bulkUpdateItems({ uids, action: act });
                 await store.refreshAfterMutation();
               } else {
+                const ref = refreshTargetUid(uids[0]);
                 await api.setItemStatus(uids[0], item.status === "cancelled" ? "open" : "cancelled");
-                await store.refreshAfterMutation(uids[0]);
+                await store.refreshAfterMutation(ref);
               }
             }}
           >
@@ -407,7 +428,7 @@
           <div class="sep"></div>
 
           <div class="ctx-item-wrap">
-            <button class="ctx-row" onclick={async () => { const dup = await api.duplicateItem(item.uid); await store.refreshAfterMutation(dup?.uid); close(); }}>
+            <button class="ctx-row" onclick={async () => { const dup = await api.duplicateItem(item.uid); const ref = refreshTargetUid(dup?.uid ?? item.uid); await store.refreshAfterMutation(ref); close(); }}>
               <span class="ctx-left"><Icon name="copy" size={14} /><span>{t("duplicate")}</span></span>
             </button>
             <button class="pin-action-btn" class:pinned={isPinnedAction("duplicate")} onclick={() => togglePinnedQuickAction("duplicate")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
@@ -450,7 +471,7 @@
           {/if}
 
           <div class="ctx-item-wrap">
-            <button class="ctx-row" onclick={async () => { const nextKind = item.kind === "note" ? "task" : "note"; await api.convertItemKind(item.uid, nextKind); await store.refreshAfterMutation(item.uid); close(); }}>
+            <button class="ctx-row" onclick={async () => { const nextKind = item.kind === "note" ? "task" : "note"; const ref = refreshTargetUid(item.uid); await api.convertItemKind(item.uid, nextKind); await store.refreshAfterMutation(ref); close(); }}>
               <span class="ctx-left"><Icon name="note" size={14} /><span>{item.kind === "note" ? (isEn() ? "Convert to task" : "Преобразовать в задачу") : (isEn() ? "Convert to note" : "Преобразовать в заметку")}</span></span>
             </button>
             <button class="pin-action-btn" class:pinned={isPinnedAction("convert_kind")} onclick={() => togglePinnedQuickAction("convert_kind")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
@@ -481,7 +502,11 @@
                 await store.refreshAfterMutation();
                 store.showToast(isEn() ? `Deleted tasks: ${uids.length}` : `Удалено задач: ${uids.length}`);
               } else {
+                const ref = store.contextMenu ? (store.contextMenu as { refreshUid?: string | null }).refreshUid : null;
                 await store.moveToTrash(uids[0]);
+                if (ref && ref !== uids[0]) {
+                  await store.refreshAfterMutation(ref);
+                }
               }
             }}
           >
@@ -508,8 +533,9 @@
                   await api.bulkUpdateItems({ uids, action: "move_list", list_uid: lst.uid });
                   await store.refreshAfterMutation();
                 } else {
+                  const ref = refreshTargetUid(uids[0]);
                   await api.moveItemToList(uids[0], lst.uid);
-                  await store.refreshAfterMutation(uids[0]);
+                  await store.refreshAfterMutation(ref);
                 }
               }}
             >
@@ -545,8 +571,9 @@
               const det = await api.getItemDetail(item.uid);
               close();
               if (det) {
+                const ref = refreshTargetUid(item.uid);
                 await api.upsertItem({ ...det, repeat_rrule: nextRrule });
-                await store.refreshAfterMutation(item.uid);
+                await store.refreshAfterMutation(ref);
                 store.showToast(
                   nextRrule
                     ? (isEn() ? `Repeat: ${formatRruleHuman(nextRrule)}` : `Повтор: ${formatRruleHuman(nextRrule)}`)
@@ -577,11 +604,11 @@
           {#each store.datePresets.filter((p) => p.enabled) as preset (preset.id)}
             <button type="button" class="ctx-row" onclick={() => applyPresetDate(preset)}>
               <span class="ctx-left">
-                {#if preset.id === "today"}<Icon name="sun" size={16} color="var(--accent)" />
+                {#if preset.id === "today"}<Icon name="sun" size={16} color="var(--accent-text)" />
                 {:else if preset.id === "tonight"}<Icon name="moon" size={16} color="var(--info)" />
                 {:else if preset.id === "tomorrow"}<Icon name="sunrise" size={16} color="var(--warn)" />
                 {:else if preset.id === "next_week"}<Icon name="calendar-week" size={16} color="var(--ok)" />
-                {:else}<Icon name="clock" size={16} color="var(--accent)" />
+                {:else}<Icon name="clock" size={16} color="var(--accent-text)" />
                 {/if}
                 <span>{preset.label}</span>
               </span>
@@ -633,18 +660,19 @@
         </div>
 
       {:else if subMode === "parent"}
+        {@const pool = store.items.length > 0 ? store.items : extraParentCands}
         <button class="back-btn" onclick={() => (subMode = "main")}>
           <Icon name="chevron-left" size={14} /> {isEn() ? "Back · Parent" : "Назад · Родитель"}
         </button>
         <input class="parent-q" type="text" bind:value={parentSearch} placeholder={isEn() ? "Filter list tasks..." : "Фильтр задач списка..."} />
         <div class="sub-scroll">
           {#if item.parent_uid}
-            <button class="ctx-row danger" onclick={async () => { await api.linkParentItem(item.uid, null); await store.refreshAfterMutation(item.uid); close(); }}>
+            <button class="ctx-row danger" onclick={async () => { const ref = refreshTargetUid(item.uid); await api.linkParentItem(item.uid, null); await store.refreshAfterMutation(ref); close(); }}>
               <span>{isEn() ? "Unlink from parent" : "Отвязать от родителя"}</span>
             </button>
           {/if}
-          {#each store.items.filter((x) => x.uid !== item.uid && x.title.toLowerCase().includes(parentSearch.toLowerCase())).slice(0, 20) as cand (cand.uid)}
-            <button class="ctx-row" onclick={async () => { await api.linkParentItem(item.uid, cand.uid); await store.refreshAfterMutation(item.uid); close(); }}>
+          {#each pool.filter((x) => x.uid !== item.uid && x.title.toLowerCase().includes(parentSearch.toLowerCase())).slice(0, 20) as cand (cand.uid)}
+            <button class="ctx-row" onclick={async () => { const ref = refreshTargetUid(item.uid); await api.linkParentItem(item.uid, cand.uid); await store.refreshAfterMutation(ref); close(); }}>
               <span class="truncate">{cand.title}</span>
             </button>
           {/each}

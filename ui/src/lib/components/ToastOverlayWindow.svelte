@@ -259,7 +259,7 @@
     <div class="toast-head">
       <div class="toast-badge">
         <span class="badge-dot"></span>
-        <Icon name={meta.icon} size={13} color="var(--accent)" />
+        <Icon name={meta.icon} size={13} color="var(--accent-text)" />
         <span>{meta.label}</span>
         {#if toasts.length > 1}
           <span class="queue-pill">1/{toasts.length}</span>

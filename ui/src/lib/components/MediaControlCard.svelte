@@ -166,7 +166,7 @@
 <div class="media-card">
   <div class="media-head">
     <div class="media-source">
-      <Icon name="headphones" size={13} color="var(--accent)" />
+      <Icon name="headphones" size={13} color="var(--accent-text)" />
       <span class="src-name">{active ? active.app_label : (isEn() ? "System media" : "Системное медиа")}</span>
       {#if active?.status === "playing"}
         <span class="live-dot" title={isEn() ? "Playing" : "Воспроизводится"}></span>

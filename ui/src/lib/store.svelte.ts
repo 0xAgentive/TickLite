@@ -76,6 +76,10 @@ export class AppStore {
   mobileDetailOpen = $state(false);
   mobileQuickAddOpen = $state(false);
   mobileQuickAddPrefill = $state("");
+  quickAddParent = $state<{ uid: string; title: string } | null>(null);
+  lastCreatedSubtaskParentUid = $state<string | null>(null);
+  mobileSelectMode = $state(false);
+  mobileSelectAllSeq = $state(0);
   toastMsg = $state<string | null>(null);
   toastAction = $state<{ label: string; onClick: () => void } | null>(null);
   onboardingOpen = $state(false);
@@ -202,6 +206,7 @@ export class AppStore {
     item: ItemSummaryDto;
     bulkUids?: string[];
     initialSub?: "move" | "tags" | "parent" | "focus" | "subtask" | "due" | "priority";
+    refreshUid?: string | null;
   } | null>(null);
 
   showToast(msg: string, action?: { label: string; onClick: () => void }, durationMs = 3400) {
@@ -393,6 +398,19 @@ export class AppStore {
       custom_accent: loaded.custom_accent ?? null,
       custom_background: loaded.custom_background ?? null,
       custom_foreground: loaded.custom_foreground ?? null,
+      custom_theme_profiles: Array.isArray(loaded.custom_theme_profiles)
+        ? loaded.custom_theme_profiles
+        : [],
+      active_custom_profile_id:
+        typeof loaded.active_custom_profile_id === "string" ? loaded.active_custom_profile_id : null,
+      mobile_quick_ball_opacity:
+        typeof loaded.mobile_quick_ball_opacity === "number"
+          ? Math.max(20, Math.min(100, Math.round(loaded.mobile_quick_ball_opacity)))
+          : 85,
+      calendar_hour_height:
+        typeof loaded.calendar_hour_height === "number"
+          ? Math.max(28, Math.min(120, Math.round(loaded.calendar_hour_height)))
+          : 56,
       mobile_detail_style: loaded.mobile_detail_style === "dialog" ? "dialog" : "page",
       mobile_swipes: {
         left:
@@ -444,6 +462,7 @@ export class AppStore {
           updateShortcuts?: (json: string) => void;
           setProcessTextEnabled?: (enabled: boolean) => boolean;
           setOngoingQuickAddNotification?: (enabled: boolean) => boolean;
+          setQuickBallOpacity?: (percent: number) => number;
         };
       }).TickLiteAndroid;
       if ("mobile_shortcuts" in patch && next.mobile_shortcuts) {
@@ -454,6 +473,9 @@ export class AppStore {
       }
       if ("mobile_ongoing_notif" in patch) {
         br?.setOngoingQuickAddNotification?.(Boolean(next.mobile_ongoing_notif));
+      }
+      if ("mobile_quick_ball_opacity" in patch && typeof next.mobile_quick_ball_opacity === "number") {
+        br?.setQuickBallOpacity?.(Math.max(20, Math.min(100, Math.round(next.mobile_quick_ball_opacity))));
       }
     } catch {
       // ignore outside Android WebView
@@ -1009,6 +1031,24 @@ export class AppStore {
     return { label: null, tags };
   }
 
+  startSubtaskQuickAdd(uid: string, title: string) {
+    this.quickAddParent = { uid, title };
+    if (platform.caps.is_mobile) {
+      this.openMobileQuickAdd();
+    } else if (typeof document !== "undefined") {
+      this.activeTab = "tasks";
+      setTimeout(() => {
+        const inp = document.getElementById("quick-add-input") as HTMLInputElement | null;
+        inp?.focus();
+        inp?.scrollIntoView?.({ block: "nearest" });
+      }, 20);
+    }
+  }
+
+  clearSubtaskQuickAdd() {
+    this.quickAddParent = null;
+  }
+
   async quickAdd(text: string, opts: QuickAddOptions = {}) {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -1035,7 +1075,14 @@ export class AppStore {
       fallbackAllDay: opts.fallbackAllDay !== undefined ? opts.fallbackAllDay : fallbackAllDay,
       tags: tags.length > 0 ? tags : undefined,
     });
-    await this.refreshAfterMutation(created.uid);
+    if (opts.parentUid) {
+      await api.linkParentItem(created.uid, opts.parentUid);
+      this.lastCreatedSubtaskParentUid = opts.parentUid;
+      await this.refreshAfterMutation(opts.parentUid);
+    } else {
+      await this.refreshAfterMutation(created.uid);
+    }
+    return created;
   }
 
   async toggleComplete(uid: string) {

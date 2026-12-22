@@ -985,7 +985,7 @@
             store.mobileDrawerOpen = false;
           }}
         >
-          <span class="nav-label"><Icon name="bar-chart" size={15} color="var(--accent)" /> <span>{t("statistics")}</span></span>
+          <span class="nav-label"><Icon name="bar-chart" size={15} color="var(--accent-text)" /> <span>{t("statistics")}</span></span>
           <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
         </button>
       {/if}
@@ -1134,7 +1134,7 @@
                       <span class="pin-mini" title={isEn() ? "Notes list" : "Список примечаний"}><Icon name="note" size={11} color="var(--accent-text)" /></span>
                     {/if}
                     {#if lst.ai_protected}
-                      <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent)" /></span>
+                      <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>
                     {/if}
                   </span>
                   <span class="count tabular">{lst.open_count}</span>
@@ -1148,7 +1148,7 @@
                     onclick={() => (collapsedFolders = { ...collapsedFolders, [fld.name]: !collapsedFolders[fld.name] })}
                   >
                     <Icon name={collapsedFolders[fld.name] ? "chevron-right" : "chevron-down"} size={11} />
-                    <Icon name="folder" size={13} color="var(--accent)" />
+                    <Icon name="folder" size={13} color="var(--accent-text)" />
                     <span class="truncate">{fld.name}</span>
                     <span class="count tabular">{fld.items.reduce((s, x) => s + x.open_count, 0)}</span>
                   </button>
@@ -1177,7 +1177,7 @@
                               <span class="pin-mini" title={isEn() ? "Notes list" : "Список примечаний"}><Icon name="note" size={11} color="var(--accent-text)" /></span>
                             {/if}
                             {#if lst.ai_protected}
-                              <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent)" /></span>
+                              <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>
                             {/if}
                           </span>
                           <span class="count tabular">{lst.open_count}</span>
@@ -1337,10 +1337,10 @@
                       <Icon name="tag" size={13} color="var(--ink-secondary)" />
                       <span class="truncate">{node.tag.label}</span>
                       {#if node.tag.ai_protected}
-                        <span class="pin-mini" title={isEn() ? "Tag protected by AI shield" : "Метка защищена щитом AI"}><Icon name="shield" size={11} color="var(--accent)" /></span>
+                        <span class="pin-mini" title={isEn() ? "Tag protected by AI shield" : "Метка защищена щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>
                       {/if}
                       {#if node.tag.pinned}
-                        <span class="pin-mini"><Icon name="pin" size={11} color="var(--accent)" /></span>
+                        <span class="pin-mini"><Icon name="pin" size={11} color="var(--accent-text)" /></span>
                       {/if}
                     </span>
                     <span class="nav-right">
@@ -1360,6 +1360,30 @@
               <span>{t("windowGroups")} ({store.windowGroups.length})</span>
             </button>
             <div class="wg-head-actions">
+              <button
+                class="sec-add-btn"
+                onclick={async () => {
+                  const n = await api.minimizeAllWindowGroups();
+                  await store.refreshWindowGroups();
+                  store.showToast(isEn() ? `Minimized groups: ${n}` : `Свёрнуто групп: ${n}`);
+                }}
+                title={isEn() ? "Minimize all active window groups" : "Свернуть все активные группы окон"}
+                aria-label={isEn() ? "Minimize all groups" : "Свернуть все группы"}
+              >
+                <Icon name="layers" size={11} />
+              </button>
+              <button
+                class="sec-add-btn"
+                onclick={async () => {
+                  const n = await api.closeAllWindowsExceptMain(false);
+                  await store.refreshWindowGroups();
+                  store.showToast(isEn() ? `Closed popout windows: ${n}` : `Закрыто окон кроме главного: ${n}`);
+                }}
+                title={isEn() ? "Close all windows except main (keeps saved group layouts)" : "Закрыть все окна, кроме главного (позиции в группах сохранятся)"}
+                aria-label={isEn() ? "Close all except main" : "Закрыть все кроме главного"}
+              >
+                <Icon name="x-circle" size={11} />
+              </button>
               <button
                 class="sec-add-btn"
                 class:dock-on={store.appPrefs.show_window_dock}
@@ -1516,7 +1540,7 @@
         >
           <span class="ctx-chk">
             {#if (store.appPrefs.sync_interval_mode || "on_change") === opt.id}
-              <Icon name="check" size={12} color="var(--accent)" />
+              <Icon name="check" size={12} color="var(--accent-text)" />
             {/if}
           </span>
           <span>{opt.label}</span>
@@ -1662,7 +1686,7 @@
 
 {#if pointerDragTag?.active}
   <div class="tag-drag-ghost hairline-panel" style="left: {pointerDragTag.curX + 12}px; top: {pointerDragTag.curY + 8}px;">
-    <Icon name="tag" size={12} color="var(--accent)" />
+    <Icon name="tag" size={12} color="var(--accent-text)" />
     <span>#{pointerDragTag.label}</span>
   </div>
 {/if}

@@ -96,6 +96,17 @@
       </span>
     </button>
 
+    <button
+      class="menu-row"
+      onclick={() => {
+        store.mobileSelectMode = true;
+        store.mobileSelectAllSeq += 1;
+        onClose();
+      }}
+    >
+      <span class="row-ico"><Icon name="check-square" size={14} /> {isEn() ? "Select all tasks" : "Выделить все задачи"}</span>
+    </button>
+
     <div class="pop-sep"></div>
 
     <div class="pop-title">{isEn() ? "Export to Markdown (.md)" : "Экспорт в Markdown (.md)"}</div>

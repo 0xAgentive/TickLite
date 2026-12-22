@@ -165,6 +165,77 @@ fn model_has_effort_suffix(model_id: &str) -> bool {
         .any(|suf| lower.ends_with(suf))
 }
 
+fn model_family_tier(model_id: &str) -> u8 {
+    let id = model_id.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |w: &str| tokens.contains(&w);
+    if id.contains("flash-lite") || id.contains("flash_lite") || has("nano") || (has("flash") && has("lite")) {
+        10
+    } else if has("flash") || has("mini") || has("haiku") || has("hydrogen") {
+        20
+    } else if has("helium") {
+        30
+    } else if has("carbon") {
+        40
+    } else if has("neon") {
+        50
+    } else if has("orchestrator") {
+        90
+    } else if has("opus") {
+        80
+    } else if has("sonnet")
+        || has("pro")
+        || id.contains("gpt-4o")
+        || id.contains("gpt-4.1")
+        || id.contains("gpt-5")
+        || has("o3")
+        || has("o4")
+    {
+        60
+    } else {
+        55
+    }
+}
+
+fn model_effort_tier(model_id: &str) -> u8 {
+    let id = model_id.trim().to_ascii_lowercase();
+    if id.ends_with("-none") {
+        0
+    } else if id.ends_with("-low") {
+        1
+    } else if id.ends_with("-medium") || id.ends_with("-med") {
+        2
+    } else if id.ends_with("-xhigh") {
+        4
+    } else if id.ends_with("-high") {
+        3
+    } else if id.ends_with("-max") {
+        5
+    } else {
+        2
+    }
+}
+
+/// Deterministically orders AI models from cheapest/fastest (`low`) to most expensive/deep (`high`/`xhigh`/`opus`/`orchestrator`).
+pub fn sort_ai_models(models: &mut [AiModelDto]) {
+    models.sort_by(|a, b| {
+        let ka = (
+            model_family_tier(&a.id),
+            model_effort_tier(&a.id),
+            a.id.to_ascii_lowercase(),
+        );
+        let kb = (
+            model_family_tier(&b.id),
+            model_effort_tier(&b.id),
+            b.id.to_ascii_lowercase(),
+        );
+        ka.cmp(&kb)
+    });
+}
+
 #[cfg(desktop)]
 fn attach_local_proxy_if_needed(cmd: &mut Command) {
     let has_http = std::env::var_os("HTTP_PROXY")
@@ -228,11 +299,12 @@ pub async fn discover_models(
 
     match effective_provider {
         "claude_code" => {
-            let models = vec![
+            let mut models = vec![
                 AiModelDto { id: "claude-sonnet-4-5".into(), label: "Claude Sonnet 4.5 (Code CLI)".into(), provider: "claude_code".into(), supports_effort: true },
                 AiModelDto { id: "claude-opus-4-1".into(), label: "Claude Opus 4.1 (Code CLI)".into(), provider: "claude_code".into(), supports_effort: true },
                 AiModelDto { id: "claude-haiku-4-5".into(), label: "Claude Haiku 4.5 (Fast)".into(), provider: "claude_code".into(), supports_effort: false },
             ];
+            sort_ai_models(&mut models);
             let warning = if claude_detected {
                 None
             } else {
@@ -300,6 +372,8 @@ pub async fn discover_models(
                             .collect();
                         if models.is_empty() {
                             models = fallback_agy_models();
+                        } else {
+                            sort_ai_models(&mut models);
                         }
                         return AiModelsDiscoveryDto {
                             agy_detected,
@@ -358,6 +432,7 @@ pub async fn discover_models(
                         }
                     }
                     if !models.is_empty() {
+                        sort_ai_models(&mut models);
                         return AiModelsDiscoveryDto {
                             agy_detected,
                             agy_path,
@@ -429,6 +504,7 @@ pub async fn discover_models(
                     warn = Some("Укажите API Key для автоматического чтения списка моделей.".into());
                 }
             }
+            sort_ai_models(&mut models);
             AiModelsDiscoveryDto {
                 agy_detected,
                 agy_path,
@@ -439,31 +515,39 @@ pub async fn discover_models(
                 warning: warn,
             }
         }
-        "anthropic" => AiModelsDiscoveryDto {
-            agy_detected,
-            agy_path,
-            claude_detected,
-            claude_path,
-            provider_kind: provider_kind.into(),
-            models: vec![
+        "anthropic" => {
+            let mut models = vec![
                 AiModelDto { id: "claude-sonnet-4-5".into(), label: "Claude Sonnet 4.5".into(), provider: "anthropic".into(), supports_effort: true },
                 AiModelDto { id: "claude-3-7-sonnet-latest".into(), label: "Claude 3.7 Sonnet".into(), provider: "anthropic".into(), supports_effort: true },
                 AiModelDto { id: "claude-3-5-haiku-latest".into(), label: "Claude 3.5 Haiku".into(), provider: "anthropic".into(), supports_effort: false },
-            ],
-            warning: None,
-        },
-        "gemini" => AiModelsDiscoveryDto {
-            agy_detected,
-            agy_path,
-            claude_detected,
-            claude_path,
-            provider_kind: provider_kind.into(),
-            models: vec![
+            ];
+            sort_ai_models(&mut models);
+            AiModelsDiscoveryDto {
+                agy_detected,
+                agy_path,
+                claude_detected,
+                claude_path,
+                provider_kind: provider_kind.into(),
+                models,
+                warning: None,
+            }
+        }
+        "gemini" => {
+            let mut models = vec![
                 AiModelDto { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), provider: "gemini".into(), supports_effort: true },
                 AiModelDto { id: "gemini-2.5-flash".into(), label: "Gemini 2.5 Flash".into(), provider: "gemini".into(), supports_effort: true },
-            ],
-            warning: None,
-        },
+            ];
+            sort_ai_models(&mut models);
+            AiModelsDiscoveryDto {
+                agy_detected,
+                agy_path,
+                claude_detected,
+                claude_path,
+                provider_kind: provider_kind.into(),
+                models,
+                warning: None,
+            }
+        }
         _ => AiModelsDiscoveryDto {
             agy_detected,
             agy_path,
@@ -482,13 +566,15 @@ pub async fn discover_models(
 }
 
 fn fallback_agy_models() -> Vec<AiModelDto> {
-    vec![
+    let mut models = vec![
         AiModelDto { id: "gemini-4-neon-high".into(), label: "gemini-4-neon-high".into(), provider: "agy_cli".into(), supports_effort: true },
         AiModelDto { id: "gemini-4-neon-xhigh".into(), label: "gemini-4-neon-xhigh".into(), provider: "agy_cli".into(), supports_effort: true },
         AiModelDto { id: "gemini-4-carbon-high".into(), label: "gemini-4-carbon-high".into(), provider: "agy_cli".into(), supports_effort: true },
         AiModelDto { id: "claude-sonnet-5-5-high".into(), label: "claude-sonnet-5-5-high".into(), provider: "agy_cli".into(), supports_effort: true },
         AiModelDto { id: "claude-opus-5-5-high".into(), label: "claude-opus-5-5-high".into(), provider: "agy_cli".into(), supports_effort: true },
-    ]
+    ];
+    sort_ai_models(&mut models);
+    models
 }
 
 #[cfg(desktop)]
@@ -649,6 +735,283 @@ pub async fn run_ai_proposal(
 }
 
 #[cfg(desktop)]
+fn run_agy_cli_attempt(
+    app_cl: &AppHandle,
+    bin: &PathBuf,
+    prefs_cl: &AiPrefsDto,
+    run_id_cl: &str,
+    prompt_cl: &str,
+    schema_path: &PathBuf,
+    session_cl: Option<&str>,
+    isolate_home: bool,
+) -> Result<(String, Option<String>, AiChangeSetDto), (bool, String)> {
+    let ai_cwd = std::env::temp_dir().join("ticklite_ai_cwd");
+    let _ = std::fs::create_dir_all(&ai_cwd);
+    let mut cmd = spawn_hidden_cmd(bin);
+    cmd.current_dir(&ai_cwd);
+    attach_local_proxy_if_needed(&mut cmd);
+    #[cfg(target_os = "windows")]
+    if isolate_home {
+        // Isolate USERPROFILE to an empty directory so user MCP servers (e.g. OAuth-gated context7)
+        // never hang headless `agy --print`; Windows Credential Manager keyring auth stays intact.
+        let agy_home = std::env::temp_dir().join("ticklite_agy_home");
+        let _ = std::fs::create_dir_all(&agy_home);
+        cmd.env("USERPROFILE", &agy_home);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = isolate_home;
+
+    cmd.args([
+        "--no-server",
+        "--output-format",
+        "stream-json",
+        "--json-schema",
+        &schema_path.display().to_string(),
+        "--model",
+        &prefs_cl.model_id,
+        "--print-timeout",
+        "180s",
+        "--disable-slash-commands",
+    ]);
+    if !model_has_effort_suffix(&prefs_cl.model_id) && !prefs_cl.effort.trim().is_empty() {
+        cmd.args(["--effort", prefs_cl.effort.trim()]);
+    }
+    if prefs_cl.sandbox_mode {
+        cmd.arg("--sandbox");
+    }
+    let bounded_prompt: String = prompt_cl.chars().take(32_000).collect();
+    cmd.args(["--print", &bounded_prompt]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let started = std::time::Instant::now();
+    crate::diag::log_trace(
+        "ai",
+        "agy_start",
+        "Starting headless agy CLI",
+        json!({
+            "run_id": run_id_cl,
+            "model_id": prefs_cl.model_id,
+            "effort": prefs_cl.effort,
+            "isolated_home": isolate_home,
+            "sandbox": prefs_cl.sandbox_mode,
+            "prompt_chars": bounded_prompt.chars().count(),
+        }),
+    );
+
+    emit_progress(
+        app_cl,
+        run_id_cl,
+        &format!("Запуск agy ({}, effort={})...", prefs_cl.model_id, prefs_cl.effort),
+        "status",
+    );
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (false, format!("Не удалось запустить agy CLI: {e}")))?;
+    let pid = child.id();
+    if let Ok(mut m) = ACTIVE_AI_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        m.insert(run_id_cl.to_string(), pid);
+    }
+
+    // Drain stderr on a dedicated thread so a verbose stderr pipe can never deadlock stdout.
+    let stderr_buf = std::sync::Arc::new(Mutex::new(String::new()));
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let buf = std::sync::Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else { break };
+                if let Ok(mut s) = buf.lock() {
+                    if s.len() < 4000 {
+                        if !s.is_empty() {
+                            s.push('\n');
+                        }
+                        s.push_str(&line);
+                    }
+                }
+            }
+        })
+    });
+
+    let mut raw_lines = Vec::new();
+    let mut discovered_sid: Option<String> = session_cl.map(str::to_string);
+    let mut best_json_text: Option<String> = None;
+    let mut agy_result_error: Option<String> = None;
+    let mut last_generic_event: String = String::new();
+    let mut last_event_name: String = "spawn".into();
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            raw_lines.push(trimmed.to_string());
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(sid) = val
+                    .get("conversation_id")
+                    .or_else(|| val.get("session_id"))
+                    .or_else(|| val.pointer("/result/conversation_id"))
+                    .or_else(|| val.pointer("/step_update/conversation_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    discovered_sid = Some(sid.to_string());
+                }
+                if let Some(so) = val.pointer("/result/structured_output") {
+                    best_json_text = Some(so.to_string());
+                } else if let Some(so) = val.get("structured_output") {
+                    best_json_text = Some(so.to_string());
+                } else if let Some(resp_str) = val
+                    .pointer("/result/response")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    best_json_text = Some(resp_str.to_string());
+                } else if let Some(res_str) = val
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    best_json_text = Some(res_str.to_string());
+                }
+                if let Some(err_str) = val
+                    .pointer("/result/error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    agy_result_error = Some(err_str.to_string());
+                }
+                let extracted_delta = val
+                    .pointer("/step_update/text_delta")
+                    .or_else(|| val.pointer("/step_update/thought_delta"))
+                    .or_else(|| val.pointer("/step_update/thought"))
+                    .or_else(|| val.pointer("/step_update/thinking"))
+                    .or_else(|| val.pointer("/step_update/content"))
+                    .or_else(|| val.pointer("/step_update/message"))
+                    .or_else(|| val.pointer("/step_update/status"))
+                    .or_else(|| val.get("thought_delta"))
+                    .or_else(|| val.get("thought"))
+                    .or_else(|| val.get("thinking"))
+                    .or_else(|| val.get("delta"))
+                    .or_else(|| val.get("text"))
+                    .or_else(|| val.get("message"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(delta) = extracted_delta {
+                    last_generic_event.clear();
+                    last_event_name = "delta".into();
+                    emit_progress(app_cl, run_id_cl, delta, "delta");
+                } else {
+                    let step_type = val
+                        .pointer("/step_update/step_type")
+                        .or_else(|| val.pointer("/step_update/type"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let evt_t = val
+                        .get("event")
+                        .or_else(|| val.get("type"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let key_name = step_type.or(evt_t);
+                    if let Some(kn) = key_name {
+                        last_event_name = kn.to_string();
+                    }
+                    let friendly = match key_name {
+                        Some("init") => Some("Подготовка модели..."),
+                        Some("user_input") => Some("Передача контекста..."),
+                        Some("system_message") => Some("Применение правил..."),
+                        Some("thinking") | Some("reasoning") => Some("Модель рассуждает..."),
+                        Some("tool_call") | Some("tool") => Some("Анализ данных..."),
+                        Some("response") | Some("assistant_message") | Some("agent_response") => {
+                            Some("Формирование ответа...")
+                        }
+                        Some("step_update") => Some("Модель анализирует задачи..."),
+                        Some("result") | Some("done") | Some("finish") => Some("Финализация ответа..."),
+                        Some(other) => Some(other),
+                        None => None,
+                    };
+                    if let Some(label) = friendly {
+                        if label != last_generic_event {
+                            last_generic_event = label.to_string();
+                            emit_progress(app_cl, run_id_cl, label, "event");
+                        }
+                    }
+                }
+            } else {
+                last_generic_event.clear();
+                last_event_name = "raw_stdout".into();
+                emit_progress(app_cl, run_id_cl, trimmed, "stdout");
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| (false, e.to_string()))?;
+    if let Some(jh) = stderr_handle {
+        let _ = jh.join();
+    }
+    if let Ok(mut m) = ACTIVE_AI_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        m.remove(run_id_cl);
+    }
+    let stderr_str = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let exit_code = status.code();
+
+    crate::diag::log_trace(
+        "ai",
+        "agy_done",
+        "Headless agy CLI finished",
+        json!({
+            "run_id": run_id_cl,
+            "model_id": prefs_cl.model_id,
+            "isolated_home": isolate_home,
+            "duration_ms": duration_ms,
+            "exit_code": exit_code,
+            "last_event": last_event_name,
+            "has_structured": best_json_text.is_some(),
+            "stderr_tail": stderr_str.chars().take(300).collect::<String>(),
+        }),
+    );
+
+    if best_json_text.is_none() {
+        if let Some(err_msg) = agy_result_error {
+            let lower = err_msg.to_ascii_lowercase();
+            let auth_err = lower.contains("not logged in")
+                || lower.contains("unauthenticated")
+                || lower.contains("login required")
+                || lower.contains("sign in");
+            return Err((auth_err, format!("agy CLI ошибка: {err_msg}")));
+        }
+    }
+
+    let full_raw = if let Some(best) = best_json_text {
+        best
+    } else {
+        raw_lines.join("\n")
+    };
+
+    if !status.success() && full_raw.trim().is_empty() {
+        let lower = stderr_str.to_ascii_lowercase();
+        let auth_err = lower.contains("not logged in")
+            || lower.contains("unauthenticated")
+            || lower.contains("login required")
+            || lower.contains("sign in");
+        return Err((auth_err, format!("agy CLI ошибка: {stderr_str}")));
+    }
+
+    let cs = extract_changeset_from_text(&full_raw)
+        .map_err(|e| (false, format!("{e}. Сырой вывод: {}", &full_raw.chars().take(400).collect::<String>())))?;
+    Ok((full_raw, discovered_sid, cs))
+}
+
+#[cfg(desktop)]
 async fn run_agy_cli_streaming(
     app: &AppHandle,
     bin: PathBuf,
@@ -670,181 +1033,43 @@ async fn run_agy_cli_streaming(
         std::fs::write(&schema_path, &schema_str)
             .map_err(|e| format!("Не удалось записать JSON-схему AI: {e}"))?;
 
-        let ai_cwd = std::env::temp_dir().join("ticklite_ai_cwd");
-        let _ = std::fs::create_dir_all(&ai_cwd);
-        let mut cmd = spawn_hidden_cmd(&bin);
-        cmd.current_dir(&ai_cwd);
-        attach_local_proxy_if_needed(&mut cmd);
-        cmd.args([
-            "--output-format",
-            "stream-json",
-            "--json-schema",
-            &schema_path.display().to_string(),
-            "--model",
-            &prefs_cl.model_id,
-            "--print-timeout",
-            "180s",
-            "--disable-slash-commands",
-        ]);
-        if !model_has_effort_suffix(&prefs_cl.model_id) && !prefs_cl.effort.trim().is_empty() {
-            cmd.args(["--effort", prefs_cl.effort.trim()]);
-        }
-        if prefs_cl.sandbox_mode {
-            cmd.arg("--sandbox");
-        }
-        // Stateless Proposal-First: do not pass --resume so stale previous task context cannot leak or bloat tokens.
-        let _ = &session_cl;
-        let bounded_prompt: String = prompt_cl.chars().take(32_000).collect();
-        cmd.args(["--print", &bounded_prompt]);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let attempt = run_agy_cli_attempt(
+            &app_cl,
+            &bin,
+            &prefs_cl,
+            &run_id_cl,
+            &prompt_cl,
+            &schema_path,
+            session_cl.as_deref(),
+            cfg!(target_os = "windows"),
+        );
 
-        emit_progress(&app_cl, &run_id_cl, &format!("Запуск agy ({}, effort={})...", prefs_cl.model_id, prefs_cl.effort), "status");
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить agy CLI: {e}"))?;
-        let pid = child.id();
-        if let Ok(mut m) = ACTIVE_AI_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-            m.insert(run_id_cl.clone(), pid);
-        }
-
-        let mut raw_lines = Vec::new();
-        let mut discovered_sid: Option<String> = session_cl;
-        let mut best_json_text: Option<String> = None;
-        let mut agy_result_error: Option<String> = None;
-        let mut last_generic_event: String = String::new();
-
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else { break };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                raw_lines.push(trimmed.to_string());
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(sid) = val
-                        .get("conversation_id")
-                        .or_else(|| val.get("session_id"))
-                        .or_else(|| val.pointer("/result/conversation_id"))
-                        .or_else(|| val.pointer("/step_update/conversation_id"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        discovered_sid = Some(sid.to_string());
-                    }
-                    if let Some(so) = val.pointer("/result/structured_output") {
-                        best_json_text = Some(so.to_string());
-                    } else if let Some(so) = val.get("structured_output") {
-                        best_json_text = Some(so.to_string());
-                    } else if let Some(resp_str) = val
-                        .pointer("/result/response")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        best_json_text = Some(resp_str.to_string());
-                    } else if let Some(res_str) = val
-                        .get("result")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        best_json_text = Some(res_str.to_string());
-                    }
-                    if let Some(err_str) = val
-                        .pointer("/result/error")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        agy_result_error = Some(err_str.to_string());
-                    }
-                    let extracted_delta = val
-                        .pointer("/step_update/text_delta")
-                        .or_else(|| val.pointer("/step_update/thought_delta"))
-                        .or_else(|| val.pointer("/step_update/thought"))
-                        .or_else(|| val.pointer("/step_update/thinking"))
-                        .or_else(|| val.pointer("/step_update/content"))
-                        .or_else(|| val.pointer("/step_update/message"))
-                        .or_else(|| val.pointer("/step_update/status"))
-                        .or_else(|| val.get("thought_delta"))
-                        .or_else(|| val.get("thought"))
-                        .or_else(|| val.get("thinking"))
-                        .or_else(|| val.get("delta"))
-                        .or_else(|| val.get("text"))
-                        .or_else(|| val.get("message"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(delta) = extracted_delta {
-                        last_generic_event.clear();
-                        emit_progress(&app_cl, &run_id_cl, delta, "delta");
-                    } else {
-                        let step_type = val
-                            .pointer("/step_update/step_type")
-                            .or_else(|| val.pointer("/step_update/type"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let evt_t = val
-                            .get("event")
-                            .or_else(|| val.get("type"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let friendly = match step_type.or(evt_t) {
-                            Some("init") => Some("Подготовка модели..."),
-                            Some("thinking") | Some("reasoning") => Some("Модель рассуждает..."),
-                            Some("tool_call") | Some("tool") => Some("Анализ данных..."),
-                            Some("response") | Some("assistant_message") => {
-                                Some("Формирование ответа...")
-                            }
-                            Some("step_update") => Some("Модель анализирует задачи..."),
-                            Some("result") | Some("done") => Some("Финализация ответа..."),
-                            Some(other) => Some(other),
-                            None => None,
-                        };
-                        if let Some(label) = friendly {
-                            if label != last_generic_event {
-                                last_generic_event = label.to_string();
-                                emit_progress(&app_cl, &run_id_cl, label, "event");
-                            }
-                        }
-                    }
-                } else {
-                    last_generic_event.clear();
-                    emit_progress(&app_cl, &run_id_cl, trimmed, "stdout");
-                }
+        let final_res = match attempt {
+            Ok(ok) => Ok(ok),
+            Err((true, _auth_msg)) if cfg!(target_os = "windows") => {
+                emit_progress(
+                    &app_cl,
+                    &run_id_cl,
+                    "Повтор запуска agy со стандартным профилем...",
+                    "status",
+                );
+                run_agy_cli_attempt(
+                    &app_cl,
+                    &bin,
+                    &prefs_cl,
+                    &run_id_cl,
+                    &prompt_cl,
+                    &schema_path,
+                    session_cl.as_deref(),
+                    false,
+                )
+                .map_err(|(_, e)| e)
             }
-        }
-
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        if let Ok(mut m) = ACTIVE_AI_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-            m.remove(&run_id_cl);
-        }
-        let _ = std::fs::remove_file(&schema_path);
-
-        if best_json_text.is_none() {
-            if let Some(err_msg) = agy_result_error {
-                return Err(format!("agy CLI ошибка: {err_msg}"));
-            }
-        }
-
-        let full_raw = if let Some(best) = best_json_text {
-            best
-        } else {
-            raw_lines.join("\n")
+            Err((_, e)) => Err(e),
         };
-        let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
 
-        if !output.status.success() && full_raw.trim().is_empty() {
-            return Err(format!("agy CLI ошибка: {stderr_str}"));
-        }
-
-        let cs = extract_changeset_from_text(&full_raw)
-            .map_err(|e| format!("{e}. Сырой вывод: {}", &full_raw.chars().take(400).collect::<String>()))?;
-        Ok((full_raw, discovered_sid, cs))
+        let _ = std::fs::remove_file(&schema_path);
+        final_res
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1221,8 +1446,9 @@ pub fn launch_tui_session(
 mod tests {
     use super::{
         build_agy_mcp_add_args, build_claude_mcp_add_args, detect_agy_binary,
-        model_has_effort_suffix,
+        model_has_effort_suffix, sort_ai_models,
     };
+    use ticklite_core::AiModelDto;
 
     #[test]
     fn detects_model_effort_suffix_variants() {
@@ -1295,5 +1521,64 @@ mod tests {
                 "http://127.0.0.1:38451/mcp",
             ]
         );
+    }
+
+    #[test]
+    fn test_sort_ai_models_orders_cheapest_low_to_expensive() {
+        let mk = |id: &str| AiModelDto {
+            id: id.into(),
+            label: id.into(),
+            provider: "agy_cli".into(),
+            supports_effort: true,
+        };
+        let mut models = vec![
+            mk("gemini-4-neon-high"),
+            mk("gemini-4-neon-xhigh"),
+            mk("gemini-4-neon-medium"),
+            mk("gemini-4-neon-low"),
+            mk("gemini-4-carbon-high"),
+            mk("gemini-4-carbon-medium"),
+            mk("gemini-4-carbon-low"),
+            mk("gemini-4-helium-xhigh"),
+            mk("gemini-4-helium-high"),
+            mk("gemini-4-helium-medium"),
+            mk("gemini-4-helium-low"),
+            mk("gemini-4-hydrogen-xhigh"),
+            mk("gemini-4-hydrogen-high"),
+            mk("gemini-4-hydrogen-medium"),
+            mk("gemini-4-hydrogen-low"),
+            mk("gemini-pro-orchestrator"),
+            mk("claude-opus-5-5-high"),
+            mk("claude-opus-5-5-medium"),
+            mk("claude-opus-5-5-low"),
+            mk("claude-sonnet-5-5-high"),
+            mk("claude-sonnet-5-5-medium"),
+            mk("claude-sonnet-5-5-low"),
+            mk("gpt-4o-mini"),
+            mk("gpt-4o"),
+            mk("claude-3-5-haiku-latest"),
+            mk("gemini-2.5-flash"),
+            mk("gemini-2.5-pro"),
+            mk("gemini-2.5-flash-lite"),
+        ];
+        sort_ai_models(&mut models);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "gemini-2.5-flash-lite");
+        let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+        assert!(pos("gemini-2.5-flash-lite") < pos("gemini-4-hydrogen-low"));
+        assert!(pos("gemini-4-hydrogen-low") < pos("gemini-4-hydrogen-medium"));
+        assert!(pos("gemini-4-hydrogen-medium") < pos("gemini-4-hydrogen-high"));
+        assert!(pos("gemini-4-hydrogen-high") < pos("gemini-4-hydrogen-xhigh"));
+        assert!(pos("gemini-4-hydrogen-xhigh") < pos("gemini-4-helium-low"));
+        assert!(pos("gemini-4-helium-xhigh") < pos("gemini-4-carbon-low"));
+        assert!(pos("gemini-4-carbon-high") < pos("gemini-4-neon-low"));
+        assert!(pos("gemini-4-neon-xhigh") < pos("claude-sonnet-5-5-low"));
+        assert!(pos("claude-sonnet-5-5-low") < pos("claude-sonnet-5-5-medium"));
+        assert!(pos("claude-sonnet-5-5-medium") < pos("claude-sonnet-5-5-high"));
+        assert!(pos("claude-sonnet-5-5-high") < pos("claude-opus-5-5-low"));
+        assert!(pos("claude-opus-5-5-high") < pos("gemini-pro-orchestrator"));
+        assert!(pos("gpt-4o-mini") < pos("gpt-4o"));
+        assert!(pos("claude-3-5-haiku-latest") < pos("claude-sonnet-5-5-low"));
+        assert!(pos("gemini-2.5-flash") < pos("gemini-2.5-pro"));
     }
 }

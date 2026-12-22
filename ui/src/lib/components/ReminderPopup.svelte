@@ -158,7 +158,7 @@
           </span>
           <div class="rem-top-btns">
             <button class="rem-x" onclick={() => startFocus(rem)} title={isEn() ? "Focus" : "Фокус"}>
-              <Icon name="pomodoro" size={14} color="var(--accent)" />
+              <Icon name="pomodoro" size={14} color="var(--accent-text)" />
             </button>
             <button class="rem-x" onclick={openSnoozeSettings} title={isEn() ? "Notification settings" : "Настроить напоминания"}>
               <Icon name="settings" size={13} />

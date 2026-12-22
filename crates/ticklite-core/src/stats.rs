@@ -795,6 +795,251 @@ pub fn compute_statistics_bundle(
         total_focus_minutes_all_time
     };
 
+    let day_detail = if norm_period == "day" || from_date == to_date {
+        let day_date = from_date;
+        let day_stamp = day_date.format("%Y%m%d").to_string().parse::<i64>().unwrap_or(0);
+        let day_start_ms = to_utc_ms(day_date);
+        let day_end_ms = to_utc_ms(day_date + Duration::days(1));
+
+        let mut completed_tasks = Vec::new();
+        let mut planned_tasks = Vec::new();
+        let mut day_overdue_count = 0i64;
+        {
+            let mut s = db.conn.prepare(
+                "SELECT i.uid, i.title, i.list_uid, COALESCE(i.list_name, l.name), l.color, i.priority, i.status, i.due_at, i.due_epoch_ms, i.completed_at, i.updated_at, i.kind, COALESCE(l.kind, 'task'), COALESCE(l.smart_list_visibility, 'all')
+                 FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
+                 WHERE i.status IN ('open', 'completed')",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i32>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                ))
+            })?;
+            for row_res in rows {
+                let (uid, title, list_uid, list_name, list_color, prio_i, status, due_at, due_ms, comp_at, upd_at, kind, list_kind, smart_vis) = row_res?;
+                if status == "completed" {
+                    let Some(comp_dt) = comp_at.as_deref().or(upd_at.as_deref()).and_then(parse_utc) else {
+                        continue;
+                    };
+                    let ms = comp_dt.timestamp_millis();
+                    if ms >= day_start_ms && ms < day_end_ms {
+                        let time_label = Some(comp_dt.with_timezone(&tz).format("%H:%M").to_string());
+                        completed_tasks.push(StatsDayTaskDto {
+                            uid,
+                            title,
+                            list_uid,
+                            list_name,
+                            list_color,
+                            priority: int_to_priority(prio_i).to_string(),
+                            status,
+                            completed_at: comp_at.or(upd_at),
+                            due_at,
+                            time_label,
+                        });
+                    }
+                } else if status == "open" && kind != "note" && list_kind != "note" && smart_vis != "hide" {
+                    if let Some(dm) = due_ms {
+                        if dm >= day_start_ms && dm < day_end_ms {
+                            let time_label = due_at
+                                .as_deref()
+                                .and_then(parse_utc)
+                                .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string());
+                            planned_tasks.push(StatsDayTaskDto {
+                                uid,
+                                title,
+                                list_uid,
+                                list_name,
+                                list_color,
+                                priority: int_to_priority(prio_i).to_string(),
+                                status,
+                                completed_at: None,
+                                due_at,
+                                time_label,
+                            });
+                        } else if dm < day_start_ms && day_date == local_today {
+                            day_overdue_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        completed_tasks.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+        planned_tasks.sort_by(|a, b| a.due_at.cmp(&b.due_at));
+
+        let mut focus_sessions = Vec::new();
+        {
+            let mut s = db.conn.prepare(
+                "SELECT f.id, f.item_uid, i.title, COALESCE(i.list_name, l.name), l.color, f.started_at, f.ended_at, f.duration_sec, f.mode
+                 FROM focus_sessions_log f
+                 LEFT JOIN items i ON i.uid = f.item_uid
+                 LEFT JOIN lists l ON l.uid = i.list_uid
+                 WHERE f.completed = 1
+                 ORDER BY f.ended_at DESC",
+            )?;
+            let rows = s.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?;
+            for row_res in rows {
+                let (id, item_uid, item_title, list_name, list_color, st_at, en_at, dur_sec, mode) = row_res?;
+                if exclude_anomalies && dur_sec > ANOMALY_DURATION_SEC {
+                    continue;
+                }
+                let Some(en_dt) = parse_utc(&en_at).or_else(|| parse_utc(&st_at)) else { continue };
+                let ms = en_dt.timestamp_millis();
+                if ms >= day_start_ms && ms < day_end_ms {
+                    let st_local = parse_utc(&st_at).unwrap_or(en_dt).with_timezone(&tz);
+                    let en_local = en_dt.with_timezone(&tz);
+                    focus_sessions.push(StatsDaySessionDto {
+                        id,
+                        item_uid,
+                        item_title,
+                        list_name,
+                        list_color,
+                        started_at: st_at,
+                        ended_at: en_at,
+                        start_label: st_local.format("%H:%M").to_string(),
+                        end_label: en_local.format("%H:%M").to_string(),
+                        duration_min: (dur_sec / 60).max(1),
+                        mode,
+                    });
+                }
+            }
+        }
+        focus_sessions.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+
+        let mut day_habit_vals: HashMap<String, (f64, f64)> = HashMap::new();
+        {
+            let mut s = db.conn.prepare(
+                "SELECT habit_uid, value, goal FROM habit_checkins WHERE stamp = ?1",
+            )?;
+            let rows = s.query_map([day_stamp], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))
+            })?;
+            for r in rows {
+                let (h_uid, val, goal) = r?;
+                day_habit_vals.insert(h_uid, (val, goal));
+            }
+        }
+        let mut day_habits = Vec::new();
+        let mut day_habits_done = 0i64;
+        for h in habits_list.iter().filter(|h| h.status == "active") {
+            let (val, goal) = day_habit_vals.get(&h.uid).copied().unwrap_or((0.0, h.goal));
+            let eff_goal = if goal > 0.0 { goal } else { h.goal.max(1.0) };
+            let done = val >= eff_goal && val > 0.0;
+            if done {
+                day_habits_done += 1;
+            }
+            day_habits.push(StatsDayHabitDto {
+                uid: h.uid.clone(),
+                name: h.name.clone(),
+                icon: h.icon.clone(),
+                color: h.color.clone(),
+                value: val,
+                goal: eff_goal,
+                unit: h.unit.clone(),
+                done,
+                current_streak: h.current_streak,
+            });
+        }
+
+        let mut avg7_comp_sum = 0i64;
+        let mut avg7_focus_sum = 0i64;
+        let mut last_7_days = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let d = day_date - Duration::days(offset);
+            let comp = daily_tasks_done.get(&d).copied().unwrap_or(0);
+            let cr = daily_tasks_created.get(&d).copied().unwrap_or(0);
+            let pomo = daily_focus_cnt.get(&d).copied().unwrap_or(0);
+            let fmin = daily_focus_sec.get(&d).copied().unwrap_or(0) / 60;
+            avg7_comp_sum += comp;
+            avg7_focus_sum += fmin;
+            let denom = comp + cr;
+            last_7_days.push(StatsTrendPoint {
+                key: d.format("%Y-%m-%d").to_string(),
+                label: d.format("%d.%m").to_string(),
+                completed: comp,
+                created: cr,
+                rate_pct: if denom > 0 { ((comp as f64 / denom as f64) * 100.0).round() } else { 0.0 },
+                pomo_count: pomo,
+                focus_minutes: fmin,
+            });
+        }
+        let prev_day = day_date - Duration::days(1);
+        let prev_day_completed = daily_tasks_done.get(&prev_day).copied().unwrap_or(0);
+        let prev_day_focus_minutes = daily_focus_sec.get(&prev_day).copied().unwrap_or(0) / 60;
+
+        let hourly: Vec<StatsDayHourDto> = hourly_profile
+            .iter()
+            .map(|h| StatsDayHourDto {
+                hour: h.hour,
+                label: h.label.clone(),
+                focus_minutes: h.focus_minutes,
+                pomo_count: h.pomo_count,
+                tasks_completed: h.tasks_completed,
+            })
+            .collect();
+        let (peak_hour, peak_hour_minutes) = hourly
+            .iter()
+            .max_by_key(|h| (h.focus_minutes, h.tasks_completed))
+            .filter(|h| h.focus_minutes > 0 || h.tasks_completed > 0)
+            .map(|h| (Some(h.hour), h.focus_minutes))
+            .unwrap_or((None, 0));
+
+        let day_score = cur_completed * 3 + cur_pomo_count * 2 + day_habits_done * 2;
+        Some(StatsDayDetailDto {
+            date: day_date.format("%Y-%m-%d").to_string(),
+            completed_count: cur_completed,
+            planned_open_count: planned_tasks.len() as i64,
+            overdue_count: if day_date == local_today { day_overdue_count } else { 0 },
+            focus_minutes: cur_focus_min,
+            pomo_count: cur_pomo_count,
+            daily_goal_pomo: focus_cfg.daily_goal,
+            avg_7d_completed: ((avg7_comp_sum as f64 / 7.0) * 10.0).round() / 10.0,
+            avg_7d_focus_minutes: ((avg7_focus_sum as f64 / 7.0) * 10.0).round() / 10.0,
+            prev_day_completed,
+            prev_day_focus_minutes,
+            habits_done: day_habits_done,
+            habits_total: day_habits.len() as i64,
+            day_score,
+            peak_hour,
+            peak_hour_minutes,
+            hourly,
+            completed_tasks,
+            planned_tasks,
+            focus_sessions,
+            habits: day_habits,
+            by_list_focus: focus_by_list.clone(),
+            by_list_tasks: by_list.clone(),
+            by_priority_tasks: by_priority.clone(),
+            last_7_days,
+        })
+    } else {
+        None
+    };
+
     Ok(StatisticsBundleDto {
         period: norm_period.to_string(),
         from_date: from_date.format("%Y-%m-%d").to_string(),
@@ -865,6 +1110,7 @@ pub fn compute_statistics_bundle(
             overall_rate_pct: overall_habit_rate,
             habits: habit_rows,
         },
+        day_detail,
     })
 }
 
@@ -1102,5 +1348,96 @@ mod tests {
         assert_eq!(raw.focus.period_pomo, 2);
         assert_eq!(raw.focus.period_minutes, 25 + 5 * 24 * 60);
         assert_eq!(raw.focus.filtered_anomalies_count, 1);
+    }
+
+    #[test]
+    fn test_statistics_day_detail_for_selected_day() {
+        let mut db = Database::open_in_memory("stats-day-detail-test").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let tz = parse_tz(Some("Europe/Moscow"));
+        let target_day = Utc::now().with_timezone(&tz).date_naive() - Duration::days(2);
+        let day_str = target_day.format("%Y-%m-%d").to_string();
+        let midday_utc = from_civil_in_tz(target_day, NaiveTime::from_hms_opt(12, 0, 0).unwrap(), tz);
+        let end_utc = from_civil_in_tz(target_day, NaiveTime::from_hms_opt(12, 25, 0).unwrap(), tz);
+
+        let it = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("dd-open".into()),
+                kind: Some("task".into()),
+                title: "Planned task".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: Some("high".into()),
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(midday_utc.to_rfc3339()),
+                all_day: Some(false),
+                timezone: Some("Europe/Moscow".into()),
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let done_it = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("dd-done".into()),
+                kind: Some("task".into()),
+                title: "Completed task".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: Some("medium".into()),
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(midday_utc.to_rfc3339()),
+                all_day: Some(false),
+                timezone: Some("Europe/Moscow".into()),
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
+                rusqlite::params![&done_it.uid, end_utc.to_rfc3339()],
+            )
+            .unwrap();
+        db.add_manual_focus_record(
+            Some(&it.uid),
+            &midday_utc.to_rfc3339(),
+            &end_utc.to_rfc3339(),
+            "pomo",
+        )
+        .unwrap();
+
+        let bundle = compute_statistics_bundle(
+            &db,
+            "custom",
+            Some(&day_str),
+            Some(&day_str),
+            Some("Europe/Moscow"),
+            true,
+        )
+        .unwrap();
+        let dd = bundle.day_detail.expect("day_detail must be populated for single day");
+        assert_eq!(dd.date, day_str);
+        assert_eq!(dd.completed_count, 1);
+        assert_eq!(dd.planned_open_count, 1);
+        assert_eq!(dd.pomo_count, 1);
+        assert_eq!(dd.focus_minutes, 25);
+        assert_eq!(dd.hourly.len(), 24);
+        assert_eq!(dd.hourly[12].focus_minutes, 25);
+        assert_eq!(dd.hourly[12].tasks_completed, 1);
+        assert_eq!(dd.peak_hour, Some(12));
+        assert_eq!(dd.focus_sessions.len(), 1);
+        assert_eq!(dd.completed_tasks.len(), 1);
+        assert_eq!(dd.planned_tasks.len(), 1);
+        assert_eq!(dd.last_7_days.len(), 7);
     }
 }

@@ -1659,6 +1659,41 @@ fn delete_checklist_item(
 }
 
 #[tauri::command]
+fn update_checklist_item_title(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    item_uid: String,
+    checklist_id: String,
+    title: String,
+) -> Result<Option<ItemDetailDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = db
+        .update_checklist_item_title(&item_uid, &checklist_id, &title)
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    trigger_obsidian_item_push_if_enabled(&state, item_uid.clone());
+    emit_items_changed(&app, &item_uid);
+    Ok(res)
+}
+
+#[tauri::command]
+fn reorder_checklist_items(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    item_uid: String,
+    ordered_ids: Vec<String>,
+) -> Result<Option<ItemDetailDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = db
+        .reorder_checklist_items(&item_uid, &ordered_ids)
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    trigger_obsidian_item_push_if_enabled(&state, item_uid.clone());
+    emit_items_changed(&app, &item_uid);
+    Ok(res)
+}
+
+#[tauri::command]
 async fn search_fts(
     state: State<'_, SharedState>,
     query: String,
@@ -3436,6 +3471,45 @@ async fn toggle_window_group(
 }
 
 #[tauri::command]
+async fn minimize_all_window_groups(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<usize, String> {
+    #[cfg(desktop)]
+    {
+        diag::log_cmd_result(
+            "minimize_all_window_groups",
+            desktop::minimize_all_window_groups(&app, &state),
+        )
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn close_all_windows_except_main(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    minimize_only: Option<bool>,
+) -> Result<usize, String> {
+    #[cfg(desktop)]
+    {
+        diag::log_cmd_result(
+            "close_all_windows_except_main",
+            desktop::close_all_windows_except_main(&app, &state, minimize_only.unwrap_or(false)),
+        )
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state, minimize_only);
+        Ok(0)
+    }
+}
+
+#[tauri::command]
 fn update_window_group_layout(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -4031,14 +4105,15 @@ async fn ai_propose_changes(
             if started.elapsed() >= std::time::Duration::from_secs(185) {
                 let _ = cancel_remote_ai_job(&sync_ep, &sync_tok, &run_id).await;
                 let msg = "Превышено время ожидания ответа от ПК (185 с).".to_string();
-                if let Ok(db) = state.db.lock() {
+                if let Ok(mut db) = state.db.lock() {
                     let _ = record_failed_agent_run(
-                        &db,
+                        &mut db,
                         &run_id,
                         "desktop_relay",
                         &ai_prefs.model_id,
                         &prompt,
                         &msg,
+                        None,
                     );
                 }
                 return Err(msg);
@@ -4083,10 +4158,10 @@ async fn ai_propose_changes(
                         .map_err(|e| format!("Некорректный JSON-ответ от ПК: {e}"))?;
                     resp.run_id = run_id;
                     let diff = {
-                        let db = state.db.lock().map_err(|e| e.to_string())?;
+                        let mut db = state.db.lock().map_err(|e| e.to_string())?;
                         let d = preview_changeset(&db, &resp.changeset).map_err(|e| e.to_string())?;
                         let _ = record_proposed_agent_run(
-                            &db,
+                            &mut db,
                             &resp.run_id,
                             &resp.provider,
                             &resp.model_id,
@@ -4097,6 +4172,7 @@ async fn ai_propose_changes(
                             &resp.changeset,
                             &d,
                             resp.est_input_tokens,
+                            None,
                         );
                         d
                     };
@@ -4117,14 +4193,15 @@ async fn ai_propose_changes(
                         .error
                         .unwrap_or_else(|| "Ошибка выполнения AI-агента на ПК.".into());
                     diag::log_err("cmd.ai_propose_changes.remote_failed", &msg);
-                    if let Ok(db) = state.db.lock() {
+                    if let Ok(mut db) = state.db.lock() {
                         let _ = record_failed_agent_run(
-                            &db,
+                            &mut db,
                             &run_id,
                             "desktop_relay",
                             &ai_prefs.model_id,
                             &prompt,
                             &msg,
+                            None,
                         );
                     }
                     return Err(msg);
@@ -4149,10 +4226,10 @@ async fn ai_propose_changes(
     match res {
         Ok((raw_output, next_sid, changeset)) => {
             let diff = {
-                let db = state.db.lock().map_err(|e| e.to_string())?;
+                let mut db = state.db.lock().map_err(|e| e.to_string())?;
                 let d = preview_changeset(&db, &changeset).map_err(|e| e.to_string())?;
                 let _ = record_proposed_agent_run(
-                    &db,
+                    &mut db,
                     &run_id,
                     &ai_prefs.provider_kind,
                     &ai_prefs.model_id,
@@ -4163,6 +4240,7 @@ async fn ai_propose_changes(
                     &changeset,
                     &d,
                     est_input_tokens,
+                    None,
                 );
                 d
             };
@@ -4188,14 +4266,15 @@ async fn ai_propose_changes(
         }
         Err(err_msg) => {
             diag::log_err("cmd.ai_propose_changes", &err_msg);
-            if let Ok(db) = state.db.lock() {
+            if let Ok(mut db) = state.db.lock() {
                 let _ = record_failed_agent_run(
-                    &db,
+                    &mut db,
                     &run_id,
                     &ai_prefs.provider_kind,
                     &ai_prefs.model_id,
                     &prompt,
                     &err_msg,
+                    None,
                 );
             }
             Err(err_msg)
@@ -4257,8 +4336,8 @@ fn ai_list_runs(state: State<'_, SharedState>, limit: Option<usize>) -> Result<V
 
 #[tauri::command]
 fn ai_dismiss_run(state: State<'_, SharedState>, run_id: String) -> Result<bool, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    dismiss_agent_run(&db, &run_id).map_err(|e| e.to_string())
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    dismiss_agent_run(&mut db, &run_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4508,6 +4587,8 @@ pub fn run() {
             toggle_checklist_item,
             add_checklist_item,
             delete_checklist_item,
+            update_checklist_item_title,
+            reorder_checklist_items,
             set_checklist_reminder,
             list_item_activity,
             list_task_templates,
@@ -4567,6 +4648,8 @@ pub fn run() {
             delete_window_group,
             capture_window_group,
             toggle_window_group,
+            minimize_all_window_groups,
+            close_all_windows_except_main,
             update_window_group_layout,
             pick_window_for_group,
             open_window_group_editor,

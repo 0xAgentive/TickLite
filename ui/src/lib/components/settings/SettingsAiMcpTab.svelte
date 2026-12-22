@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     api,
+    sortAiModels,
     type AiModelsDiscoveryDto,
     type AiPrefsDto,
     type AiProviderKind,
@@ -235,7 +236,7 @@
         onchange={(e) => void updateAiPrefs({ model_id: (e.currentTarget as HTMLSelectElement).value })}
       >
         {#if aiDiscovery?.models?.length}
-          {#each aiDiscovery.models as m (m.id)}
+          {#each sortAiModels(aiDiscovery.models) as m (m.id)}
             <option value={m.id}>{m.label} ({m.id})</option>
           {/each}
         {:else}

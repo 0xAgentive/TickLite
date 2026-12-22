@@ -34,6 +34,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.TimeUnit
 
 class MainActivity : TauriActivity() {
@@ -151,7 +152,9 @@ class MainActivity : TauriActivity() {
         return "permission_required"
       }
       return try {
-        val svc = Intent(applicationContext, QuickBallService::class.java)
+        val svc = Intent(applicationContext, QuickBallService::class.java).apply {
+          putExtra(QuickBallService.EXTRA_OPACITY, QuickBallService.getCachedOpacity(applicationContext))
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           startForegroundService(svc)
         } else {
@@ -163,6 +166,27 @@ class MainActivity : TauriActivity() {
         "error"
       }
     }
+
+    @JavascriptInterface
+    fun setQuickBallOpacity(percent: Int): Int {
+      val clamped = percent.coerceIn(20, 100)
+      QuickBallService.setCachedOpacity(applicationContext, clamped)
+      if (QuickBallService.isRunning) {
+        try {
+          val svc = Intent(applicationContext, QuickBallService::class.java).apply {
+            action = QuickBallService.ACTION_SET_OPACITY
+            putExtra(QuickBallService.EXTRA_OPACITY, clamped)
+          }
+          startService(svc)
+        } catch (e: Throwable) {
+          ReminderScheduler.logDiag(applicationContext, "warn", "quick_ball_opacity_err", e.message ?: "error")
+        }
+      }
+      return clamped
+    }
+
+    @JavascriptInterface
+    fun getQuickBallOpacity(): Int = QuickBallService.getCachedOpacity(applicationContext)
 
     @JavascriptInterface
     fun isQuickBallRunning(): Boolean = QuickBallService.isRunning
@@ -338,6 +362,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = if (initLight) SystemBarStyle.light(initNav, initNav) else SystemBarStyle.dark(initNav)
     )
     super.onCreate(savedInstanceState)
+    activeRef = WeakReference(this)
 
     applySystemBars(initStatus, initNav, initLight)
     val content = findViewById<View>(android.R.id.content)
@@ -449,6 +474,22 @@ class MainActivity : TauriActivity() {
   }
 
   companion object {
+    @Volatile
+    private var activeRef: WeakReference<MainActivity>? = null
+
+    fun notifyQuickBallDismissed() {
+      val act = activeRef?.get() ?: return
+      act.handler.post {
+        try {
+          act.findWebView(act.window.decorView)?.evaluateJavascript(
+            "(function(){ try { if (typeof window.__tickliteOnQuickBallDismissed === 'function') { window.__tickliteOnQuickBallDismissed(); return 'ok'; } } catch(_e){} return 'none'; })();",
+            null
+          )
+        } catch (_: Throwable) {
+        }
+      }
+    }
+
     const val BAR_PREFS = "ticklite_ui_bars"
     const val KEY_STATUS_COLOR = "status_bar_color"
     const val KEY_NAV_COLOR = "nav_bar_color"
@@ -487,6 +528,13 @@ class MainActivity : TauriActivity() {
       FocusWidgetProvider.refreshAllSync(appCtx)
     }
     super.onPause()
+  }
+
+  override fun onDestroy() {
+    if (activeRef?.get() === this) {
+      activeRef = null
+    }
+    super.onDestroy()
   }
 
   private fun clearConsumedExtras(intent: Intent) {

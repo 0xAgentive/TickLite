@@ -346,7 +346,7 @@
                 <span class="tp-main">
                   <span class="tp-title">{f.phase === "idle" ? t("freeFocus") : (localeCode() === "en-US" ? "Unlink task (keep timer)" : "Снять привязку (продолжить таймер)")}</span>
                 </span>
-                {#if !f.linked_item_uid}<Icon name="check" size={15} color="var(--accent)" />{/if}
+                {#if !f.linked_item_uid}<Icon name="check" size={15} color="var(--accent-text)" />{/if}
               </button>
               {#each pickerTasks as it (it.uid)}
                 <button
@@ -367,7 +367,7 @@
                       </span>
                     {/if}
                   </span>
-                  {#if f.linked_item_uid === it.uid}<Icon name="check" size={15} color="var(--accent)" />{/if}
+                  {#if f.linked_item_uid === it.uid}<Icon name="check" size={15} color="var(--accent-text)" />{/if}
                 </button>
               {/each}
               {#if pickerTasks.length === 0}
@@ -494,7 +494,7 @@
             ? (isEn() ? "Pause pink noise" : "Поставить розовый шум на паузу")
             : (isEn() ? "Play pink noise" : "Включить розовый шум")}
         >
-          <Icon name={pinkNoise.playing ? "pause" : "headphones"} size={14} color={pinkNoise.playing ? "var(--accent)" : "currentColor"} />
+          <Icon name={pinkNoise.playing ? "pause" : "headphones"} size={14} color={pinkNoise.playing ? "var(--accent-text)" : "currentColor"} />
           <span>{t("pinkNoise")}</span>
         </button>
         <button
@@ -614,7 +614,7 @@
                 <div class="day-lbl">{dayLabel}</div>
                 {#each entries as entry (entry.id)}
                   <div class="log-row">
-                    <span class="log-dot"><Icon name="pomodoro" size={13} color="var(--accent)" /></span>
+                    <span class="log-dot"><Icon name="pomodoro" size={13} color="var(--accent-text)" /></span>
                     <div class="log-main">
                       <div class="log-time tabular">{timeRange(entry.started_at, entry.ended_at)}</div>
                       <div class="log-title">{entry.item_title ?? t("freeFocus")}</div>
@@ -815,19 +815,30 @@
       container-type: size;
     }
     .ring-wrap {
-      width: clamp(132px, min(38cqh, 58cqw), 232px) !important;
-      height: clamp(132px, min(38cqh, 58cqw), 232px) !important;
-      margin: clamp(8px, 2.4cqh, 22px) 0 !important;
+      width: clamp(118px, min(33cqh, 54cqw), 220px) !important;
+      height: clamp(118px, min(33cqh, 54cqw), 220px) !important;
+      margin: clamp(4px, 1.8cqh, 18px) 0 !important;
       flex-shrink: 0;
     }
     .clock-display {
-      font-size: clamp(26px, 8.2cqh, 46px) !important;
+      font-size: clamp(24px, 7.6cqh, 44px) !important;
     }
     .picker-wrap {
-      margin-top: clamp(6px, 2.2cqh, 24px) !important;
+      margin-top: clamp(4px, 1.6cqh, 16px) !important;
     }
     .noise-capsule {
-      margin-top: clamp(8px, 2cqh, 18px) !important;
+      margin-top: clamp(6px, 1.4cqh, 14px) !important;
+      padding: 5px 10px !important;
+    }
+    @container (max-height: 540px) {
+      .ring-wrap {
+        width: clamp(104px, 28cqh, 152px) !important;
+        height: clamp(104px, 28cqh, 152px) !important;
+        margin: 4px 0 !important;
+      }
+      .clock-display {
+        font-size: clamp(22px, 6.6cqh, 30px) !important;
+      }
     }
   }
   .expand-right-edge {
@@ -858,21 +869,23 @@
   }
   .left-top {
     width: 100%;
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: space-between;
+    gap: 6px;
   }
   .left-top.pad-wc,
   .right-log.pad-wc {
     padding-top: 28px;
   }
   .seg {
+    grid-column: 2;
+    justify-self: center;
     display: flex;
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     border-radius: 99px;
     padding: 3px;
-    margin: 0 auto;
   }
   .seg button {
     padding: 4px 14px;
@@ -887,6 +900,8 @@
     font-weight: 600;
   }
   .left-actions {
+    grid-column: 3;
+    justify-self: end;
     display: flex;
     gap: 6px;
     position: relative;
@@ -1306,8 +1321,8 @@
     border: 1px solid var(--border-default);
   }
   .noise-play-btn.active {
-    color: #ffffff;
-    border-color: var(--accent);
+    color: var(--accent-text);
+    border-color: var(--accent-border);
     background: var(--accent-soft);
     box-shadow: none;
   }
@@ -1332,7 +1347,7 @@
   }
   .noise-vol-wrap input[type="range"] {
     width: 78px;
-    accent-color: var(--accent-solid);
+    accent-color: var(--accent-text);
     cursor: pointer;
   }
   .noise-pct {

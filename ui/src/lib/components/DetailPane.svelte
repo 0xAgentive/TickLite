@@ -236,8 +236,12 @@
   }
 
   function onStartDraftChange() {
+    if (!startDraft) {
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      return;
+    }
     if (allDayDraft) {
-      if (startDraft && dueDraft && dueDraft.slice(0, 10) < startDraft.slice(0, 10)) {
+      if (!dueDraft || dueDraft.slice(0, 10) < startDraft.slice(0, 10)) {
         dueDraft = `${startDraft.slice(0, 10)}T00:00`;
       }
       scheduleSave(["start_at", "due_at", "all_day"]);
@@ -246,13 +250,65 @@
     const prevMins = currentDurationMins();
     const defMins = store.appPrefs.defaults.duration_min ?? 0;
     const applyMins = prevMins > 0 && prevMins <= 12 * 60 ? prevMins : !dueDraft && defMins > 0 ? defMins : 0;
-    if (startDraft && applyMins > 0) {
-      const sMs = Date.parse(startDraft);
-      if (!Number.isNaN(sMs)) {
+    const sMs = Date.parse(startDraft);
+    if (!Number.isNaN(sMs)) {
+      if (applyMins > 0) {
         dueDraft = toLocalInput(new Date(sMs + applyMins * 60_000).toISOString());
+      } else {
+        const dMs = dueDraft ? Date.parse(dueDraft) : NaN;
+        if (Number.isNaN(dMs) || dMs < sMs) {
+          dueDraft = startDraft;
+        }
       }
     }
     scheduleSave(["start_at", "due_at", "all_day"]);
+  }
+
+  function openDateInputPicker(e: MouseEvent) {
+    const el = e.currentTarget as HTMLInputElement | null;
+    if (!el) return;
+    try {
+      el.showPicker?.();
+    } catch {
+      // ignore if unsupported or not allowed
+    }
+  }
+
+  let duePillMenuOpen = $state(false);
+  let duePillCustomVal = $state("");
+
+  async function applyDuePillPreset(offsetDays: number | null) {
+    const det = store.selectedDetail;
+    duePillMenuOpen = false;
+    if (!det) return;
+    if (offsetDays === null) {
+      startDraft = "";
+      dueDraft = "";
+      scheduleSave(["start_at", "due_at", "all_day"]);
+      await flushPendingSave();
+      return;
+    }
+    const d = new Date();
+    d.setDate(d.getDate() + offsetDays);
+    d.setHours(0, 0, 0, 0);
+    const isoDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T00:00`;
+    allDayDraft = true;
+    startDraft = isoDate;
+    dueDraft = isoDate;
+    scheduleSave(["start_at", "due_at", "all_day"]);
+    await flushPendingSave();
+  }
+
+  async function applyDuePillCustom() {
+    if (!duePillCustomVal) return;
+    duePillMenuOpen = false;
+    const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(duePillCustomVal);
+    allDayDraft = isDateOnly;
+    const nextVal = isDateOnly ? `${duePillCustomVal}T00:00` : duePillCustomVal;
+    startDraft = nextVal;
+    dueDraft = nextVal;
+    scheduleSave(["start_at", "due_at", "all_day"]);
+    await flushPendingSave();
   }
 
   function onDueDraftChange() {
@@ -484,10 +540,10 @@
   let lastLoadedUid = "";
   let lastLoadedUpdatedAt = "";
 
-  let notesHeight = $state(
-    typeof localStorage !== "undefined"
-      ? Math.max(90, Math.min(640, Number(localStorage.getItem("ticklite_notes_h") || 220) || 220))
-      : 220,
+  let notesManualHeight = $state<number | null>(
+    typeof localStorage !== "undefined" && localStorage.getItem("ticklite_notes_manual_h")
+      ? Math.max(64, Math.min(640, Number(localStorage.getItem("ticklite_notes_manual_h")) || 220))
+      : null,
   );
   let notesCollapsed = $state(
     typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_notes_collapsed") === "1" : false,
@@ -495,6 +551,56 @@
   let resizingNotes = $state(false);
   let resizeStartY = 0;
   let resizeStartH = 220;
+  let notesBodyEl: HTMLDivElement | undefined = $state();
+
+  let editingChkId = $state<string | null>(null);
+  let editingChkTitle = $state("");
+  let dragChkId = $state<string | null>(null);
+  let dragOverChkId = $state<string | null>(null);
+
+  async function saveEditedChecklistItem(itemUid: string, chkId: string) {
+    const trimmed = editingChkTitle.trim();
+    editingChkId = null;
+    if (!trimmed) return;
+    const cur = store.selectedDetail?.checklist.find((c) => c.id === chkId);
+    if (!cur || cur.title === trimmed) return;
+    store.markLocalMutation();
+    store.selectedDetail = await api.updateChecklistItemTitle(itemUid, chkId, trimmed);
+    store.invalidateCache();
+    store.scheduleAutoSync();
+  }
+
+  async function reorderChecklistByIds(itemUid: string, ids: string[]) {
+    store.markLocalMutation();
+    store.selectedDetail = await api.reorderChecklistItems(itemUid, ids);
+    store.invalidateCache();
+    store.scheduleAutoSync();
+  }
+
+  async function moveChecklistItemStep(itemUid: string, chkId: string, dir: -1 | 1) {
+    const list = store.selectedDetail?.checklist ?? [];
+    const idx = list.findIndex((c) => c.id === chkId);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= list.length) return;
+    const ids = list.map((c) => c.id);
+    [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+    await reorderChecklistByIds(itemUid, ids);
+  }
+
+  async function dropChecklistItem(itemUid: string, targetId: string) {
+    const srcId = dragChkId;
+    dragChkId = null;
+    dragOverChkId = null;
+    if (!srcId || srcId === targetId) return;
+    const list = store.selectedDetail?.checklist ?? [];
+    const fromIdx = list.findIndex((c) => c.id === srcId);
+    const toIdx = list.findIndex((c) => c.id === targetId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const ids = list.map((c) => c.id);
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, moved);
+    await reorderChecklistByIds(itemUid, ids);
+  }
 
   const commonTimezones = [
     "",
@@ -841,19 +947,26 @@
     e.preventDefault();
     resizingNotes = true;
     resizeStartY = e.clientY;
-    resizeStartH = notesHeight;
+    resizeStartH = notesManualHeight ?? Math.max(64, Math.min(480, notesBodyEl?.getBoundingClientRect().height || 180));
+  }
+
+  function resetNotesAutoHeight() {
+    notesManualHeight = null;
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem("ticklite_notes_manual_h");
+    }
   }
 
   function onWindowPointerMove(e: PointerEvent) {
     if (!resizingNotes) return;
-    notesHeight = Math.max(90, Math.min(640, resizeStartH + (e.clientY - resizeStartY)));
+    notesManualHeight = Math.max(64, Math.min(640, resizeStartH + (e.clientY - resizeStartY)));
   }
 
   function onWindowPointerUp() {
     if (!resizingNotes) return;
     resizingNotes = false;
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem("ticklite_notes_h", String(Math.round(notesHeight)));
+    if (typeof localStorage !== "undefined" && notesManualHeight !== null) {
+      localStorage.setItem("ticklite_notes_manual_h", String(Math.round(notesManualHeight)));
     }
   }
 
@@ -885,9 +998,18 @@
   function handleReadViewDblClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, a, button")) return;
-    if (viewMode === "read") {
-      void toggleViewMode();
-    }
+    const selText = window.getSelection()?.toString().trim() ?? "";
+    if (selText.length > 0 && target?.closest("p, li, h1, h2, h3, h4, code, pre, td, blockquote")) return;
+    void toggleViewMode();
+  }
+
+  function handleEditViewDblClick(e: MouseEvent) {
+    if (viewMode !== "edit") return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input, a, button, .cm-gutter, .cm-line")) return;
+    const selText = window.getSelection()?.toString().trim() ?? "";
+    if (selText.length > 0) return;
+    void toggleViewMode();
   }
 
   async function toggleActivity() {
@@ -1440,6 +1562,11 @@
       onCloseOverlay();
       return;
     }
+    if (e.key === "Escape" && isFullscreen) {
+      e.preventDefault();
+      isFullscreen = false;
+      return;
+    }
     if (e.altKey && e.key === "ArrowLeft") {
       const pUid = immediateParentUid();
       if (pUid) {
@@ -1562,7 +1689,7 @@
           void handleHeaderPomoClick();
         }}
       >
-        <Icon name="pomodoro" size={14} color="var(--accent)" />
+        <Icon name="pomodoro" size={14} color="var(--accent-text)" />
         <span>{isEn() ? (isPomoLinkedHere && isFocusActive ? "Pause / resume focus" : "Focus (Pomo)") : (isPomoLinkedHere && isFocusActive ? "Пауза / продолжить фокус" : "Сфокусироваться (Pomo)")}</span>
       </button>
       <button
@@ -1604,7 +1731,7 @@
         <span>{t("duplicate")}</span>
       </button>
       <button type="button" onclick={() => void shareCloudMd()}>
-        <Icon name="cloud" size={14} color="var(--accent)" />
+        <Icon name="cloud" size={14} color="var(--accent-text)" />
         <span>{isEn() ? "Copy cloud MD link" : "Копировать облачную MD-ссылку"}</span>
       </button>
       <button type="button" onclick={() => void exportCurrentMd(true)}>
@@ -1638,7 +1765,7 @@
       </button>
       {#if platform.caps.local_obsidian_fs}
         <button type="button" onclick={() => void saveToObsidianVault()}>
-          <Icon name="book-open" size={14} color="var(--accent)" />
+          <Icon name="book-open" size={14} color="var(--accent-text)" />
           <span>{isEn() ? "Save to Obsidian Vault" : "Сохранить в Obsidian Vault"}</span>
         </button>
       {/if}
@@ -1760,10 +1887,47 @@
       {/if}
 
       {#if due}
-        <span class="due-pill icon-inline tabular" class:overdue={due.overdue} title={isEn() ? "Due date" : "Срок выполнения"}>
-          <Icon name="calendar" size={12} />
-          <span class="truncate">{due.text}</span>
-        </span>
+        <div
+          class="due-pill-wrap"
+          use:popoverScope={{ id: "detail-due-pill-pop", open: duePillMenuOpen, close: () => (duePillMenuOpen = false) }}
+        >
+          <button
+            type="button"
+            class="due-pill icon-inline tabular"
+            class:overdue={due.overdue}
+            onclick={() => {
+              duePillCustomVal = dueDraft ? (allDayDraft ? dueDraft.slice(0, 10) : dueDraft) : "";
+              duePillMenuOpen = !duePillMenuOpen;
+            }}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              duePillCustomVal = dueDraft ? (allDayDraft ? dueDraft.slice(0, 10) : dueDraft) : "";
+              duePillMenuOpen = true;
+            }}
+            title={isEn() ? "Due date (click or right-click to reschedule)" : "Срок выполнения (клик или ПКМ — перенести)"}
+          >
+            <Icon name="calendar" size={12} />
+            <span class="truncate">{due.text}</span>
+          </button>
+          {#if duePillMenuOpen}
+            <div class="due-pill-pop hairline-panel" role="menu" onclick={(e) => e.stopPropagation()}>
+              <button type="button" onclick={() => void applyDuePillPreset(0)}>{isEn() ? "Today" : "Сегодня"}</button>
+              <button type="button" onclick={() => void applyDuePillPreset(1)}>{isEn() ? "Tomorrow" : "Завтра"}</button>
+              <button type="button" onclick={() => void applyDuePillPreset(7)}>{isEn() ? "Next week (+7d)" : "Через неделю (+7д)"}</button>
+              <div class="dp-sep"></div>
+              <div class="dp-custom-row">
+                <input
+                  type={allDayDraft ? "date" : "datetime-local"}
+                  bind:value={duePillCustomVal}
+                  onclick={openDateInputPicker}
+                />
+                <button type="button" class="dp-ok" onclick={() => void applyDuePillCustom()}>OK</button>
+              </div>
+              <button type="button" class="dp-clear" onclick={() => void applyDuePillPreset(null)}>{isEn() ? "Clear date" : "Убрать срок"}</button>
+            </div>
+          {/if}
+        </div>
       {/if}
 
       <div class="top-right" role="presentation" onclick={(e) => e.stopPropagation()}>
@@ -1798,7 +1962,7 @@
                 >
                   <Icon name="flag" size={13} color={m.color} filled={m.filled} />
                   <span>{m.label}</span>
-                  {#if priorityDraft === pKey}<Icon name="check" size={12} color="var(--accent)" />{/if}
+                  {#if priorityDraft === pKey}<Icon name="check" size={12} color="var(--accent-text)" />{/if}
                 </button>
               {/each}
             </div>
@@ -1812,7 +1976,7 @@
             onclick={() => store.openAiPanel("task", det.uid, det.title)}
             title={isEn() ? "AI assistant for this task" : "AI-ассистент по этой задаче"}
           >
-            <Icon name="sparkles" size={17} color="var(--accent)" />
+            <Icon name="sparkles" size={17} color="var(--accent-text)" />
           </button>
           {#if projectFolderPath && platform.caps.local_cli_ai}
             <button
@@ -1853,9 +2017,9 @@
             >
               {#if store.focus?.running}
                 <span class="pomo-pulse-dot"></span>
-                <Icon name="pause" size={12} color="var(--accent)" />
+                <Icon name="pause" size={12} color="var(--accent-text)" />
               {:else}
-                <Icon name="play" size={12} color="var(--accent)" />
+                <Icon name="play" size={12} color="var(--accent-text)" />
               {/if}
               <span>{isFocusBreak ? `☕ ${pomoClockStr}` : pomoClockStr}</span>
             </button>
@@ -1866,7 +2030,7 @@
               title={isEn() ? "Open Pomodoro window" : "Открыть окно Помодоро"}
               aria-label={isEn() ? "Open Pomodoro window" : "Открыть окно Помодоро"}
             >
-              <Icon name="external-link" size={11} color="var(--accent)" />
+              <Icon name="external-link" size={11} color="var(--accent-text)" />
             </button>
           </div>
         {:else}
@@ -1877,7 +2041,7 @@
             onclick={() => void handleHeaderPomoClick()}
             title={isEn() ? "Start Pomodoro on this task" : "Запустить Помодоро на этой задаче"}
           >
-            <Icon name="play" size={11} color="var(--accent)" />
+            <Icon name="play" size={11} color="var(--accent-text)" />
             <span>{det.focus_sessions > 0 ? `Pomo · ${det.focus_sessions}` : "Pomo"}</span>
           </button>
         {/if}
@@ -1891,7 +2055,7 @@
             }}
             title={isEn() ? "Skip break and resume focus" : "Пропустить перерыв и перейти к фокусу"}
           >
-            <Icon name="skip-forward" size={12} color="var(--accent)" />
+            <Icon name="skip-forward" size={12} color="var(--accent-text)" />
             <span>{isEn() ? "Skip" : "Пропустить"}</span>
           </button>
         {/if}
@@ -1926,7 +2090,7 @@
                       void tick().then(() => subtaskInputEl?.focus());
                     }}
                   >
-                    <Icon name="subtask" size={20} color="var(--accent)" />
+                    <Icon name="subtask" size={20} color="var(--accent-text)" />
                     <span>{isEn() ? "Subtask" : "Подзадача"}</span>
                   </button>
                   <button
@@ -1989,7 +2153,7 @@
     {#if det.focus_sessions > 0}
       <div class="focus-badge icon-inline tabular">
         <span>{t("focusedOn")}:</span>
-        <Icon name="pomodoro" size={13} color="var(--accent)" />
+        <Icon name="pomodoro" size={13} color="var(--accent-text)" />
         <span>{det.focus_sessions} · {det.focus_sessions * 25}m</span>
       </div>
     {/if}
@@ -2150,6 +2314,7 @@
             <input
               type="date"
               value={startDraft ? startDraft.slice(0, 10) : ""}
+              onclick={openDateInputPicker}
               onchange={(e) => {
                 const v = (e.currentTarget as HTMLInputElement).value;
                 startDraft = v ? `${v}T00:00` : "";
@@ -2157,7 +2322,7 @@
               }}
             />
           {:else}
-            <input type="datetime-local" bind:value={startDraft} onchange={onStartDraftChange} />
+            <input type="datetime-local" bind:value={startDraft} onclick={openDateInputPicker} onchange={onStartDraftChange} />
           {/if}
         </label>
         <span class="sched-arrow">→</span>
@@ -2188,6 +2353,7 @@
             <input
               type="date"
               value={dueDraft ? dueDraft.slice(0, 10) : ""}
+              onclick={openDateInputPicker}
               onchange={(e) => {
                 const v = (e.currentTarget as HTMLInputElement).value;
                 dueDraft = v ? `${v}T00:00` : "";
@@ -2195,7 +2361,7 @@
               }}
             />
           {:else}
-            <input type="datetime-local" bind:value={dueDraft} onchange={onDueDraftChange} />
+            <input type="datetime-local" bind:value={dueDraft} onclick={openDateInputPicker} onchange={onDueDraftChange} />
           {/if}
         </label>
         {#if startDraft && dueDraft && startDraft !== dueDraft}
@@ -2278,26 +2444,51 @@
               <Icon name={notesCollapsed ? "chevron-right" : "chevron-down"} size={12} />
               <span>{t("notesAndDesc")}</span>
             </button>
-            <button
-              type="button"
-              class="notes-mode-btn"
-              onclick={() => void toggleViewMode()}
-              title="Ctrl+E"
-            >
-              <Icon name={viewMode === "read" ? "edit" : "book"} size={12} />
-              <span>{viewMode === "read" ? t("editMode") : t("readMode")}</span>
-            </button>
+            <div class="notes-head-acts">
+              <button
+                type="button"
+                class="notes-mode-btn"
+                onclick={() => void toggleViewMode()}
+                title="Ctrl+E"
+              >
+                <Icon name={viewMode === "read" ? "edit" : "book"} size={12} />
+                <span>{viewMode === "read" ? t("editMode") : t("readMode")}</span>
+              </button>
+              <button
+                type="button"
+                class="notes-mode-btn"
+                class:active={isFullscreen}
+                onclick={() => (isFullscreen = !isFullscreen)}
+                title={isFullscreen ? (isEn() ? "Exit expanded note (Esc)" : "Свернуть заметку (Esc)") : (isEn() ? "Expand note inside window" : "Развернуть заметку на всё окно")}
+                aria-label={isFullscreen ? (isEn() ? "Exit expanded note" : "Свернуть заметку") : (isEn() ? "Expand note" : "Развернуть заметку")}
+              >
+                <Icon name={isFullscreen ? "minimize" : "maximize"} size={12} />
+              </button>
+            </div>
           </div>
           {#if !notesCollapsed}
             <div
               class="notes-body"
-              style={viewMode === "read" ? `min-height: ${notesHeight}px;` : `height: ${notesHeight}px;`}
+              class:is-auto={notesManualHeight === null && !isFullscreen}
+              class:is-expanded-note={isFullscreen}
+              bind:this={notesBodyEl}
+              ondblclick={handleEditViewDblClick}
+              style={isFullscreen
+                ? undefined
+                : notesManualHeight !== null
+                  ? (viewMode === "read" ? `min-height: ${notesManualHeight}px;` : `height: ${notesManualHeight}px;`)
+                  : undefined}
             >
               <div
                 class="editor-box"
                 class:no-line-numbers={!store.appPrefs.editor_show_line_numbers}
+                class:is-auto={notesManualHeight === null && !isFullscreen}
                 style:display={viewMode === "edit" ? "block" : "none"}
-                style="height: {notesHeight}px;"
+                style={isFullscreen
+                  ? "height: 100%;"
+                  : notesManualHeight !== null
+                    ? `height: ${notesManualHeight}px;`
+                    : undefined}
                 bind:this={editorHost}
               ></div>
               {#if viewMode === "read"}
@@ -2312,16 +2503,19 @@
                 </div>
               {/if}
             </div>
+            {#if !isFullscreen}
             <div
               class="notes-resize-handle"
               class:active={resizingNotes}
               role="separator"
               aria-orientation="horizontal"
               onpointerdown={startNotesResize}
-              title={isEn() ? "Drag to resize notes area" : "Потяните для изменения высоты области заметок"}
+              ondblclick={resetNotesAutoHeight}
+              title={isEn() ? "Drag to resize · Double-click to reset auto-height" : "Потяните для изменения высоты · Двойной клик — сброс к авто-высоте"}
             >
               <span></span>
             </div>
+            {/if}
           {/if}
         </div>
 
@@ -2334,7 +2528,7 @@
               oncontextmenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                store.contextMenu = { x: e.clientX, y: e.clientY, item: sub };
+                store.contextMenu = { x: e.clientX, y: e.clientY, item: sub, refreshUid: det.uid };
               }}
             >
               <button
@@ -2353,6 +2547,18 @@
               </button>
               <button class="sub-link" class:done={sub.status === "completed"} onclick={() => navigateToItem(sub.uid)}>
                 {sub.title}
+              </button>
+              <button
+                type="button"
+                class="del-mini sub-more-btn"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  store.contextMenu = { x: e.clientX, y: e.clientY, item: sub, refreshUid: det.uid };
+                }}
+                title={isEn() ? "Subtask actions" : "Действия с подзадачей"}
+                aria-label={isEn() ? "Subtask actions" : "Действия с подзадачей"}
+              >
+                <Icon name="more-horizontal" size={13} />
               </button>
               {#if platform.caps.multi_window}
                 <button
@@ -2373,8 +2579,36 @@
       {:else if secId === "checklist"}
         <div class="checklist-box">
           <div class="sub-header tabular">{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</div>
-          {#each det.checklist as chk (chk.id)}
-            <div class="chk-row">
+          {#each det.checklist as chk, cIdx (chk.id)}
+            <div
+              class="chk-row"
+              class:drag-over={dragOverChkId === chk.id}
+              draggable={!platform.caps.is_mobile && editingChkId !== chk.id}
+              ondragstart={(e) => {
+                dragChkId = chk.id;
+                e.dataTransfer?.setData("text/plain", chk.id);
+              }}
+              ondragover={(e) => {
+                if (dragChkId && dragChkId !== chk.id) {
+                  e.preventDefault();
+                  dragOverChkId = chk.id;
+                }
+              }}
+              ondragleave={() => {
+                if (dragOverChkId === chk.id) dragOverChkId = null;
+              }}
+              ondrop={(e) => {
+                e.preventDefault();
+                void dropChecklistItem(det.uid, chk.id);
+              }}
+              ondragend={() => {
+                dragChkId = null;
+                dragOverChkId = null;
+              }}
+            >
+              {#if !platform.caps.is_mobile && det.checklist.length > 1}
+                <span class="chk-grip" title={isEn() ? "Drag to reorder" : "Перетащите для сортировки"} aria-hidden="true">⋮⋮</span>
+              {/if}
               <button
                 class="chk-mini"
                 class:checked={chk.completed}
@@ -2382,13 +2616,93 @@
               >
                 {#if chk.completed}<Icon name="check" size={10} strokeWidth={2.5} />{/if}
               </button>
-              <span class="chk-title" class:done={chk.completed}>{chk.title}</span>
+              {#if editingChkId === chk.id}
+                <input
+                  type="text"
+                  class="chk-edit-inp"
+                  bind:value={editingChkTitle}
+                  autofocus
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void saveEditedChecklistItem(det.uid, chk.id);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      editingChkId = null;
+                    }
+                  }}
+                  onblur={() => void saveEditedChecklistItem(det.uid, chk.id)}
+                />
+              {:else}
+                <span
+                  class="chk-title"
+                  class:done={chk.completed}
+                  role="button"
+                  tabindex="0"
+                  onclick={() => {
+                    editingChkId = chk.id;
+                    editingChkTitle = chk.title;
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") {
+                      editingChkId = chk.id;
+                      editingChkTitle = chk.title;
+                    }
+                  }}
+                  title={isEn() ? "Click to edit" : "Нажмите для редактирования"}
+                >
+                  {#each splitTextWithLinks(chk.title) as part}
+                    {#if part.kind === "text"}
+                      {part.text}
+                    {:else}
+                      <a
+                        class="chk-inline-link"
+                        href={part.kind === "url" ? part.target : undefined}
+                        title={part.target}
+                        onclick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleOpenLink(part.kind === "path" ? "path" : "url", part.target);
+                        }}
+                      >
+                        {part.label}
+                      </a>
+                    {/if}
+                  {/each}
+                </span>
+              {/if}
               {#if chk.reminder_at}
                 <span class="chk-rem-badge tabular" title={chk.reminder_at}>
-                  <Icon name="bell" size={10} color="var(--accent)" />
+                  <Icon name="bell" size={10} color="var(--accent-text)" />
                   {formatDateTimeByPrefs(chk.reminder_at, false, store.appPrefs.date_time, true)}
                 </span>
               {/if}
+              {#if platform.caps.is_mobile && det.checklist.length > 1}
+                <button
+                  type="button"
+                  class="del-mini"
+                  disabled={cIdx === 0}
+                  onclick={() => void moveChecklistItemStep(det.uid, chk.id, -1)}
+                  title={isEn() ? "Move up" : "Выше"}
+                >↑</button>
+                <button
+                  type="button"
+                  class="del-mini"
+                  disabled={cIdx === det.checklist.length - 1}
+                  onclick={() => void moveChecklistItemStep(det.uid, chk.id, 1)}
+                  title={isEn() ? "Move down" : "Ниже"}
+                >↓</button>
+              {/if}
+              <button
+                class="del-mini"
+                onclick={() => {
+                  editingChkId = chk.id;
+                  editingChkTitle = chk.title;
+                }}
+                title={isEn() ? "Edit checklist item" : "Редактировать пункт"}
+              >
+                <Icon name="edit" size={11} />
+              </button>
               <button
                 class="del-mini"
                 onclick={() => {
@@ -2397,7 +2711,7 @@
                 }}
                 title={isEn() ? "Reminder for checklist item" : "Напоминание для шага чек-листа"}
               >
-                <Icon name="bell" size={12} color={chk.reminder_at ? "var(--accent)" : "currentColor"} />
+                <Icon name="bell" size={12} color={chk.reminder_at ? "var(--accent-text)" : "currentColor"} />
               </button>
               <button
                 class="del-mini"
@@ -2563,6 +2877,16 @@
         </button>
         <div class="footer-btns">
           <button
+            type="button"
+            class="ft-btn"
+            class:active={store.appPrefs.show_activity_log !== false}
+            onclick={() => void store.saveAppPrefs({ show_activity_log: !(store.appPrefs.show_activity_log !== false) })}
+            title={isEn() ? "Show/hide Activity Log in task card" : "Показать/скрыть историю изменений в карточке"}
+            aria-label={isEn() ? "Toggle Activity Log" : "Переключить историю изменений"}
+          >
+            <Icon name="clock" size={13} />
+          </button>
+          <button
             class="ft-btn"
             class:active={toolbarOpen}
             onclick={toggleToolbarGlobal}
@@ -2621,7 +2945,7 @@
               }}
             >
               <span class="truncate">{c.title}</span>
-              {#if c.uid === cur.parent_uid}<Icon name="check" size={13} color="var(--accent)" />{/if}
+              {#if c.uid === cur.parent_uid}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
             </button>
           {/each}
         </div>
@@ -3525,6 +3849,136 @@
     background: var(--bg-void);
     overflow: hidden;
   }
+  .notes-body.is-auto {
+    min-height: 64px;
+    max-height: min(42vh, 380px);
+    overflow-y: auto;
+  }
+  .notes-body.is-expanded-note {
+    flex: 1;
+    min-height: 0;
+    height: calc(100vh - 220px);
+    max-height: none;
+    overflow-y: auto;
+    padding: 4px 0;
+  }
+  .notes-body.is-expanded-note .md-read-view,
+  .notes-body.is-expanded-note :global(.cm-scroller) {
+    max-width: 72ch;
+    margin: 0 auto;
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  .notes-head-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .notes-mode-btn.active {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+  }
+  .due-pill-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+  .due-pill-pop {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    min-width: 210px;
+    background: var(--bg-overlay);
+    border-radius: 10px;
+    padding: 6px;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .due-pill-pop > button {
+    text-align: left;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .due-pill-pop > button:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .due-pill-pop > button.dp-clear:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .dp-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 3px 0;
+  }
+  .dp-custom-row {
+    display: flex;
+    gap: 4px;
+    padding: 2px 0;
+  }
+  .dp-custom-row input {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    padding: 4px 6px;
+    font-size: 11.5px;
+  }
+  .dp-ok {
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    border-radius: 6px;
+    padding: 0 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .chk-grip {
+    cursor: grab;
+    color: var(--ink-muted);
+    font-size: 11px;
+    user-select: none;
+    line-height: 1;
+    padding: 0 2px;
+    opacity: 0.55;
+  }
+  .chk-grip:hover {
+    opacity: 1;
+    color: var(--accent-text);
+  }
+  .chk-row.drag-over {
+    border-top: 2px solid var(--accent-text);
+  }
+  .chk-edit-inp {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg-void);
+    border: 1px solid var(--accent-border);
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .chk-inline-link {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    word-break: break-word;
+  }
+  .sub-more-btn {
+    opacity: 0.55;
+  }
+  .sub-ctx-row:hover .sub-more-btn,
+  :global(html.is-mobile-ui) .sub-more-btn {
+    opacity: 1;
+  }
   .notes-resize-handle {
     height: 10px;
     cursor: ns-resize;
@@ -3545,6 +3999,10 @@
   .editor-box {
     overflow: auto;
     background: var(--bg-void);
+  }
+  .editor-box.is-auto {
+    min-height: 64px;
+    max-height: min(42vh, 380px);
   }
   .editor-box.no-line-numbers :global(.cm-gutters) {
     display: none !important;

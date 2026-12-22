@@ -2491,4 +2491,107 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_agent_run_multi_tenant_isolation() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_ar_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = TenantsFileConfig {
+            max_tenants: 2,
+            global_blob_quota_mb: 10,
+            accounts: vec![
+                TenantAccountConfig {
+                    id: "default".into(),
+                    username: Some("alice".into()),
+                    label: None,
+                    password_hash: None,
+                    token_sha256: Some(sha256_hex(b"alice-tok")),
+                    quota_mb: Some(5),
+                    enabled: true,
+                },
+                TenantAccountConfig {
+                    id: "bob".into(),
+                    username: Some("bob".into()),
+                    label: None,
+                    password_hash: None,
+                    token_sha256: Some(sha256_hex(b"bob-tok")),
+                    quota_mb: Some(5),
+                    enabled: true,
+                },
+            ],
+        };
+        let cfg_path = tmp.join("tenants.json");
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let state = AppState::open_multi(MultiTenantOptions {
+            default_db_path: tmp.join("sync.db"),
+            default_blob_dir: tmp.join("blobs"),
+            default_token_sha256: Some(sha256_hex(b"alice-tok")),
+            tenants_root: tmp.join("tenants"),
+            tenants_file: Some(cfg_path),
+            max_tenants: 2,
+            max_open_dbs: 2,
+            default_quota_bytes: 5 * 1024 * 1024,
+            global_blob_quota_bytes: 10 * 1024 * 1024,
+        })
+        .unwrap();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        let mut alice_phone = ticklite_core::Database::open_in_memory("alice-phone").unwrap();
+        alice_phone.ensure_default_inbox().unwrap();
+        let cs = ticklite_core::AiChangeSetDto {
+            summary: "Alice confidential AI proposal".into(),
+            ops: vec![],
+            ..Default::default()
+        };
+        let diff = ticklite_core::ai::preview_changeset(&alice_phone, &cs).unwrap();
+        ticklite_core::ai::record_proposed_agent_run(
+            &mut alice_phone,
+            "alice_run_1",
+            "desktop_relay",
+            "gemini-4-neon-low",
+            None,
+            "today",
+            None,
+            "Organize Alice private tasks",
+            &cs,
+            &diff,
+            321,
+            Some("alice-phone"),
+        )
+        .unwrap();
+        ticklite_core::sync_client::run_sync_cycle(&mut alice_phone, &base, "alice-tok")
+            .await
+            .unwrap();
+
+        // Alice's desktop sees alice_run_1
+        let mut alice_pc = ticklite_core::Database::open_in_memory("alice-pc").unwrap();
+        alice_pc.ensure_default_inbox().unwrap();
+        ticklite_core::sync_client::run_sync_cycle(&mut alice_pc, &base, "alice-tok")
+            .await
+            .unwrap();
+        let alice_runs = ticklite_core::ai::list_agent_runs(&alice_pc, 20).unwrap();
+        assert_eq!(alice_runs.len(), 1);
+        assert_eq!(alice_runs[0].id, "alice_run_1");
+        assert_eq!(alice_runs[0].source_device.as_deref(), Some("alice-phone"));
+
+        // Bob's desktop MUST NOT see Alice's agent_run
+        let mut bob_pc = ticklite_core::Database::open_in_memory("bob-pc").unwrap();
+        bob_pc.ensure_default_inbox().unwrap();
+        ticklite_core::sync_client::run_sync_cycle(&mut bob_pc, &base, "bob-tok")
+            .await
+            .unwrap();
+        let bob_runs = ticklite_core::ai::list_agent_runs(&bob_pc, 20).unwrap();
+        assert!(bob_runs.is_empty(), "Bob must never receive Alice agent_runs");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

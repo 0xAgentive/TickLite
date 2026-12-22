@@ -2,6 +2,7 @@
   import {
     APP_ICONS,
     type AppPrefsDto,
+    type CustomThemeProfileDto,
     type DetailSectionId,
     type MobileBottomTabId,
   } from "../../api";
@@ -28,6 +29,65 @@
   let bgHexDraft = $state("");
   let fgHexDraft = $state("");
   let accHexDraft = $state("");
+  let profileNameDraft = $state("");
+  let savedProfiles = $derived<CustomThemeProfileDto[]>(store.appPrefs.custom_theme_profiles ?? []);
+
+  async function saveCurrentAsProfile() {
+    const nm = profileNameDraft.trim();
+    if (!nm) return;
+    const nowIso = new Date().toISOString();
+    const prof: CustomThemeProfileDto = {
+      id: `tp_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+      name: nm,
+      base_theme: store.appPrefs.theme,
+      accent: normalizeHex(store.appPrefs.custom_accent) ?? getPresetMeta(store.appPrefs.theme).accent,
+      background: normalizeHex(store.appPrefs.custom_background) ?? getPresetMeta(store.appPrefs.theme).bg,
+      foreground: normalizeHex(store.appPrefs.custom_foreground) ?? getPresetMeta(store.appPrefs.theme).fg,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    profileNameDraft = "";
+    await store.saveAppPrefs({
+      custom_theme_profiles: [...savedProfiles, prof],
+      active_custom_profile_id: prof.id,
+    });
+    store.showToast(isEn() ? `Theme profile "${nm}" saved` : `Профиль темы «${nm}» сохранён`);
+  }
+
+  async function applyThemeProfile(prof: CustomThemeProfileDto) {
+    await store.saveAppPrefs({
+      theme: (prof.base_theme === "plum" ? "plum" : "obsidian-neon") as AppPrefsDto["theme"],
+      custom_accent: prof.accent ?? null,
+      custom_background: prof.background ?? null,
+      custom_foreground: prof.foreground ?? null,
+      active_custom_profile_id: prof.id,
+    });
+  }
+
+  async function updateActiveProfile(prof: CustomThemeProfileDto) {
+    const next = savedProfiles.map((p) =>
+      p.id === prof.id
+        ? {
+            ...p,
+            base_theme: store.appPrefs.theme,
+            accent: normalizeHex(store.appPrefs.custom_accent) ?? getPresetMeta(store.appPrefs.theme).accent,
+            background: normalizeHex(store.appPrefs.custom_background) ?? getPresetMeta(store.appPrefs.theme).bg,
+            foreground: normalizeHex(store.appPrefs.custom_foreground) ?? getPresetMeta(store.appPrefs.theme).fg,
+            updated_at: new Date().toISOString(),
+          }
+        : p,
+    );
+    await store.saveAppPrefs({ custom_theme_profiles: next, active_custom_profile_id: prof.id });
+    store.showToast(isEn() ? `Profile "${prof.name}" updated` : `Профиль «${prof.name}» обновлён`);
+  }
+
+  async function deleteThemeProfile(profId: string) {
+    const next = savedProfiles.filter((p) => p.id !== profId);
+    await store.saveAppPrefs({
+      custom_theme_profiles: next,
+      active_custom_profile_id: store.appPrefs.active_custom_profile_id === profId ? null : store.appPrefs.active_custom_profile_id ?? null,
+    });
+  }
 
   $effect(() => {
     const p = getPresetMeta(store.appPrefs.theme);
@@ -64,6 +124,7 @@
       custom_background: null,
       custom_foreground: null,
       custom_accent: null,
+      active_custom_profile_id: null,
     });
   }
 
@@ -296,6 +357,46 @@
         />
       </div>
     </div>
+  </div>
+
+  <div class="st-subhead" style="margin-top:8px">{isEn() ? "Saved Color Profiles" : "Сохранённые цветовые профили"}</div>
+  <div class="tp-panel">
+    <form class="tp-add-row" onsubmit={(e) => { e.preventDefault(); void saveCurrentAsProfile(); }}>
+      <input
+        type="text"
+        class="tp-name-inp"
+        bind:value={profileNameDraft}
+        placeholder={isEn() ? "New profile name (e.g. Emerald Night)..." : "Имя профиля (напр. Изумрудная ночь)..."}
+        maxlength="40"
+      />
+      <button type="submit" class="btn sm primary" disabled={!profileNameDraft.trim()}>
+        {isEn() ? "Save profile" : "Сохранить профиль"}
+      </button>
+    </form>
+    {#if savedProfiles.length === 0}
+      <div class="st-note">{isEn() ? "Save your custom colors as named profiles to switch in 1 click across Desktop & Mobile." : "Сохраняйте наборы цветов в именованные профили для переключения в 1 клик на ПК и телефоне."}</div>
+    {:else}
+      <div class="tp-list">
+        {#each savedProfiles as prof (prof.id)}
+          {@const isActive = store.appPrefs.active_custom_profile_id === prof.id}
+          <div class="tp-row" class:active={isActive}>
+            <button type="button" class="tp-apply" onclick={() => void applyThemeProfile(prof)}>
+              <span class="tp-swatches">
+                <span style="background:{prof.background || '#070708'}"></span>
+                <span style="background:{prof.accent || '#8A04ED'}"></span>
+                <span style="background:{prof.foreground || '#FFFFFF'}"></span>
+              </span>
+              <span class="tp-lbl">{prof.name}</span>
+              {#if isActive}<span class="tp-badge">{isEn() ? "Active" : "Активен"}</span>{/if}
+            </button>
+            <div class="tp-acts">
+              <button type="button" class="btn sm" onclick={() => void updateActiveProfile(prof)} title={isEn() ? "Overwrite with current colors" : "Обновить текущими цветами"}>↻</button>
+              <button type="button" class="btn sm" onclick={() => void deleteThemeProfile(prof.id)} title={isEn() ? "Delete profile" : "Удалить профиль"}>✕</button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
   </div>
 
 {:else if appearanceTab === "icons" && platform.caps.is_desktop}
@@ -854,5 +955,91 @@
     .icon-grid {
       grid-template-columns: repeat(2, 1fr);
     }
+  }
+  .tp-panel {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .tp-add-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .tp-name-inp {
+    flex: 1;
+    min-width: 160px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .tp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .tp-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+  .tp-row.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .tp-apply {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    padding: 3px 4px;
+    color: var(--ink-primary);
+  }
+  .tp-swatches {
+    display: inline-flex;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .tp-swatches span {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  .tp-lbl {
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tp-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .tp-acts {
+    display: inline-flex;
+    gap: 4px;
+    flex-shrink: 0;
   }
 </style>

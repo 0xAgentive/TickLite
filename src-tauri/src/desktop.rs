@@ -1305,6 +1305,59 @@ pub fn show_and_recenter_window_dock(app: &AppHandle, state: &SharedState) -> Re
     Ok(())
 }
 
+pub fn minimize_all_window_groups(app: &AppHandle, state: &SharedState) -> Result<usize, String> {
+    let groups = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.list_window_groups().map_err(|e| e.to_string())?
+    };
+    let statuses = compute_window_groups_status(app, &groups);
+    let mut minimized = 0usize;
+    for st in statuses {
+        if st.open_count > 0 && st.state != "closed" {
+            if let Ok(_) = toggle_window_group_by_id(app, state, &st.id, Some("main"), Some("hide")) {
+                minimized += 1;
+            }
+        }
+    }
+    let _ = app.emit("window_groups:changed", "all");
+    Ok(minimized)
+}
+
+pub fn close_all_windows_except_main(
+    app: &AppHandle,
+    state: &SharedState,
+    minimize_only: bool,
+) -> Result<usize, String> {
+    // Snapshot live positions of every open group member before hiding/closing popouts.
+    let groups = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.list_window_groups().map_err(|e| e.to_string())?
+    };
+    for grp in groups {
+        let refreshed = refresh_group_layout_from_desktop(app, grp);
+        if let Ok(mut db) = state.db.lock() {
+            let _ = db.save_window_group(refreshed);
+        }
+    }
+
+    let mut affected = 0usize;
+    let windows = app.webview_windows();
+    for (label, win) in windows {
+        if matches!(label.as_str(), "main" | "window_dock" | "toast_overlay") {
+            continue;
+        }
+        if minimize_only {
+            if win.minimize().is_ok() {
+                affected += 1;
+            }
+        } else if win.close().is_ok() {
+            affected += 1;
+        }
+    }
+    let _ = app.emit("window_groups:changed", "all");
+    Ok(affected)
+}
+
 // ============================================================================
 // Branded Always-On-Top Toast Overlay & Unified Notification Dispatcher
 // ============================================================================
@@ -2523,18 +2576,22 @@ pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDt
                 (None, Some(tid)) => tid.to_string(),
             };
             if let Some(live) = all.iter().find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(label.as_str())) {
-                *m = desktop_win_to_member(live);
+                if !live.is_minimized {
+                    *m = desktop_win_to_member(live);
+                }
             }
         } else {
             #[cfg(target_os = "windows")]
             if let Some(h) = resolve_member_hwnd(app, m, &all) {
                 if let Some(live) = all.iter().find(|w| w.hwnd == h) {
-                    let prev_exp = m.explorer_path.clone();
-                    let mut next = desktop_win_to_member(live);
-                    if next.explorer_path.is_none() {
-                        next.explorer_path = prev_exp;
+                    if !live.is_minimized {
+                        let prev_exp = m.explorer_path.clone();
+                        let mut next = desktop_win_to_member(live);
+                        if next.explorer_path.is_none() {
+                            next.explorer_path = prev_exp;
+                        }
+                        *m = next;
                     }
-                    *m = next;
                 }
             }
         }

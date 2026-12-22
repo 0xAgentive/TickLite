@@ -379,15 +379,60 @@
     }
   }
 
+  let pickLoopActive = $state(false);
+  let pickLoopStop = $state(false);
+  let attachedInLoop = $state(0);
+  let memberGroupsList = $derived(store.windowGroups.filter(isThisWindowInGroup));
+
+  function stopPickLoop() {
+    pickLoopStop = true;
+    pickLoopActive = false;
+  }
+
+  async function runPickLoopForGroup(gid: string) {
+    pickLoopActive = true;
+    pickLoopStop = false;
+    attachedInLoop = 0;
+    picking = true;
+    try {
+      while (!pickLoopStop) {
+        pickerFeedback = null;
+        const added = await api.pickWindowForGroup(gid);
+        if (!added) {
+          if (attachedInLoop === 0) {
+            showPickerFeedback(isEn() ? "Window selection cancelled" : "Выбор окна отменён", "cancel");
+          } else {
+            showPickerFeedback(
+              isEn() ? `Attached windows: ${attachedInLoop}` : `Прикреплено окон: ${attachedInLoop}`,
+              "ok",
+            );
+          }
+          break;
+        }
+        attachedInLoop += 1;
+        showPickerFeedback(isEn() ? `Added (${attachedInLoop}): ${added.title}` : `Добавлено (${attachedInLoop}): ${added.title}`, "ok");
+        await store.refreshWindowGroups();
+      }
+    } catch (err) {
+      store.showToast(isEn() ? `Window picker error: ${err}` : `Ошибка выбора окна: ${err}`);
+    } finally {
+      picking = false;
+      pickLoopActive = false;
+    }
+  }
+
   async function submitQuickGroup(e: Event) {
     e.preventDefault();
     const nm = newGroupName.trim() || windowTitle;
     try {
-      await api.quickCreateGroupForWindow(nm, currentWinLabel);
+      const created = await api.quickCreateGroupForWindow(nm, currentWinLabel);
       newGroupName = "";
       wgCreateOpen = false;
       await store.refreshWindowGroups();
-      store.showToast(isEn() ? `Group "${nm}" created` : `Группа «${nm}» создана`);
+      store.showToast(isEn() ? `Group "${nm}" created — click windows to attach (Esc to finish)` : `Группа «${nm}» создана — кликайте по окнам (Esc — готово)`);
+      if (created?.id) {
+        void runPickLoopForGroup(created.id);
+      }
     } catch (err) {
       store.showToast(isEn() ? `Failed to create group: ${err}` : `Ошибка создания группы: ${err}`);
     }
@@ -437,30 +482,63 @@
       {#if popKind !== "window-group-editor"}
       <div
         class="wg-pop-wrap"
+        use:popoverScope={{ id: "popout-wg-create", open: wgCreateOpen, close: () => (wgCreateOpen = false) }}
+      >
+        <button
+          type="button"
+          class="icon-hdr-btn"
+          class:active={wgCreateOpen}
+          onclick={() => {
+            wgDropOpen = false;
+            newGroupName = windowTitle;
+            wgCreateOpen = !wgCreateOpen;
+          }}
+          onmouseenter={(e) => showHeaderTip(
+            e,
+            isEn() ? "New group + attach windows" : "Новая группа и прикрепление окон",
+            isEn() ? "Create group with this window, then click other windows to attach" : "Создать группу и сразу прикреплять другие окна кликами",
+          )}
+          onmouseleave={hideHeaderTip}
+          aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
+        >
+          <Icon name="plus" size={14} />
+        </button>
+        {#if wgCreateOpen}
+          <form class="wg-drop wg-create hairline-panel" onsubmit={submitQuickGroup}>
+            <div class="wg-drop-hd">{isEn() ? "New window group" : "Новая группа окон"}</div>
+            <input type="text" bind:value={newGroupName} placeholder={isEn() ? "Group name..." : "Название группы..."} autofocus />
+            <div class="wg-cr-acts">
+              <button type="button" class="mini-btn" onclick={() => (wgCreateOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
+              <button type="submit" class="mini-btn ok">{isEn() ? "Create & attach" : "Создать и прикрепить"}</button>
+            </div>
+          </form>
+        {/if}
+      </div>
+
+      <div
+        class="wg-pop-wrap"
         use:popoverScope={{ id: "popout-wg-drop", open: wgDropOpen, close: () => (wgDropOpen = false) }}
       >
         <button
           type="button"
           class="icon-hdr-btn"
-          class:active={wgDropOpen || Boolean(memberGroup)}
-          class:has-cnt={Boolean(memberGroup)}
+          class:active={wgDropOpen || memberGroupsList.length > 0}
           onclick={() => {
             wgCreateOpen = false;
             wgDropOpen = !wgDropOpen;
           }}
           onmouseenter={(e) => showHeaderTip(
             e,
-            memberGroup
-              ? (isEn() ? `Group "${memberGroup.name}" (${memberGroup.windows.length})` : `Группа «${memberGroup.name}» (${memberGroup.windows.length})`)
+            memberGroupsList.length > 0
+              ? (isEn() ? `Groups: ${memberGroupsList.map((g) => g.name).join(", ")}` : `Группы: ${memberGroupsList.map((g) => g.name).join(", ")}`)
               : (isEn() ? "Window groups" : "Группы окон"),
             isEn() ? "Membership & workspace actions" : "Состав и действия рабочей группы",
           )}
           onmouseleave={hideHeaderTip}
           aria-label={isEn() ? "Window groups" : "Группы окон"}
         >
-          {#if memberGroup}<span class="wg-hdr-dot"></span>{/if}
+          {#if memberGroupsList.length > 0}<span class="wg-hdr-dot"></span>{/if}
           <Icon name="window-group" size={14} />
-          {#if memberGroup}<span class="wg-hdr-cnt tabular">{memberGroup.windows.length}</span>{/if}
         </button>
         {#if wgDropOpen}
           <div class="wg-drop hairline-panel" role="menu">
@@ -543,41 +621,6 @@
         </button>
       {/if}
 
-      <div
-        class="wg-pop-wrap"
-        use:popoverScope={{ id: "popout-wg-create", open: wgCreateOpen, close: () => (wgCreateOpen = false) }}
-      >
-        <button
-          type="button"
-          class="icon-hdr-btn"
-          class:active={wgCreateOpen}
-          onclick={() => {
-            wgDropOpen = false;
-            newGroupName = windowTitle;
-            wgCreateOpen = !wgCreateOpen;
-          }}
-          onmouseenter={(e) => showHeaderTip(
-            e,
-            isEn() ? "New group" : "Новая группа",
-            isEn() ? "Create a workspace group with this window" : "Создать новую группу окон с этим окном",
-          )}
-          onmouseleave={hideHeaderTip}
-          aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
-        >
-          <Icon name="plus" size={14} />
-        </button>
-        {#if wgCreateOpen}
-          <form class="wg-drop wg-create hairline-panel" onsubmit={submitQuickGroup}>
-            <div class="wg-drop-hd">{isEn() ? "New window group" : "Новая группа окон"}</div>
-            <input type="text" bind:value={newGroupName} placeholder={isEn() ? "Group name..." : "Название группы..."} autofocus />
-            <div class="wg-cr-acts">
-              <button type="button" class="mini-btn" onclick={() => (wgCreateOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
-              <button type="submit" class="mini-btn ok">{isEn() ? "Create" : "Создать"}</button>
-            </div>
-          </form>
-        {/if}
-      </div>
-
       <button
         type="button"
         class="icon-hdr-btn"
@@ -652,7 +695,14 @@
   {#if picking}
     <div class="picker-banner" role="status">
       <span class="picker-dot"></span>
-      <span>{isEn() ? "Window picker mode: click any window on screen (Esc to cancel)" : "Режим выбора окна: кликните по любому окну на экране (Esc — отмена)"}</span>
+      <span>
+        {pickLoopActive
+          ? (isEn() ? `Click windows to attach (${attachedInLoop} added · Esc to finish)` : `Кликайте по окнам для прикрепления (${attachedInLoop} доб. · Esc — готово)`)
+          : (isEn() ? "Window picker mode: click any window on screen (Esc to cancel)" : "Режим выбора окна: кликните по любому окну на экране (Esc — отмена)")}
+      </span>
+      {#if pickLoopActive}
+        <button type="button" class="mini-btn ok" onclick={stopPickLoop}>{isEn() ? "Done" : "Готово"}</button>
+      {/if}
     </div>
   {:else if pickerFeedback}
     <div class="picker-banner" class:ok={pickerFeedback.kind === "ok"} role="status">

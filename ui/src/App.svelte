@@ -263,6 +263,7 @@
       __tickliteOpenSearch?: () => void;
       __tickliteToggleFocus?: () => void;
       __tickliteOnResume?: () => void;
+      __tickliteOnQuickBallDismissed?: () => void;
       __ticklitePendingShare?: { title?: string; text?: string };
       __ticklitePendingPair?: string;
       __ticklitePendingTab?: "tasks" | "calendar" | "pomodoro" | "habits" | "statistics";
@@ -415,6 +416,12 @@
         void store.runSyncNow(false);
       }
       void store.refreshSyncStatus();
+    };
+    w.__tickliteOnQuickBallDismissed = () => {
+      if (store.appPrefs.mobile_quick_ball) {
+        void store.saveAppPrefs({ mobile_quick_ball: false });
+      }
+      store.showToast(isEn() ? "Quick Ball hidden" : "Быстрый мяч скрыт");
     };
     const dispatchPendingIntentObj = (act: {
       action?: string;
@@ -684,6 +691,7 @@
       delete w.__tickliteOpenSearch;
       delete w.__tickliteToggleFocus;
       delete w.__tickliteOnResume;
+      delete w.__tickliteOnQuickBallDismissed;
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("error", onWinError);
       window.removeEventListener("unhandledrejection", onRejection);
