@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api, type FocusConfig } from "../api";
   import { isEn } from "../i18n.svelte";
   import { pinkNoise } from "../pinkNoise.svelte";
@@ -27,20 +28,26 @@
     resume_external_media_on_break: false,
   });
 
+  let prevOpen = false;
   $effect(() => {
-    if (store.focusSettingsOpen && store.focus?.config) {
-      draft = {
-        ...store.focus.config,
-        pomo_sound: store.focus.config.pomo_sound ?? "chime",
-        break_sound: store.focus.config.break_sound ?? "bell",
-        mini_style: store.focus.config.mini_style ?? "orb",
-        pink_noise_auto: store.focus.config.pink_noise_auto ?? false,
-        pink_noise_pause_on_break: store.focus.config.pink_noise_pause_on_break ?? true,
-        pink_noise_volume: store.focus.config.pink_noise_volume ?? 45,
-        pause_external_media_on_noise: store.focus.config.pause_external_media_on_noise ?? false,
-        resume_external_media_on_break: store.focus.config.resume_external_media_on_break ?? false,
-      };
+    const isOpen = store.focusSettingsOpen;
+    if (isOpen && !prevOpen) {
+      const cfg = untrack(() => store.focus?.config);
+      if (cfg) {
+        draft = {
+          ...cfg,
+          pomo_sound: cfg.pomo_sound ?? "chime",
+          break_sound: cfg.break_sound ?? "bell",
+          mini_style: cfg.mini_style ?? "orb",
+          pink_noise_auto: cfg.pink_noise_auto ?? false,
+          pink_noise_pause_on_break: cfg.pink_noise_pause_on_break ?? true,
+          pink_noise_volume: cfg.pink_noise_volume ?? 45,
+          pause_external_media_on_noise: cfg.pause_external_media_on_noise ?? false,
+          resume_external_media_on_break: cfg.resume_external_media_on_break ?? false,
+        };
+      }
     }
+    prevOpen = isOpen;
   });
 
   async function pickCustom(field: "pomo_sound" | "break_sound") {
@@ -56,7 +63,15 @@
   }
 
   async function saveConfig() {
-    store.focus = await api.updateFocusConfig(draft);
+    const clean: FocusConfig = {
+      ...draft,
+      pomo_minutes: Math.max(1, Math.min(180, Math.round(Number(draft.pomo_minutes) || 25))),
+      short_break_minutes: Math.max(1, Math.min(60, Math.round(Number(draft.short_break_minutes) || 5))),
+      long_break_minutes: Math.max(1, Math.min(90, Math.round(Number(draft.long_break_minutes) || 15))),
+      long_break_interval: Math.max(1, Math.min(20, Math.round(Number(draft.long_break_interval) || 4))),
+      daily_goal: Math.max(1, Math.min(30, Math.round(Number(draft.daily_goal) || 4))),
+    };
+    store.focus = await api.updateFocusConfig(clean);
     await store.notifyMutated({ sync: true, invalidate: true, focus: true });
     store.focusSettingsOpen = false;
     store.showToast(isEn() ? "Focus settings saved" : "Настройки фокусировки сохранены");

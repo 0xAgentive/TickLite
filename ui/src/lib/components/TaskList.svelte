@@ -7,7 +7,7 @@
     type ParsedQuickAdd,
   } from "../api";
   import { formatDueBadgeText, isTaskOverdue } from "../dateFormat";
-  import { popoverScope } from "../popover.svelte";
+  import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
   import { platform } from "../platform.svelte";
@@ -1504,9 +1504,48 @@
       {/if}
       <h2>{store.viewTitle()}</h2>
       <span class="badge tabular">{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
+      {#if store.canNavBack || store.canNavForward}
+        <div class="tl-hist-grp" role="group" aria-label={isEn() ? "Navigation history" : "История переходов"}>
+          <button
+            type="button"
+            class="tl-hist-btn"
+            disabled={!store.canNavBack}
+            onclick={() => void store.goNavHistory(-1)}
+            aria-label={isEn() ? "Back" : "Назад"}
+            title={store.canNavBack ? `${isEn() ? "Back" : "Назад"}: ${store.navBackTitle}` : (isEn() ? "Back" : "Назад")}
+          >
+            <Icon name="arrow-left" size={13} strokeWidth={2.2} />
+          </button>
+          <button
+            type="button"
+            class="tl-hist-btn"
+            disabled={!store.canNavForward}
+            onclick={() => void store.goNavHistory(1)}
+            aria-label={isEn() ? "Forward" : "Вперёд"}
+            title={store.canNavForward ? `${isEn() ? "Forward" : "Вперёд"}: ${store.navForwardTitle}` : (isEn() ? "Forward" : "Вперёд")}
+          >
+            <Icon name="arrow-right" size={13} strokeWidth={2.2} />
+          </button>
+        </div>
+      {/if}
     </div>
 
     <div class="header-actions" role="presentation" onclick={(e) => e.stopPropagation()}>
+      {#if store.syncConfigured}
+        <button
+          type="button"
+          class="hdr-icon-btn sync-hdr-btn"
+          class:spinning={store.syncing}
+          onclick={() => void store.runSyncNow(true)}
+          aria-label={store.syncing ? t("syncing") : t("syncNow")}
+          title={store.syncing ? t("syncing") : t("syncNow")}
+        >
+          <Icon name="refresh" size={15} color={store.syncing ? "var(--accent-text)" : "currentColor"} />
+          {#if !store.syncing && store.pendingSyncOps > 0}
+            <span class="sync-pending-dot"></span>
+          {/if}
+        </button>
+      {/if}
       {#if !hasBottomSearch}
         <button
           type="button"
@@ -1811,7 +1850,7 @@
     </form>
 
     {#if qaPicker}
-      <div class="qa-popover hairline-panel">
+      <div class="qa-popover hairline-panel" use:viewportClamp>
         {#if qaPicker === "date"}
           <div class="qa-pop-dtp">
             <DateTimePicker
@@ -1915,10 +1954,10 @@
       ontouchmove={onListTouchMove}
       ontouchend={onListTouchEnd}
     >
-      {#if pullDistance > 8 || store.syncing}
-        <div class="pull-sync-bar" style={pullDistance > 8 ? `height:${Math.max(28, pullDistance)}px;` : "height:28px;"}>
+      {#if pullDistance > 8}
+        <div class="pull-sync-bar" style={`height:${Math.max(28, pullDistance)}px;`}>
           <Icon name="refresh" size={14} color="var(--accent-text)" />
-          <span>{store.syncing ? t("syncing") : pullDistance >= 64 ? t("releaseToSync") : t("pullToRefresh")}</span>
+          <span>{pullDistance >= 64 ? t("releaseToSync") : t("pullToRefresh")}</span>
         </div>
       {/if}
       {#if store.loadError}
@@ -3692,6 +3731,57 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
     font-size: 12px;
+  }
+  .tl-hist-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    margin-left: 4px;
+    border-radius: 8px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+  .tl-hist-btn {
+    width: 24px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    color: var(--ink-primary);
+  }
+  .tl-hist-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .tl-hist-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  :global(html.is-mobile-ui) .tl-hist-btn {
+    width: 32px;
+    height: 32px;
+  }
+  .sync-hdr-btn {
+    position: relative;
+  }
+  .sync-hdr-btn.spinning :global(svg) {
+    animation: tlSpin360 0.9s linear infinite;
+  }
+  .sync-pending-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent-text);
+  }
+  @keyframes tlSpin360 {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
   .mobile-fab,
   .pull-sync-bar {

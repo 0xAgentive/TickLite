@@ -2719,7 +2719,9 @@
     border-color: rgba(255, 77, 109, 0.45);
   }
   .ai-drawer {
-    width: 376px;
+    width: min(376px, calc(100vw - 16px));
+    max-width: 100vw;
+    box-sizing: border-box;
     max-width: 92vw;
     height: 100%;
     background: var(--bg-sidebar, var(--bg-elevated));

@@ -3,6 +3,22 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-24
+
+### Added
+- **Unified App-Level Back/Forward Navigation (`BL-148`):** elevated navigation history to `NavHistoryEntry` stack in `store.svelte.ts` capturing views, lists, tags, and tasks; added crisp pill button groups (`arrow-left` / `arrow-right` registered in `Icon.svelte`) in both `DetailPane` and `TaskList` headers, plus `Alt+Left/Right`, mouse `XButton1/2`, and Android Back support.
+- **Recent Custom Reminder Offsets (`BL-149`):** persists the last 3 user-defined reminder offsets (LRU, deduped, forgettable via `×`) via `recent_custom_reminders` across Rust, TypeScript, and VPS sync; widened `.rem-pop` to `204px` with balanced padding.
+- **Sync Interval Selector in Settings (`BL-151`):** exposed `sync_interval_mode` (`on_change`, `1m`, `5m`, `15m`, `30m`, `manual_only`) in `Settings → Integrations` on both Desktop and Mobile (gating periodic mobile sync to `visibilityState === "visible"`).
+
+### Fixed
+- **Windows Explorer Path Quoting (`BL-144`):** fixed `open_local_path` via `normalize_windows_explorer_path` + `CommandExt::raw_arg` (`/select,"<norm>"` for files, `"<norm>"` for folders) so paths with spaces, Cyrillic, and `\\?\` prefixes no longer fall back to Documents.
+- **Global Reload Shortcut Guard (`BL-145`):** disabled `browserAcceleratorKeys` in `tauri.conf.json` and all `WebviewWindowBuilder` sites plus a capture-phase `keydown` guard in `App.svelte` blocking `F5`, `Ctrl/Meta+R`, `Ctrl/Meta+Shift+R`, and Russian `Ctrl+К` across every window so Pink Noise and timers are never interrupted.
+- **Pomodoro `auto_break` Reliability (`BL-146`):** clamped timer durations `>= 1`, honored `auto_break`/`auto_pomo` in `restore_runtime_state`, hydrated `FocusSettingsModal` draft with `untrack` only on open transition, recomputed `snap_opt` after `db.record_focus_session`, reloaded `focus_config` after sync pulls (`focus -> db` lock order), and wired `pomo_break_done` action to `start_focus`.
+- **Stale Pomodoro Toast Replay & Reminder/Telegram Delivery Audit (`BL-152`):** added 90s TTL and `pomo*` superseding in both `desktop.rs` (`TOAST_OVERLAY_READY`, `prune_toast_queue`, clear on hide, reset on destroy) and `ToastOverlayWindow.svelte` (`isFreshToast`, `collapsePomoToasts`); added 10-min Telegram proxy route cache (`PREFER_PROXY_UNTIL`, 4s direct timeout), sequential batch delivery (`PomoEnd` before `BreakStart`), 60s reminder dedup, localized durations, and secret-free trace logging; normalized `+00:00`→`Z` and auto-expired >48h pending reminders in `poll_due_reminders`; anchored `all_day` + `PT0S`/negative offsets to `09:00` local in `recurrence.rs` and `BackgroundReminderWorker.kt`; added `INSERT OR IGNORE INTO items` and an explicit ISO-8601 duration parser on Android.
+- **Mobile Popover Overflow Audit & Scrims (`BL-147`):** added `viewportClamp` Svelte action, mobile `.mob-pop-scrim`/`.mob-menu-scrim` (incl. `ViewSortMenu` and `ViewOptionsMenu`), and `min(..., calc(100vw - 16/20px))` bounds across pickers, menus, and modals (`0` overflow at `411×915`).
+- **Settings UX/UI Overhaul (`BL-150`):** fixed clipped Theme Palette (`flex-shrink: 0` on `.st-scroll > *` and `.ag-theme-panel`), removed noisy hex subtitle copy, injected dynamic runtime version (`__APP_VERSION__` + `getVersion()`), and unified every checkbox across all 10 tabs to `p5-switch` with `flex-wrap: nowrap`.
+- **Zero-Jump Mobile Auto-Sync (`BL-151`):** restricted `.pull-sync-bar` strictly to manual pull gestures (`pullDistance > 8`) and added a spinning `.sync-hdr-btn` in the `TaskList` header.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

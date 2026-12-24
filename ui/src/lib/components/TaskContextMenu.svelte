@@ -689,7 +689,9 @@
   }
   .ctx-menu {
     position: fixed;
-    width: 288px;
+    width: min(288px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
     background: var(--bg-overlay);
     border-radius: 12px;
     padding: 8px;

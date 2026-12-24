@@ -183,6 +183,10 @@
     <path d="M12 19V5M6 11l6-6 6 6" />
   {:else if name === "arrow-down"}
     <path d="M12 5v14M6 13l6 6 6-6" />
+  {:else if name === "arrow-left"}
+    <path d="M19 12H5M11 6l-6 6 6 6" />
+  {:else if name === "arrow-right"}
+    <path d="M5 12h14M13 6l6 6-6 6" />
   {:else if name === "book"}
     <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
     <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />

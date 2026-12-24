@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { api } from "../../api";
+  import { onMount } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
+  import { api, isTauriRuntime } from "../../api";
   import { isEn, t } from "../../i18n.svelte";
   import { platform } from "../../platform.svelte";
   import { store } from "../../store.svelte";
@@ -13,6 +15,22 @@
   }
 
   let { highlightedSettingId, diagLines, diagPath, onRefreshDiag }: Props = $props();
+
+  let appVersion = $state(
+    typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.6.0",
+  );
+
+  onMount(async () => {
+    if (isTauriRuntime()) {
+      try {
+        appVersion = await getVersion();
+      } catch (err) {
+        console.warn("[about] failed to read app version:", err);
+      }
+    } else if (store.appUpdateInfo?.current_version) {
+      appVersion = store.appUpdateInfo.current_version;
+    }
+  });
 
   function parseDiagRow(line: string): {
     ts: string;
@@ -39,7 +57,7 @@
 </script>
 
 <div class="st-card" data-setting-id="diag_about" class:setting-pulse={highlightedSettingId === "diag_about"}>
-  <div class="card-title">{platform.caps.is_desktop ? "TickLite Desktop v0.4.0" : "TickLite Mobile v0.4.0 (Android)"}</div>
+  <div class="card-title">{platform.caps.is_desktop ? `TickLite Desktop v${appVersion}` : `TickLite Mobile v${appVersion} (Android)`}</div>
   <div class="about-copy">
     {isEn()
       ? "Local-first tasks, notes, habits, calendar, and Pomodoro focus built on Rust + SQLite FTS5 + Svelte 5."
@@ -76,6 +94,7 @@
     <span class="st-row-lbl">{isEn() ? "Check for updates automatically on startup" : "Автоматически проверять обновления при запуске"}</span>
     <input
       type="checkbox"
+      class="p5-switch"
       checked={store.appPrefs.auto_check_updates !== false}
       onchange={(e) => store.saveAppPrefs({ auto_check_updates: (e.currentTarget as HTMLInputElement).checked })}
     />

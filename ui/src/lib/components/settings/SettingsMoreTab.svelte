@@ -328,14 +328,14 @@
         <div class="st-row-lbl">{isEn() ? "Quick Add button (+)" : "Быстрое добавление (+)"}</div>
         <div class="st-note">{isEn() ? "Floating + button inside task list." : "Плавающая кнопка «+» в списке задач."}</div>
       </div>
-      <input type="checkbox" checked={store.appPrefs.mobile_quick_add_bar !== false} onchange={(e) => void store.saveAppPrefs({ mobile_quick_add_bar: (e.currentTarget as HTMLInputElement).checked })} />
+      <input type="checkbox" class="p5-switch" checked={store.appPrefs.mobile_quick_add_bar !== false} onchange={(e) => void store.saveAppPrefs({ mobile_quick_add_bar: (e.currentTarget as HTMLInputElement).checked })} />
     </div>
     <div class="st-row">
       <div>
         <div class="st-row-lbl">{isEn() ? "Ongoing status-bar notification" : "Строка состояния (уведомление быстрого ввода)"}</div>
         <div class="st-note">{isEn() ? "Persistent quick-add shortcut in Android notification shade." : "Постоянная строка быстрого добавления в шторке Android."}</div>
       </div>
-      <input type="checkbox" checked={Boolean(store.appPrefs.mobile_ongoing_notif)} onchange={(e) => void store.saveAppPrefs({ mobile_ongoing_notif: (e.currentTarget as HTMLInputElement).checked })} />
+      <input type="checkbox" class="p5-switch" checked={Boolean(store.appPrefs.mobile_ongoing_notif)} onchange={(e) => void store.saveAppPrefs({ mobile_ongoing_notif: (e.currentTarget as HTMLInputElement).checked })} />
     </div>
     <div class="st-row">
       <div>
@@ -370,7 +370,7 @@
           {/if}
         </div>
       </div>
-      <input type="checkbox" checked={Boolean(store.appPrefs.mobile_quick_ball)} onchange={(e) => toggleQuickBall((e.currentTarget as HTMLInputElement).checked)} />
+      <input type="checkbox" class="p5-switch" checked={Boolean(store.appPrefs.mobile_quick_ball)} onchange={(e) => toggleQuickBall((e.currentTarget as HTMLInputElement).checked)} />
     </div>
     <div class="st-row">
       <div>
@@ -395,7 +395,7 @@
         <div class="st-row-lbl">{isEn() ? "Text selection menu" : "Меню выбора текста"}</div>
         <div class="st-note">{isEn() ? "Show TickLite in Android text selection actions." : "Показывать TickLite в меню выделенного текста Android."}</div>
       </div>
-      <input type="checkbox" checked={store.appPrefs.mobile_process_text !== false} onchange={(e) => void store.saveAppPrefs({ mobile_process_text: (e.currentTarget as HTMLInputElement).checked })} />
+      <input type="checkbox" class="p5-switch" checked={store.appPrefs.mobile_process_text !== false} onchange={(e) => void store.saveAppPrefs({ mobile_process_text: (e.currentTarget as HTMLInputElement).checked })} />
     </div>
   </div>
 
@@ -423,23 +423,23 @@
 <div class="st-group">
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Parse date in quick add" : "Распознавание даты в быстром вводе"}</span>
-    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_date} onchange={(e) => updateSmartRecog({ parse_date: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.smart_recognition.parse_date} onchange={(e) => updateSmartRecog({ parse_date: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Strip recognized date text" : "Удалять распознанный текст даты"}</span>
-    <input type="checkbox" checked={store.appPrefs.smart_recognition.strip_date_text} onchange={(e) => updateSmartRecog({ strip_date_text: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.smart_recognition.strip_date_text} onchange={(e) => updateSmartRecog({ strip_date_text: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Parse #tags" : "Распознавание #меток"}</span>
-    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_tags} onchange={(e) => updateSmartRecog({ parse_tags: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.smart_recognition.parse_tags} onchange={(e) => updateSmartRecog({ parse_tags: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Strip recognized tag text" : "Удалять текст распознанных меток"}</span>
-    <input type="checkbox" checked={store.appPrefs.smart_recognition.strip_tag_text} onchange={(e) => updateSmartRecog({ strip_tag_text: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.smart_recognition.strip_tag_text} onchange={(e) => updateSmartRecog({ strip_tag_text: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Fetch title from URL" : "Разбор заголовка из URL"}</span>
-    <input type="checkbox" checked={store.appPrefs.smart_recognition.parse_url_title} onchange={(e) => updateSmartRecog({ parse_url_title: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.smart_recognition.parse_url_title} onchange={(e) => updateSmartRecog({ parse_url_title: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
 </div>
 
@@ -635,6 +635,7 @@
     </div>
     <input
       type="checkbox"
+      class="p5-switch"
       checked={store.appPrefs.cascade_parent_changes !== false}
       onchange={(e) => store.saveAppPrefs({ cascade_parent_changes: (e.currentTarget as HTMLInputElement).checked })}
     />
@@ -647,6 +648,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.haptic_enabled !== false}
         onchange={(e) => {
           const on = (e.currentTarget as HTMLInputElement).checked;
@@ -703,6 +705,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.launch_at_startup}
         onchange={(e) => store.saveAppPrefs({ launch_at_startup: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -711,6 +714,7 @@
       <span class="st-row-lbl">{isEn() ? "Start minimized to tray" : "При автозапуске сворачивать в системный трей"}</span>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.start_minimized_to_tray}
         onchange={(e) => store.saveAppPrefs({ start_minimized_to_tray: (e.currentTarget as HTMLInputElement).checked })}
       />

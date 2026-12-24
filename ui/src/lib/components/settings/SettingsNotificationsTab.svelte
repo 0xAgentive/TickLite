@@ -520,6 +520,7 @@
     </div>
     <input
       type="checkbox"
+      class="p5-switch"
       checked={store.appPrefs.notifications.completion_sound_enabled !== false}
       onchange={(e) => void updateNotifications({ completion_sound_enabled: (e.currentTarget as HTMLInputElement).checked })}
     />
@@ -618,15 +619,15 @@
   <div class="card-title">{isEn() ? "Notification content" : "Содержимое уведомления"}</div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Show description preview" : "Показывать описание задачи"}</span>
-    <input type="checkbox" checked={store.appPrefs.notifications.show_description !== false} onchange={(e) => void updateNotifications({ show_description: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.notifications.show_description !== false} onchange={(e) => void updateNotifications({ show_description: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Show checklist items" : "Показывать пункты чек-листа"}</span>
-    <input type="checkbox" checked={store.appPrefs.notifications.show_checklist !== false} onchange={(e) => void updateNotifications({ show_checklist: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.notifications.show_checklist !== false} onchange={(e) => void updateNotifications({ show_checklist: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "Show subtasks" : "Показывать подзадачи"}</span>
-    <input type="checkbox" checked={store.appPrefs.notifications.show_subtasks !== false} onchange={(e) => void updateNotifications({ show_subtasks: (e.currentTarget as HTMLInputElement).checked })} />
+    <input type="checkbox" class="p5-switch" checked={store.appPrefs.notifications.show_subtasks !== false} onchange={(e) => void updateNotifications({ show_subtasks: (e.currentTarget as HTMLInputElement).checked })} />
   </div>
   <div class="card-title" style="margin-top:8px;">
     {isEn() ? "Quick action buttons (up to 3)" : "Быстрые действия уведомления (до 3)"} ({(store.appPrefs.notifications.quick_actions ?? ["complete", "snooze_15m", "snooze_1h"]).length}/3)
@@ -650,6 +651,7 @@
     <label class="st-check">
       <input
         type="checkbox"
+        class="p5-switch"
         checked={tgPrefs.enabled}
         onchange={(e) => void onSaveTg({ ...tgPrefs, enabled: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -738,6 +740,7 @@
       <div class="st-ctrl">
         <input
           type="checkbox"
+          class="p5-switch sm"
           checked={tgPrefs.quiet_hours_enabled}
           onchange={(e) => void onSaveTg({ ...tgPrefs, quiet_hours_enabled: (e.currentTarget as HTMLInputElement).checked })}
         />
@@ -766,6 +769,7 @@
       <label class="st-check">
         <input
           type="checkbox"
+          class="p5-switch sm"
           checked={tgPrefs.events[ev.key]}
           onchange={(e) =>
             void onSaveTg({
@@ -813,6 +817,7 @@
     <label class="st-check">
       <input
         type="checkbox"
+        class="p5-switch sm"
         checked={tgPrefs.per_event_templates}
         onchange={(e) => void onSaveTg({ ...tgPrefs, per_event_templates: (e.currentTarget as HTMLInputElement).checked })}
       />

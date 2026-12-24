@@ -1,9 +1,61 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::models::{TelegramPrefsDto, TelegramSendResultDto};
+
+const PROXY_PREFER_TTL: Duration = Duration::from_secs(600);
+static PREFER_PROXY_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramTransport {
+    Direct,
+    ExplicitProxy(String),
+    SystemDefault,
+}
+
+pub fn build_telegram_transport_plan(
+    proxy_fallback_url: &str,
+    prefer_proxy: bool,
+) -> Vec<TelegramTransport> {
+    let proxy = proxy_fallback_url.trim();
+    if proxy.is_empty() {
+        vec![TelegramTransport::Direct, TelegramTransport::SystemDefault]
+    } else if prefer_proxy {
+        vec![
+            TelegramTransport::ExplicitProxy(proxy.to_string()),
+            TelegramTransport::Direct,
+        ]
+    } else {
+        vec![
+            TelegramTransport::Direct,
+            TelegramTransport::ExplicitProxy(proxy.to_string()),
+        ]
+    }
+}
+
+fn should_prefer_proxy(now: Instant) -> bool {
+    let lock = PREFER_PROXY_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(until) = *g {
+            return now < until;
+        }
+    }
+    false
+}
+
+fn set_prefer_proxy(enabled: bool, now: Instant) {
+    let lock = PREFER_PROXY_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = if enabled {
+            Some(now + PROXY_PREFER_TTL)
+        } else {
+            None
+        };
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TelegramEventContext {
@@ -154,7 +206,8 @@ pub fn is_in_quiet_hours(prefs: &TelegramPrefsDto, now_hhmm: &str) -> bool {
 }
 
 /// Strictly outbound `sendMessage` transport (never calls `getUpdates`).
-/// Tries direct HTTPS first, falling back to an optional user-configured HTTP proxy.
+/// Uses a short 4s direct timeout and remembers working proxy fallback for 10 min
+/// so notifications remain timely when direct egress is blocked.
 pub async fn send_telegram_message(prefs: &TelegramPrefsDto, html_text: &str) -> TelegramSendResultDto {
     let token = prefs.bot_token.trim();
     let chat_id = prefs.chat_id.trim();
@@ -177,83 +230,73 @@ pub async fn send_telegram_message(prefs: &TelegramPrefsDto, html_text: &str) ->
         "disable_notification": quiet,
     });
 
-    // Attempt 1: direct
-    let direct_err = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(7))
-        .no_proxy()
-        .build()
-    {
-        Ok(client) => match client.post(&url).json(&payload).send().await {
+    let now_inst = Instant::now();
+    let plan = build_telegram_transport_plan(&prefs.proxy_fallback_url, should_prefer_proxy(now_inst));
+    let mut errs: Vec<String> = Vec::new();
+
+    for step in plan {
+        let (route_label, builder, is_explicit_proxy) = match &step {
+            TelegramTransport::Direct => (
+                "direct".to_string(),
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(4))
+                    .no_proxy(),
+                false,
+            ),
+            TelegramTransport::ExplicitProxy(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+                Ok(proxy) => (
+                    format!("proxy ({proxy_url})"),
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(8))
+                        .proxy(proxy),
+                    true,
+                ),
+                Err(pe) => {
+                    errs.push(format!("Proxy ({proxy_url}): {}", pe.without_url()));
+                    continue;
+                }
+            },
+            TelegramTransport::SystemDefault => (
+                "system_proxy".to_string(),
+                reqwest::Client::builder().timeout(Duration::from_secs(7)),
+                false,
+            ),
+        };
+
+        let client = match builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                errs.push(format!("{route_label}: {e}"));
+                continue;
+            }
+        };
+
+        match client.post(&url).json(&payload).send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 if status.is_success() {
+                    set_prefer_proxy(is_explicit_proxy, Instant::now());
                     return TelegramSendResultDto {
                         ok: true,
-                        route: "direct".into(),
+                        route: route_label,
                         error: None,
                     };
                 }
-                let ok_flag = serde_json::from_str::<serde_json::Value>(&body)
+                let desc = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(String::from));
                 return TelegramSendResultDto {
                     ok: false,
-                    route: "direct".into(),
+                    route: route_label,
                     error: Some(format!(
                         "Telegram API {status}: {}",
-                        ok_flag.unwrap_or_else(|| "ошибка запроса".into())
+                        desc.unwrap_or_else(|| "ошибка запроса".into())
                     )),
                 };
             }
-            Err(e) => e.without_url().to_string(),
-        },
-        Err(e) => e.to_string(),
-    };
-
-    // Attempt 2: proxy fallback
-    let proxy_url = prefs.proxy_fallback_url.trim();
-    if !proxy_url.is_empty() {
-        if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .proxy(proxy)
-                .build()
-            {
-                match client.post(&url).json(&payload).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        if status.is_success() {
-                            return TelegramSendResultDto {
-                                ok: true,
-                                route: format!("proxy ({proxy_url})"),
-                                error: None,
-                            };
-                        }
-                        let desc = serde_json::from_str::<serde_json::Value>(&body)
-                            .ok()
-                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(String::from));
-                        return TelegramSendResultDto {
-                            ok: false,
-                            route: format!("proxy ({proxy_url})"),
-                            error: Some(format!(
-                                "Telegram API {status}: {}",
-                                desc.unwrap_or_else(|| "ошибка запроса".into())
-                            )),
-                        };
-                    }
-                    Err(pe) => {
-                        return TelegramSendResultDto {
-                            ok: false,
-                            route: "failed".into(),
-                            error: Some(format!(
-                                "Direct: {direct_err}; Proxy ({proxy_url}): {}",
-                                pe.without_url()
-                            )),
-                        };
-                    }
-                }
+            Err(e) => {
+                errs.push(format!("{route_label}: {}", e.without_url()));
             }
         }
     }
@@ -261,7 +304,7 @@ pub async fn send_telegram_message(prefs: &TelegramPrefsDto, html_text: &str) ->
     TelegramSendResultDto {
         ok: false,
         route: "failed".into(),
-        error: Some(format!("Direct: {direct_err}")),
+        error: Some(errs.join("; ")),
     }
 }
 
@@ -330,5 +373,29 @@ mod tests {
         assert!(is_in_quiet_hours(&prefs, "23:30"));
         assert!(is_in_quiet_hours(&prefs, "02:15"));
         assert!(!is_in_quiet_hours(&prefs, "14:00"));
+    }
+
+    #[test]
+    fn transport_plan_prefers_proxy_when_cached() {
+        let p_empty = build_telegram_transport_plan("", false);
+        assert_eq!(p_empty, vec![TelegramTransport::Direct, TelegramTransport::SystemDefault]);
+
+        let p_default = build_telegram_transport_plan("http://127.0.0.1:8080", false);
+        assert_eq!(
+            p_default,
+            vec![
+                TelegramTransport::Direct,
+                TelegramTransport::ExplicitProxy("http://127.0.0.1:8080".into())
+            ]
+        );
+
+        let p_cached = build_telegram_transport_plan("http://127.0.0.1:8080", true);
+        assert_eq!(
+            p_cached,
+            vec![
+                TelegramTransport::ExplicitProxy("http://127.0.0.1:8080".into()),
+                TelegramTransport::Direct
+            ]
+        );
     }
 }

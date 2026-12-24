@@ -753,6 +753,8 @@ pub struct DefaultTaskPrefsDto {
     pub overdue_position: String,   // "top" | "bottom"
     #[serde(default = "default_reminder_presets")]
     pub reminder_presets: Vec<String>,
+    #[serde(default)]
+    pub recent_custom_reminders: Vec<String>,
     #[serde(default = "default_auto_complete_chk")]
     pub auto_complete_on_checklist_done: String, // "prompt" | "auto" | "off"
 }
@@ -771,6 +773,7 @@ impl Default for DefaultTaskPrefsDto {
             insert_position: "top".into(),
             overdue_position: "top".into(),
             reminder_presets: default_reminder_presets(),
+            recent_custom_reminders: Vec::new(),
             auto_complete_on_checklist_done: default_auto_complete_chk(),
         }
     }

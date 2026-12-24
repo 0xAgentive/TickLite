@@ -43,10 +43,10 @@
 
 | Платформа | Файл | Состав и примечания |
 |---|---|---|
-| **Windows x64 (Установщик)** | `TickLite-0.5.0-windows-x64-setup.exe` | NSIS-установщик Desktop (WebView2, трей, глобальные хоткеи, Window Groups) |
-| **Windows x64 (Portable)** | `TickLite-0.5.0-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` и утилита миграции) + `LICENSE` |
-| **Android (ARM64)** | `TickLite-0.5.0-android-arm64.apk` | Подписанный v2+v3 APK (`app.ticklite.client`, Android 9+, виджеты, QR-парение и будильники) |
-| **Linux x86_64 (VPS Sync)** | `TickLite-0.5.0-linux-x86_64-vps-sync.tar.gz` | Статический `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
+| **Windows x64 (Установщик)** | `TickLite-0.6.0-windows-x64-setup.exe` | NSIS-установщик Desktop (WebView2, трей, глобальные хоткеи, Window Groups) |
+| **Windows x64 (Portable)** | `TickLite-0.6.0-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` и утилита миграции) + `LICENSE` |
+| **Android (ARM64)** | `TickLite-0.6.0-android-arm64.apk` | Подписанный v2+v3 APK (`app.ticklite.client`, Android 9+, виджеты, QR-парение и будильники) |
+| **Linux x86_64 (VPS Sync)** | `TickLite-0.6.0-linux-x86_64-vps-sync.tar.gz` | Статический `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
 | **Контрольные суммы** | `SHA256SUMS.txt` | SHA-256 хеши для всех файлов релиза |
 
 > **100% Local-First:** Desktop и Android полностью работают офлайн из коробки. VPS Sync Server опционален и нужен только для синхронизации между устройствами, изолированных мультиаккаунтов (`1..10`) и запуска PC CLI-агента с телефона.

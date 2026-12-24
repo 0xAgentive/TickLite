@@ -28,9 +28,19 @@ import { applyThemeVariables, normalizeThemeId } from "./theme";
 
 export type AppTab = "tasks" | "calendar" | "pomodoro" | "habits" | "statistics";
 
+export interface NavHistoryEntry {
+  view: SmartView;
+  uid: string | null;
+  mobileDetailOpen: boolean;
+  label: string;
+}
+
 export class AppStore {
   activeTab = $state<AppTab>("tasks");
   currentView = $state<SmartView>({ kind: "today" });
+  navHistory = $state<NavHistoryEntry[]>([]);
+  navIndex = $state(-1);
+  private navRestoring = false;
   sidebar = $state.raw<SidebarCountsDto | null>(null);
   items = $state.raw<ItemSummaryDto[]>([]);
   selectedUid = $state<string | null>(null);
@@ -217,6 +227,77 @@ export class AppStore {
 
   isRecentLocalMutation(windowMs = 600): boolean {
     return Date.now() - this.lastLocalMutationAt < windowMs;
+  }
+
+  get canNavBack(): boolean {
+    return this.navIndex > 0;
+  }
+
+  get canNavForward(): boolean {
+    return this.navIndex >= 0 && this.navIndex < this.navHistory.length - 1;
+  }
+
+  get navBackTitle(): string {
+    return this.canNavBack ? this.navHistory[this.navIndex - 1]?.label ?? "" : "";
+  }
+
+  get navForwardTitle(): string {
+    return this.canNavForward ? this.navHistory[this.navIndex + 1]?.label ?? "" : "";
+  }
+
+  pushNavSnapshot(override?: Partial<NavHistoryEntry>) {
+    if (this.navRestoring) return;
+    const view = override?.view ?? this.currentView;
+    const uid = override?.uid !== undefined ? override.uid : this.selectedUid;
+    const mobileDetailOpen =
+      override?.mobileDetailOpen !== undefined ? override.mobileDetailOpen : this.mobileDetailOpen;
+    const fallbackLabel = uid
+      ? this.items.find((i) => i.uid === uid)?.title ??
+        (this.selectedDetail?.uid === uid ? this.selectedDetail.title : "") ??
+        this.viewTitle(view)
+      : this.viewTitle(view);
+    const label = (override?.label || fallbackLabel || this.viewTitle(view)).trim();
+    const key = `${smartViewKey(view)}|${uid ?? ""}|${mobileDetailOpen ? 1 : 0}`;
+    const cur = this.navIndex >= 0 ? this.navHistory[this.navIndex] : null;
+    if (cur && `${smartViewKey(cur.view)}|${cur.uid ?? ""}|${cur.mobileDetailOpen ? 1 : 0}` === key) {
+      if (label && cur.label !== label) {
+        this.navHistory = this.navHistory.map((e, i) => (i === this.navIndex ? { ...e, label } : e));
+      }
+      return;
+    }
+    const next = [...this.navHistory.slice(0, this.navIndex + 1), { view, uid, mobileDetailOpen, label }];
+    this.navHistory = next.slice(-40);
+    this.navIndex = this.navHistory.length - 1;
+  }
+
+  async goNavHistory(delta: -1 | 1): Promise<boolean> {
+    const nextIdx = this.navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= this.navHistory.length) return false;
+    const entry = this.navHistory[nextIdx];
+    this.navIndex = nextIdx;
+    this.navRestoring = true;
+    try {
+      this.activeTab = "tasks";
+      if (smartViewKey(entry.view) !== smartViewKey(this.currentView)) {
+        await this.loadView(entry.view);
+      }
+      if (entry.uid) {
+        const det = await api.getItemDetail(entry.uid).catch(() => null);
+        if (det) {
+          this.detailDismissed = false;
+          this.selectedUid = det.uid;
+          this.selectedDetail = det;
+          this.mobileDetailOpen = entry.mobileDetailOpen;
+        } else {
+          this.mobileDetailOpen = false;
+        }
+      } else {
+        this.mobileDetailOpen = false;
+      }
+      return true;
+    } finally {
+      this.navRestoring = false;
+    }
   }
 
   invalidateCache() {
@@ -535,6 +616,9 @@ export class AppStore {
           Array.isArray(loaded.defaults?.reminder_presets) && loaded.defaults.reminder_presets.length > 0
             ? loaded.defaults.reminder_presets
             : def.defaults.reminder_presets,
+        recent_custom_reminders: Array.isArray(loaded.defaults?.recent_custom_reminders)
+          ? loaded.defaults.recent_custom_reminders.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 3)
+          : [],
       },
       enabled_modules: { ...def.enabled_modules, ...(loaded.enabled_modules ?? {}) },
       date_time: { ...def.date_time, ...(loaded.date_time ?? {}) },
@@ -997,6 +1081,9 @@ export class AppStore {
         this.selectedUid = null;
         this.selectedDetail = null;
       }
+      if (viewChanged && !this.navRestoring && !(typeof window !== "undefined" && window.location.hash.startsWith("#popout/"))) {
+        this.pushNavSnapshot({ view, uid: this.selectedUid, mobileDetailOpen: false, label: this.viewTitle(view) });
+      }
     } catch (err) {
       if (seq === this.loadSeq) {
         this.loadError = err instanceof Error ? err.message : String(err);
@@ -1036,6 +1123,9 @@ export class AppStore {
     const detail = await api.getItemDetail(uid);
     if (this.selectedUid === uid && !this.detailDismissed) {
       this.selectedDetail = detail;
+      if (detail && !this.navRestoring) {
+        this.pushNavSnapshot({ view: this.currentView, uid, mobileDetailOpen: true, label: detail.title });
+      }
     }
   }
 
@@ -1059,6 +1149,9 @@ export class AppStore {
     const detail = await api.getItemDetail(uid);
     if (this.selectedUid === uid && !this.detailDismissed) {
       this.selectedDetail = detail;
+      if (detail && !this.navRestoring && !(typeof window !== "undefined" && window.location.hash.startsWith("#popout/"))) {
+        this.pushNavSnapshot({ view: this.currentView, uid, mobileDetailOpen: this.mobileDetailOpen, label: detail.title });
+      }
     }
   }
 

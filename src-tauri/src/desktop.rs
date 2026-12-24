@@ -32,6 +32,35 @@ static GROUP_SHORTCUT_MAP: OnceLock<Mutex<HashMap<Shortcut, String>>> = OnceLock
 static BUILTIN_SHORTCUTS: OnceLock<(Shortcut, Shortcut, Shortcut, Shortcut)> = OnceLock::new();
 static OBSIDIAN_SYNC_BUSY: AtomicBool = AtomicBool::new(false);
 static PENDING_TOASTS: OnceLock<Mutex<Vec<ToastOverlayPayload>>> = OnceLock::new();
+static TOAST_OVERLAY_READY: AtomicBool = AtomicBool::new(false);
+const TOAST_TTL_SECS: i64 = 90;
+
+fn prune_toast_queue(
+    q: &mut Vec<ToastOverlayPayload>,
+    incoming_kind: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    // 1) Drop any toast older than TOAST_TTL_SECS so stale alerts never replay later.
+    q.retain(|t| {
+        chrono::DateTime::parse_from_rfc3339(&t.created_at)
+            .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds() <= TOAST_TTL_SECS)
+            .unwrap_or(true)
+    });
+    // 2) Pomodoro transitions strictly supersede older Pomodoro alerts.
+    if incoming_kind.map(|k| k.starts_with("pomo")).unwrap_or(false) {
+        q.retain(|t| !t.kind.starts_with("pomo"));
+    } else if incoming_kind.is_none() {
+        // When draining pending toasts on mount, keep only the newest Pomodoro toast if multiple exist.
+        if let Some(last_pomo_idx) = q.iter().rposition(|t| t.kind.starts_with("pomo")) {
+            let mut idx = 0usize;
+            q.retain(|t| {
+                let keep = !t.kind.starts_with("pomo") || idx == last_pomo_idx;
+                idx += 1;
+                keep
+            });
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -449,6 +478,7 @@ pub fn show_or_recreate_main(app: &AppHandle) {
         .title("TickLite")
         .decorations(false)
         .disable_drag_drop_handler()
+        .browser_accelerator_keys(cfg!(debug_assertions))
         .visible(false)
         .inner_size(1240.0, 800.0)
         .min_inner_size(640.0, 520.0)
@@ -902,6 +932,7 @@ pub fn open_popout_window_with_bounds(
         .title(&display_title)
         .decorations(false)
         .disable_drag_drop_handler()
+        .browser_accelerator_keys(cfg!(debug_assertions))
         .visible(false)
         .inner_size(init_w, init_h)
         .min_inner_size(min_w, min_h)
@@ -1222,6 +1253,7 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
         .title("TickLite Dock")
         .decorations(false)
         .transparent(true)
+        .browser_accelerator_keys(cfg!(debug_assertions))
         .visible(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -1380,13 +1412,24 @@ fn toast_desired_height(payload: &ToastOverlayPayload) -> f64 {
 }
 
 pub fn take_pending_toasts() -> Vec<ToastOverlayPayload> {
+    TOAST_OVERLAY_READY.store(true, Ordering::SeqCst);
     let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
     lock.lock()
-        .map(|mut q| std::mem::take(&mut *q))
+        .map(|mut q| {
+            let mut items = std::mem::take(&mut *q);
+            prune_toast_queue(&mut items, None, chrono::Utc::now());
+            items
+        })
         .unwrap_or_default()
 }
 
 pub fn hide_toast_overlay(app: &AppHandle) {
+    TOAST_OVERLAY_READY.store(false, Ordering::SeqCst);
+    let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut q) = lock.lock() {
+        prune_toast_queue(&mut q, Some("pomo"), chrono::Utc::now());
+        q.clear();
+    }
     if let Some(win) = app.get_webview_window("toast_overlay") {
         let _ = win.close();
     }
@@ -1424,15 +1467,6 @@ fn toast_overlay_physical_position(scale: f64, h_logical: f64) -> (i32, i32) {
 }
 
 pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
-    let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut q) = lock.lock() {
-        q.push(payload.clone());
-        if q.len() > 4 {
-            let drain = q.len() - 4;
-            q.drain(..drain);
-        }
-    }
-
     let primary_scale = app
         .primary_monitor()
         .ok()
@@ -1446,12 +1480,36 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
         let (phys_x, phys_y) = toast_overlay_physical_position(scale, h_logical);
         let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, h_logical));
         let _ = win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
-        let _ = app.emit("toast_overlay:push", &payload);
+        if TOAST_OVERLAY_READY.load(Ordering::SeqCst) {
+            // Window is mounted & listening: emit directly and keep PENDING_TOASTS clean.
+            if let Ok(mut q) = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                prune_toast_queue(&mut q, Some(&payload.kind), chrono::Utc::now());
+            }
+            let _ = app.emit("toast_overlay:push", &payload);
+        } else if let Ok(mut q) = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            prune_toast_queue(&mut q, Some(&payload.kind), chrono::Utc::now());
+            q.push(payload.clone());
+            if q.len() > 4 {
+                let drain = q.len() - 4;
+                q.drain(..drain);
+            }
+        }
         #[cfg(target_os = "windows")]
         apply_dock_noactivate_style(&win, true);
         #[cfg(not(target_os = "windows"))]
         let _ = win.show();
         return;
+    }
+
+    TOAST_OVERLAY_READY.store(false, Ordering::SeqCst);
+    let lock = PENDING_TOASTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut q) = lock.lock() {
+        prune_toast_queue(&mut q, Some(&payload.kind), chrono::Utc::now());
+        q.push(payload.clone());
+        if q.len() > 4 {
+            let drain = q.len() - 4;
+            q.drain(..drain);
+        }
     }
 
     let builder = WebviewWindowBuilder::new(
@@ -1461,6 +1519,7 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
     )
     .title("TickLite Уведомление")
     .decorations(false)
+    .browser_accelerator_keys(cfg!(debug_assertions))
     .visible(false)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -1473,6 +1532,11 @@ pub fn push_toast_overlay(app: &AppHandle, payload: ToastOverlayPayload) {
 
     match builder.build() {
         Ok(win) => {
+            win.on_window_event(|event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    TOAST_OVERLAY_READY.store(false, Ordering::SeqCst);
+                }
+            });
             let scale = win.scale_factor().unwrap_or(primary_scale);
             let (phys_x, phys_y) = toast_overlay_physical_position(scale, h_logical);
             let _ = win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, h_logical));
@@ -3636,5 +3700,50 @@ mod tests {
     fn normalizes_windows_path_keys_consistently() {
         assert_eq!(normalize_win_path_key(r"\\?\C:\Users\Test\"), r"c:\users\test");
         assert_eq!(normalize_win_path_key("c:/Users/Test"), r"c:\users\test");
+    }
+
+    #[test]
+    fn prune_toast_queue_evicts_stale_and_older_pomo_toasts() {
+        use super::{prune_toast_queue, ToastOverlayPayload};
+        let now = chrono::Utc::now();
+        let make = |id: &str, kind: &str, age_secs: i64| ToastOverlayPayload {
+            id: id.into(),
+            kind: kind.into(),
+            title: id.into(),
+            body: id.into(),
+            item_uid: None,
+            reminder_id: None,
+            created_at: (now - chrono::Duration::seconds(age_secs)).to_rfc3339(),
+            sound_kind: None,
+            sound_volume: 0,
+            play_sound: false,
+            desc_preview: None,
+            list_name: None,
+            priority: None,
+            due_at: None,
+            checklist: Vec::new(),
+            subtasks: Vec::new(),
+        };
+
+        // Incoming pomo_focus_done evicts stale (>90s) AND fresh older pomo_break_done, keeps fresh reminder
+        let mut q = vec![
+            make("old_rem", "reminder", 300),
+            make("old_break", "pomo_break_done", 1500),
+            make("fresh_break", "pomo_break_done", 5),
+            make("fresh_rem", "reminder", 10),
+        ];
+        prune_toast_queue(&mut q, Some("pomo_focus_done"), now);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, "fresh_rem");
+
+        // Drain mode collapses multiple fresh pomo toasts to the newest one
+        let mut q2 = vec![
+            make("p1", "pomo_break_done", 20),
+            make("r1", "reminder", 15),
+            make("p2", "pomo_focus_done", 2),
+        ];
+        prune_toast_queue(&mut q2, None, now);
+        let ids: Vec<&str> = q2.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "p2"]);
     }
 }

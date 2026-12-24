@@ -831,6 +831,7 @@ export interface DefaultTaskPrefsDto {
   insert_position: "top" | "bottom";
   overdue_position: "top" | "bottom";
   reminder_presets: string[];
+  recent_custom_reminders?: string[];
   auto_complete_on_checklist_done?: "prompt" | "auto" | "off";
 }
 
@@ -1621,6 +1622,7 @@ export function defaultAppPrefs(): AppPrefsDto {
       insert_position: "top",
       overdue_position: "top",
       reminder_presets: ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"],
+      recent_custom_reminders: [],
       auto_complete_on_checklist_done: "prompt",
     },
     enabled_modules: {
@@ -1949,7 +1951,7 @@ const previewDiagLogs: string[] = [
     event: "startup",
     message: "TickLite desktop backend starting",
     pid: 4812,
-    detail: { version: "0.5.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
+    detail: { version: "0.6.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
   }),
   JSON.stringify({
     ts: `${todayIso}T10:00:02Z`,
@@ -2070,11 +2072,11 @@ export const api = {
   async checkAppUpdate(): Promise<AppUpdateInfoDto> {
     if (!isTauriRuntime()) {
       return {
-        current_version: "0.5.0",
-        latest_version: "0.5.0",
+        current_version: "0.6.0",
+        latest_version: "0.6.0",
         update_available: false,
         release_url: "https://github.com/0xAgentive/TickLite/releases",
-        release_name: "v0.5.0",
+        release_name: "v0.6.0",
         release_notes: "",
         published_at: "",
         asset_name: null,
@@ -3288,7 +3290,7 @@ export const api = {
       return {
         format: "ticklite-settings",
         schema_version: 1,
-        app_version: "0.5.0",
+        app_version: "0.6.0",
         exported_at: new Date().toISOString(),
         includes_secrets: includeSecrets,
         sections: { app_prefs: previewPrefsCache },
@@ -3300,7 +3302,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.5.0",
+        app_version: "0.6.0",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],
@@ -3315,7 +3317,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.5.0",
+        app_version: "0.6.0",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],

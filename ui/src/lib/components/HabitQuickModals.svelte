@@ -314,7 +314,9 @@
     z-index: 260;
   }
   .h-modal {
-    width: 520px;
+    width: min(520px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
     max-width: 95vw;
     max-height: 88dvh;
     overflow-y: auto;

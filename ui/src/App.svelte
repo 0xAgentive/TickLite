@@ -200,6 +200,29 @@
   onMount(() => {
     initDiagHandlers();
     store.applyTheme();
+    // BL-145: Block browser reload shortcuts (Ctrl+R, Ctrl+Shift+R, F5, Ctrl+F5, Meta+R, RU Ctrl+К) across ALL windows
+    const onBlockReload = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      const isF5 = e.key === "F5" || e.code === "F5";
+      const isModR = (e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyR" || k === "r" || k === "к");
+      if (isF5 || isModR) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onBlockReload, { capture: true });
+    // BL-148: Mouse XButton1 / XButton2 Back/Forward navigation on main window
+    const onMouseNav = (e: MouseEvent) => {
+      if (isSecondaryRoute) return;
+      if (e.button === 3 && store.canNavBack) {
+        e.preventDefault();
+        void store.goNavHistory(-1);
+      } else if (e.button === 4 && store.canNavForward) {
+        e.preventDefault();
+        void store.goNavHistory(1);
+      }
+    };
+    window.addEventListener("mouseup", onMouseNav);
     const onHash = () => (hashRoute = window.location.hash);
     const onWinError = (e: ErrorEvent) => {
       if (e.message) store.showToast(`${t("uiErr")}: ${e.message}`);
@@ -311,7 +334,12 @@
         return true;
       }
       if (store.mobileDetailOpen) {
-        store.closeDetailOverlay();
+        const prev = store.navIndex > 0 ? store.navHistory[store.navIndex - 1] : null;
+        if (prev && (prev.uid !== store.selectedUid || JSON.stringify(prev.view) !== JSON.stringify(store.currentView))) {
+          void store.goNavHistory(-1);
+        } else {
+          store.closeDetailOverlay();
+        }
         return true;
       }
       if (store.mobileDrawerOpen) {
@@ -320,6 +348,10 @@
       }
       if (store.activeTab !== "tasks") {
         store.activeTab = "tasks";
+        return true;
+      }
+      if (store.canNavBack) {
+        void store.goNavHistory(-1);
         return true;
       }
       return false;
@@ -722,6 +754,8 @@
       unlistenSegSaved?.();
       delete w.__tickliteOnResume;
       delete w.__tickliteOnQuickBallDismissed;
+      window.removeEventListener("keydown", onBlockReload, { capture: true });
+      window.removeEventListener("mouseup", onMouseNav);
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("error", onWinError);
       window.removeEventListener("unhandledrejection", onRejection);
@@ -745,7 +779,9 @@
     const mins = minsMap[mode];
     if (!mins) return;
     const iv = setInterval(() => {
-      void store.runSyncNow(false);
+      if (!platform.caps.is_mobile || (typeof document !== "undefined" && document.visibilityState === "visible")) {
+        void store.runSyncNow(false);
+      }
     }, mins * 60_000);
     return () => clearInterval(iv);
   });
@@ -772,6 +808,12 @@
     } else if (e.ctrlKey && e.key === "[") {
       e.preventDefault();
       api.focusAction("toggle_pause").then((f) => (store.focus = f));
+    } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key === "ArrowLeft" && store.canNavBack) {
+      e.preventDefault();
+      void store.goNavHistory(-1);
+    } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key === "ArrowRight" && store.canNavForward) {
+      e.preventDefault();
+      void store.goNavHistory(1);
     } else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "t") {
       e.preventDefault();
       store.activeTab = "tasks";

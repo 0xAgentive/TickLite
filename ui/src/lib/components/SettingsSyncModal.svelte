@@ -668,6 +668,7 @@
                 <span class="st-row-lbl"><Icon name="calendar" size={15} /> {t("calendar")}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.enabled_modules.calendar}
                   onchange={(e) => updateModules({ calendar: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -687,6 +688,7 @@
                   </button>
                   <input
                     type="checkbox"
+                    class="p5-switch"
                     checked={store.appPrefs.enabled_modules.pomodoro}
                     onchange={(e) => updateModules({ pomodoro: (e.currentTarget as HTMLInputElement).checked })}
                   />
@@ -696,6 +698,7 @@
                 <span class="st-row-lbl"><Icon name="habits" size={15} /> {t("habits")}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.enabled_modules.habits}
                   onchange={(e) => updateModules({ habits: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -704,6 +707,7 @@
                 <span class="st-row-lbl"><Icon name="bar-chart" size={15} /> {isEn() ? "Statistics & reports" : "Статистика и отчёты"}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.enabled_modules.statistics !== false}
                   onchange={(e) => updateModules({ statistics: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -712,6 +716,7 @@
                 <span class="st-row-lbl"><Icon name="sparkles" size={15} /> {isEn() ? "AI Assistant (Proposal-First)" : "AI-ассистент (Proposal-First)"}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.enabled_modules.ai_agent}
                   onchange={(e) => updateModules({ ai_agent: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -720,6 +725,7 @@
                 <span class="st-row-lbl"><Icon name="note" size={15} /> {t("notes")}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.enabled_modules.notes}
                   onchange={(e) => updateModules({ notes: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -732,6 +738,7 @@
                   </div>
                   <input
                     type="checkbox"
+                    class="p5-switch"
                     checked={store.appPrefs.show_window_dock}
                     onchange={(e) => store.saveAppPrefs({ show_window_dock: (e.currentTarget as HTMLInputElement).checked })}
                   />
@@ -875,6 +882,7 @@
                 <span class="st-row-lbl">{isEn() ? "Show week numbers (W)" : "Показать номера недели(W)"}</span>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.date_time.show_week_numbers}
                   onchange={(e) => updateDateTime({ show_week_numbers: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -889,6 +897,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  class="p5-switch"
                   checked={store.appPrefs.date_time.enable_timezone}
                   onchange={(e) => updateDateTime({ enable_timezone: (e.currentTarget as HTMLInputElement).checked })}
                 />
@@ -900,7 +909,7 @@
               <div class="presets-list">
                 {#each presetsDraft as pr (pr.id)}
                   <div class="preset-row">
-                    <input type="checkbox" bind:checked={pr.enabled} />
+                    <input type="checkbox" class="p5-switch sm" bind:checked={pr.enabled} />
                     <input class="p-label" type="text" bind:value={pr.label} />
                     {#if pr.kind === "day_time"}
                       <span class="p-num-grp">
@@ -1189,6 +1198,9 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .settings-shell :global(.st-scroll > *) {
+    flex-shrink: 0;
   }
   .mobile-st-back {
     display: none;
@@ -1545,38 +1557,60 @@
     font-size: var(--fs-base);
     color: var(--ink-primary);
   }
-  .settings-shell :global(.p5-toggle-row input[type="checkbox"].p5-switch) {
+  .settings-shell :global(input[type="checkbox"].p5-switch) {
     appearance: none;
     -webkit-appearance: none;
-    width: 44px;
-    height: 24px;
+    width: 40px;
+    height: 22px;
     border-radius: 999px;
     background: var(--bg-interactive);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
     position: relative;
     cursor: pointer;
     flex-shrink: 0;
+    margin: 0;
     transition: background 0.18s ease, border-color 0.18s ease;
   }
-  .settings-shell :global(.p5-toggle-row input[type="checkbox"].p5-switch::after) {
+  .settings-shell :global(input[type="checkbox"].p5-switch::after) {
     content: "";
     position: absolute;
     top: 2px;
     left: 2px;
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
     background: #ffffff;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
     transition: transform 0.18s ease;
   }
-  .settings-shell :global(.p5-toggle-row input[type="checkbox"].p5-switch:checked) {
+  .settings-shell :global(input[type="checkbox"].p5-switch:checked) {
     background: var(--accent-soft);
     border-color: var(--accent-border);
   }
-  .settings-shell :global(.p5-toggle-row input[type="checkbox"].p5-switch:checked::after) {
-    transform: translateX(20px);
+  .settings-shell :global(input[type="checkbox"].p5-switch:checked::after) {
+    transform: translateX(18px);
     background: var(--accent-text);
+  }
+  .settings-shell :global(input[type="checkbox"].p5-switch.sm) {
+    width: 32px;
+    height: 18px;
+  }
+  .settings-shell :global(input[type="checkbox"].p5-switch.sm::after) {
+    width: 12px;
+    height: 12px;
+    top: 2px;
+    left: 2px;
+  }
+  .settings-shell :global(input[type="checkbox"].p5-switch.sm:checked::after) {
+    transform: translateX(14px);
+  }
+  .settings-shell :global(.st-row:has(> input[type="checkbox"].p5-switch)) {
+    flex-wrap: nowrap !important;
+    align-items: center;
+  }
+  .settings-shell :global(.st-row:has(> input[type="checkbox"].p5-switch) > div) {
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .presets-list {

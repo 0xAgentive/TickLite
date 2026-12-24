@@ -317,6 +317,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.ai.exclude_protected}
         onchange={(e) => void updateAiPrefs({ exclude_protected: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -332,6 +333,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.ai.show_reasoning !== false}
         onchange={(e) => void updateAiPrefs({ show_reasoning: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -369,6 +371,7 @@
         </div>
         <input
           type="checkbox"
+          class="p5-switch"
           checked={store.appPrefs.ai.remote_relay_enabled !== false}
           onchange={(e) => void updateAiPrefs({ remote_relay_enabled: (e.currentTarget as HTMLInputElement).checked })}
         />
@@ -384,6 +387,7 @@
         </div>
         <input
           type="checkbox"
+          class="p5-switch"
           checked={store.appPrefs.ai.sandbox_mode}
           onchange={(e) => void updateAiPrefs({ sandbox_mode: (e.currentTarget as HTMLInputElement).checked })}
         />
@@ -469,6 +473,7 @@
             </div>
             <input
               type="checkbox"
+              class="p5-switch"
               checked={store.appPrefs.mcp.enabled}
               onchange={(e) => void updateMcpPrefs({ enabled: (e.currentTarget as HTMLInputElement).checked })}
             />
@@ -491,6 +496,7 @@
             </div>
             <input
               type="checkbox"
+              class="p5-switch"
               checked={store.appPrefs.mcp.allow_write}
               onchange={(e) => void updateMcpPrefs({ allow_write: (e.currentTarget as HTMLInputElement).checked })}
             />

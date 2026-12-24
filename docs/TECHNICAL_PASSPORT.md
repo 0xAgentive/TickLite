@@ -2,8 +2,8 @@
 
 # TickLite — Technical System Passport
 
-> **Document status:** accurate as of release `v0.5.0` (2026-12-24).  
-> **Workspace / Tauri version:** `0.5.0` (`app.ticklite.client`).  
+> **Document status:** accurate as of release `v0.6.0` (2026-12-24).  
+> **Workspace / Tauri version:** `0.6.0` (`app.ticklite.client`).  
 > **See also:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---

@@ -237,13 +237,6 @@
           {/each}
         </div>
         <div class="th-name">{preset.name}</div>
-        <div class="th-desc">
-          {isEn()
-            ? (preset.id === "plum"
-              ? "Calm plum-graphite #1B191C canvas with soft lavender #9B7ED9 accent"
-              : "Deep OLED #070708 canvas, pure #FFFFFF text, and #8A04ED neon violet accent")
-            : preset.desc}
-        </div>
       </button>
     {/each}
   </div>
@@ -493,6 +486,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.editor_show_line_numbers}
         onchange={(e) => store.saveAppPrefs({ editor_show_line_numbers: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -504,6 +498,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.show_activity_log !== false}
         onchange={(e) => store.saveAppPrefs({ show_activity_log: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -515,6 +510,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={store.appPrefs.editor_toolbar_open !== false}
         onchange={(e) => store.saveAppPrefs({ editor_toolbar_open: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -549,6 +545,7 @@
       </div>
       <input
         type="checkbox"
+        class="p5-switch"
         checked={Boolean(store.appPrefs.show_title_links)}
         onchange={(e) => store.saveAppPrefs({ show_title_links: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -653,6 +650,7 @@
         </div>
         <input
           type="checkbox"
+          class="p5-switch"
           checked={store.appPrefs.mobile_bottom_nav_labels !== false}
           onchange={(e) => void store.saveAppPrefs({ mobile_bottom_nav_labels: (e.currentTarget as HTMLInputElement).checked })}
         />
@@ -731,15 +729,12 @@
     font-weight: 600;
     color: var(--ink-primary);
   }
-  .th-desc {
-    font-size: var(--fs-xs);
-    color: var(--ink-muted);
-  }
   .ag-theme-panel {
     background: var(--bg-void);
     border: 1px solid var(--border-default);
     border-radius: 12px;
     overflow: hidden;
+    flex-shrink: 0;
   }
   .ag-row {
     display: flex;

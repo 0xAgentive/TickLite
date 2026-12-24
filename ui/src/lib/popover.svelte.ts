@@ -140,3 +140,104 @@ export function clampFixedMenu(
     y: Math.max(margin, Math.min(y, maxY)),
   };
 }
+
+/**
+ * Svelte action that keeps popovers/dropdowns strictly within the viewport (`BL-147`).
+ * On mobile (`html.is-mobile-ui` or `innerWidth <= 640`), promotes the element into a centered
+ * fixed overlay dialog so it never clips off screen edges regardless of trigger position.
+ * On desktop, clamps horizontally/vertically relative to its natural anchor.
+ */
+export function viewportClamp(
+  node: HTMLElement,
+  opts?: { margin?: number; preferBottomSheet?: boolean },
+) {
+  const margin = opts?.margin ?? 8;
+  let rafId = 0;
+
+  const isMobileViewport = () =>
+    typeof window !== "undefined" &&
+    (document.documentElement.classList.contains("is-mobile-ui") || window.innerWidth <= 640);
+
+  const resetDesktop = () => {
+    node.style.position = "";
+    node.style.left = "";
+    node.style.right = "";
+    node.style.top = "";
+    node.style.bottom = "";
+    node.style.transform = "";
+    node.style.maxWidth = "";
+    node.style.maxHeight = "";
+    node.style.overflowY = "";
+    node.style.zIndex = "";
+    node.dataset.clampedMobile = "";
+  };
+
+  const clamp = () => {
+    if (typeof window === "undefined") return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (isMobileViewport()) {
+      node.style.position = "fixed";
+      node.style.left = "50%";
+      node.style.right = "auto";
+      node.style.top = opts?.preferBottomSheet ? "auto" : "50%";
+      node.style.bottom = opts?.preferBottomSheet ? `calc(${margin}px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)))` : "auto";
+      node.style.transform = opts?.preferBottomSheet ? "translateX(-50%)" : "translate(-50%, -50%)";
+      node.style.maxWidth = `calc(100vw - ${margin * 2}px)`;
+      node.style.maxHeight = `calc(100dvh - ${margin * 4}px)`;
+      node.style.overflowY = "auto";
+      node.style.overflowX = "hidden";
+      node.style.zIndex = "160";
+      node.dataset.clampedMobile = "1";
+      return;
+    }
+
+    if (node.dataset.clampedMobile === "1") {
+      resetDesktop();
+    }
+    node.style.transform = "";
+    node.style.maxWidth = `calc(100vw - ${margin * 2}px)`;
+    node.style.maxHeight = `calc(100dvh - ${margin * 2}px)`;
+    node.style.overflowY = "auto";
+    const r = node.getBoundingClientRect();
+    let dx = 0;
+    let dy = 0;
+    if (r.right > vw - margin) {
+      dx = vw - margin - r.right;
+    }
+    if (r.left + dx < margin) {
+      dx += margin - (r.left + dx);
+    }
+    if (r.bottom > vh - margin) {
+      dy = vh - margin - r.bottom;
+    }
+    if (r.top + dy < margin) {
+      dy += margin - (r.top + dy);
+    }
+    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+      node.style.transform = `translate(${Math.round(dx)}px, ${Math.round(dy)}px)`;
+    }
+  };
+
+  const scheduleClamp = () => {
+    cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(clamp);
+  };
+
+  scheduleClamp();
+  const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleClamp) : null;
+  ro?.observe(node);
+  window.addEventListener("resize", scheduleClamp);
+
+  return {
+    update(nextOpts?: { margin?: number; preferBottomSheet?: boolean }) {
+      opts = nextOpts;
+      scheduleClamp();
+    },
+    destroy() {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", scheduleClamp);
+    },
+  };
+}

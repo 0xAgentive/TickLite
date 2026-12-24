@@ -377,7 +377,9 @@
     border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
     border-radius: 12px;
     padding: 10px;
-    width: min(296px, calc(100vw - 24px));
+    width: min(296px, calc(100vw - 20px));
+    max-width: 100%;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: 8px;

@@ -5806,7 +5806,16 @@ impl Database {
     }
 
     pub fn poll_due_reminders(&mut self) -> Result<Vec<DueReminderDto>> {
-        let now = Self::fmt_utc_z(Utc::now());
+        let now_dt = Utc::now();
+        let now = Self::fmt_utc_z(now_dt);
+        let stale_cutoff = Self::fmt_utc_z(now_dt - Duration::hours(48));
+        // Silently expire ancient pending reminders (>48h old) so waking a PC never floods stale alerts.
+        let _ = self.conn.execute(
+            "UPDATE reminder_queue SET status = 'expired'
+             WHERE status = 'pending'
+               AND REPLACE(COALESCE(snoozed_until, trigger_at), '+00:00', 'Z') < ?1",
+            [&stale_cutoff],
+        );
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.item_uid,
                     CASE WHEN c.title IS NOT NULL THEN '[Чек-лист] ' || c.title || ' — ' || i.title ELSE i.title END,
@@ -5819,13 +5828,15 @@ impl Database {
              JOIN items i ON i.uid = r.item_uid
              LEFT JOIN checklist_items c ON c.item_uid = r.item_uid AND c.id = r.checklist_id
              WHERE r.status = 'pending'
-               AND COALESCE(r.snoozed_until, r.trigger_at) <= ?1
+               AND REPLACE(COALESCE(r.snoozed_until, r.trigger_at), '+00:00', 'Z') <= ?1
+               AND REPLACE(COALESCE(r.snoozed_until, r.trigger_at), '+00:00', 'Z') >= ?2
                AND i.status = 'open'
                AND (r.checklist_id IS NULL OR (c.id IS NOT NULL AND c.completed = 0))
+             ORDER BY REPLACE(COALESCE(r.snoozed_until, r.trigger_at), '+00:00', 'Z') ASC
              LIMIT 10",
         )?;
         let mut due = stmt
-            .query_map([&now], |r| {
+            .query_map(params![&now, &stale_cutoff], |r| {
                 let raw_desc: Option<String> = r.get(4)?;
                 let desc_preview = raw_desc.map(|s| {
                     let trimmed = s.trim();
@@ -9346,6 +9357,35 @@ mod tests {
         let due = db.poll_due_reminders().unwrap();
         assert_eq!(due.len(), 1);
         assert!(due[0].title.contains("[Чек-лист] Почта"));
+
+        // Verify >48h stale reminders are expired silently instead of flooding
+        let stale_iso = (Utc::now() - Duration::hours(72)).to_rfc3339();
+        db.conn
+            .execute(
+                "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, NULL, ?2, 'pending')",
+                params![created.uid, stale_iso],
+            )
+            .unwrap();
+        let due_stale = db.poll_due_reminders().unwrap();
+        assert!(due_stale.is_empty(), "stale >48h reminder must expire silently");
+        let stale_status: String = db
+            .conn
+            .query_row(
+                "SELECT status FROM reminder_queue WHERE item_uid = ?1 AND checklist_id IS NULL ORDER BY id DESC LIMIT 1",
+                [&created.uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_status, "expired");
+
+        // Verify recent_custom_reminders round-trip (BL-149)
+        let mut ap = db.get_app_prefs().unwrap();
+        ap.defaults.recent_custom_reminders = vec!["-PT2H".into(), "-PT5H".into(), "-PT45M".into()];
+        db.save_app_prefs(&ap).unwrap();
+        assert_eq!(
+            db.get_app_prefs().unwrap().defaults.recent_custom_reminders,
+            vec!["-PT2H", "-PT5H", "-PT45M"]
+        );
 
         let adv = db
             .search_advanced(&AdvancedSearchQuery {

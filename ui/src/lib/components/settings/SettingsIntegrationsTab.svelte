@@ -3,6 +3,7 @@
   import {
     api,
     defaultAppPrefs,
+    type AppPrefsDto,
     type CloudShareDto,
     type IntegrationConnectionDto,
     type IntegrationProvider,
@@ -914,14 +915,33 @@
     </div>
   {/if}
 
-  <label class="st-check">
+  <div class="st-row">
+    <span class="st-row-lbl">{t("autoSync")}</span>
     <input
       type="checkbox"
+      class="p5-switch"
       checked={store.appPrefs.auto_sync}
       onchange={(e) => store.saveAppPrefs({ auto_sync: (e.currentTarget as HTMLInputElement).checked })}
     />
-    <span>{t("autoSync")}</span>
-  </label>
+  </div>
+  <div class="st-row" data-setting-id="sync_interval">
+    <span class="st-row-lbl">{isEn() ? "Sync interval" : "Интервал синхронизации"}</span>
+    <select
+      class="st-select"
+      value={store.appPrefs.sync_interval_mode ?? "on_change"}
+      onchange={(e) =>
+        store.saveAppPrefs({
+          sync_interval_mode: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["sync_interval_mode"],
+        })}
+    >
+      <option value="on_change">{isEn() ? "On change (45s)" : "При изменениях (45с)"}</option>
+      <option value="1m">{isEn() ? "Every 1 min" : "Каждую 1 мин"}</option>
+      <option value="5m">{isEn() ? "Every 5 min" : "Каждые 5 мин"}</option>
+      <option value="15m">{isEn() ? "Every 15 min" : "Каждые 15 мин"}</option>
+      <option value="30m">{isEn() ? "Every 30 min" : "Каждые 30 мин"}</option>
+      <option value="manual_only">{isEn() ? "Manual only" : "Только вручную"}</option>
+    </select>
+  </div>
   {#if platform.caps.is_mobile}
     <div class="st-note">{t("quickDozeHint")}</div>
   {/if}
@@ -1068,6 +1088,7 @@
     <label class="st-check">
       <input
         type="checkbox"
+        class="p5-switch sm"
         checked={store.appPrefs.obsidian?.bidirectional_enabled ?? true}
         onchange={(e) => void updateObsidianPrefs({ bidirectional_enabled: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -1076,6 +1097,7 @@
     <label class="st-check">
       <input
         type="checkbox"
+        class="p5-switch sm"
         checked={store.appPrefs.obsidian?.auto_sync_enabled ?? false}
         onchange={(e) => void updateObsidianPrefs({ auto_sync_enabled: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -1084,6 +1106,7 @@
     <label class="st-check">
       <input
         type="checkbox"
+        class="p5-switch sm"
         checked={store.appPrefs.obsidian?.include_completed ?? false}
         onchange={(e) => void updateObsidianPrefs({ include_completed: (e.currentTarget as HTMLInputElement).checked })}
       />
@@ -1173,7 +1196,7 @@
     </div>
   </label>
   <label class="st-check">
-    <input type="checkbox" bind:checked={csvMergePreserveRich} />
+    <input type="checkbox" class="p5-switch sm" bind:checked={csvMergePreserveRich} />
     <span>{isEn() ? "Safe merge (skip existing items without overwriting colors, tags, and Pomodoro)" : "Безопасное слияние (пропускать уже существующие задачи, не затирая цвета, метки и Помодоро)"}</span>
   </label>
   <label class="field">
@@ -1230,7 +1253,7 @@
     {/if}
   </div>
   <label class="st-check">
-    <input type="checkbox" bind:checked={includeSecretsExport} />
+    <input type="checkbox" class="p5-switch sm" bind:checked={includeSecretsExport} />
     <span>{isEn() ? "Include secrets (Telegram Bot Token, VPS Sync Token, MCP Bearer Token) — makes file sensitive" : "Включить секреты (Telegram Bot Token, VPS Sync Token, MCP Bearer Token) — файл станет чувствительным"}</span>
   </label>
   <div class="btn-row">
@@ -1253,7 +1276,7 @@
       {/if}
       {#if importPreview.secrets_detected}
         <label class="st-check" style="color: var(--warn)">
-          <input type="checkbox" bind:checked={applySecretsImport} />
+          <input type="checkbox" class="p5-switch sm" bind:checked={applySecretsImport} />
           <span>{isEn() ? "Tokens/secrets detected in file. Overwrite current secrets (not recommended for untrusted files)?" : "В файле обнаружены токены/секреты. Применить их поверх текущих секретов (не рекомендуется для чужих файлов)?"}</span>
         </label>
       {/if}

@@ -33,10 +33,18 @@ use crate::SharedState;
 
 static TG_DEDUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
-fn format_duration_ru(secs: u32) -> String {
+fn format_duration_loc(secs: u32, is_en: bool) -> String {
     let mins = secs / 60;
     let rem = secs % 60;
-    if mins > 0 && rem == 0 {
+    if is_en {
+        if mins > 0 && rem == 0 {
+            format!("{mins} min")
+        } else if mins > 0 {
+            format!("{mins}m {rem}s")
+        } else {
+            format!("{secs} sec")
+        }
+    } else if mins > 0 && rem == 0 {
         format!("{mins} мин")
     } else if mins > 0 {
         format!("{mins}м {rem}с")
@@ -63,12 +71,13 @@ pub fn dispatch_telegram_transitions(
     if transitions.is_empty() {
         return;
     }
-    let (prefs, resolved) = {
+    let (prefs, is_en, resolved) = {
         let Ok(db) = state_db.lock() else { return };
         let prefs = db.get_telegram_prefs().unwrap_or_default();
         if !prefs.enabled || prefs.bot_token.trim().is_empty() || prefs.chat_id.trim().is_empty() {
             return;
         }
+        let is_en = db.get_app_prefs().map(|p| p.language == "en").unwrap_or(false);
         let mut items = Vec::new();
         for tr in transitions {
             let (mut title, mut list, mut due) = (
@@ -87,29 +96,52 @@ pub fn dispatch_telegram_transitions(
             }
             items.push((tr, title, list, due));
         }
-        (prefs, items)
+        (prefs, is_en, items)
     };
 
     let dedup = TG_DEDUP.get_or_init(|| Mutex::new(HashMap::new()));
     let now_inst = Instant::now();
     let time_str = Local::now().format("%H:%M").to_string();
+    let mut batch: Vec<(String, String)> = Vec::new();
 
     for (tr, title, list, due) in resolved {
         let (key, emoji, label) = match tr.signal {
-            FocusSignal::PomoStart => ("pomo_start", "🍅", "Фокус запущен"),
-            FocusSignal::PomoEnd => ("pomo_end", "✅", "Помодоро завершён"),
+            FocusSignal::PomoStart => (
+                "pomo_start",
+                "🍅",
+                if is_en { "Focus started" } else { "Фокус запущен" },
+            ),
+            FocusSignal::PomoEnd => (
+                "pomo_end",
+                "✅",
+                if is_en { "Pomodoro completed" } else { "Помодоро завершён" },
+            ),
             FocusSignal::BreakStart { is_long } => (
                 "break_start",
                 "☕",
                 if is_long {
-                    "Начался длинный перерыв"
+                    if is_en { "Long break started" } else { "Начался длинный перерыв" }
+                } else if is_en {
+                    "Break started"
                 } else {
                     "Начался перерыв"
                 },
             ),
-            FocusSignal::BreakEnd { .. } => ("break_end", "🔔", "Перерыв завершён"),
-            FocusSignal::PomoStop => ("pomo_stop", "🛑", "Фокус остановлен"),
-            FocusSignal::StopwatchEnd => ("stopwatch_end", "⏱", "Секундомер завершён"),
+            FocusSignal::BreakEnd { .. } => (
+                "break_end",
+                "🔔",
+                if is_en { "Break ended" } else { "Перерыв завершён" },
+            ),
+            FocusSignal::PomoStop => (
+                "pomo_stop",
+                "🛑",
+                if is_en { "Focus stopped" } else { "Фокус остановлен" },
+            ),
+            FocusSignal::StopwatchEnd => (
+                "stopwatch_end",
+                "⏱",
+                if is_en { "Stopwatch finished" } else { "Секундомер завершён" },
+            ),
         };
 
         let ctx = TelegramEventContext {
@@ -117,7 +149,7 @@ pub fn dispatch_telegram_transitions(
             emoji: emoji.into(),
             event_label: label.into(),
             task: title,
-            duration: format_duration_ru(tr.duration_secs),
+            duration: format_duration_loc(tr.duration_secs, is_en),
             time: time_str.clone(),
             list,
             due,
@@ -142,20 +174,53 @@ pub fn dispatch_telegram_transitions(
             map.insert(dedup_key, now_inst);
         }
         let html = render_telegram_message(&prefs, &ctx);
-        let prefs_clone = prefs.clone();
-        tauri::async_runtime::spawn(async move {
-            let res = send_telegram_message(&prefs_clone, &html).await;
-            if !res.ok {
-                if let Some(err) = res.error {
-                    diag::log_err("telegram.send", &err);
-                }
-            }
-        });
+        batch.push((ctx.event_key, html));
     }
+
+    if batch.is_empty() {
+        return;
+    }
+    let prefs_clone = prefs.clone();
+    // Send transition batch sequentially inside ONE task so PomoEnd always precedes BreakStart.
+    tauri::async_runtime::spawn(async move {
+        for (ev_key, html) in batch {
+            let started = Instant::now();
+            let res = send_telegram_message(&prefs_clone, &html).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            if res.ok {
+                diag::log_trace(
+                    "telegram",
+                    "sent",
+                    &ev_key,
+                    serde_json::json!({ "route": res.route, "elapsed_ms": elapsed_ms }),
+                );
+            } else if let Some(err) = res.error {
+                diag::log_err("telegram.send", &format!("{ev_key} ({}ms): {err}", elapsed_ms));
+            }
+        }
+    });
 }
 
-pub fn dispatch_telegram_reminder(state_db: Arc<Mutex<Database>>, item_uid: &str, title: &str) {
-    let (prefs, list, due, today_pomo) = {
+pub fn dispatch_telegram_reminder(
+    state_db: Arc<Mutex<Database>>,
+    item_uid: &str,
+    reminder_id: i64,
+    title: &str,
+) {
+    let dedup_key = format!("task_reminder:{item_uid}:{reminder_id}");
+    let dedup = TG_DEDUP.get_or_init(|| Mutex::new(HashMap::new()));
+    let now_inst = Instant::now();
+    if let Ok(mut map) = dedup.lock() {
+        map.retain(|_, ts| now_inst.duration_since(*ts).as_secs_f32() < 120.0);
+        if let Some(prev) = map.get(&dedup_key) {
+            if now_inst.duration_since(*prev).as_secs_f32() < 60.0 {
+                return;
+            }
+        }
+        map.insert(dedup_key, now_inst);
+    }
+
+    let (prefs, is_en, list, due, today_pomo) = {
         let Ok(db) = state_db.lock() else { return };
         let prefs = db.get_telegram_prefs().unwrap_or_default();
         if !prefs.enabled
@@ -165,6 +230,7 @@ pub fn dispatch_telegram_reminder(state_db: Arc<Mutex<Database>>, item_uid: &str
         {
             return;
         }
+        let is_en = db.get_app_prefs().map(|p| p.language == "en").unwrap_or(false);
         let (list, due) = db
             .get_item_detail(item_uid)
             .ok()
@@ -172,14 +238,14 @@ pub fn dispatch_telegram_reminder(state_db: Arc<Mutex<Database>>, item_uid: &str
             .map(|d| (d.list_name.unwrap_or_default(), format_due_ru(d.due_at.as_deref())))
             .unwrap_or_default();
         let (_, _, dp, _) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
-        (prefs, list, due, dp)
+        (prefs, is_en, list, due, dp)
     };
     let ctx = TelegramEventContext {
         event_key: "task_reminder".into(),
         emoji: "⏰".into(),
-        event_label: "Напоминание".into(),
+        event_label: if is_en { "Reminder" } else { "Напоминание" }.into(),
         task: title.to_string(),
-        duration: "сейчас".into(),
+        duration: if is_en { "now" } else { "сейчас" }.into(),
         time: Local::now().format("%H:%M").to_string(),
         list,
         due,
@@ -188,11 +254,18 @@ pub fn dispatch_telegram_reminder(state_db: Arc<Mutex<Database>>, item_uid: &str
     };
     let html = render_telegram_message(&prefs, &ctx);
     tauri::async_runtime::spawn(async move {
+        let started = Instant::now();
         let res = send_telegram_message(&prefs, &html).await;
-        if !res.ok {
-            if let Some(err) = res.error {
-                diag::log_err("telegram.reminder", &err);
-            }
+        let elapsed_ms = started.elapsed().as_millis();
+        if res.ok {
+            diag::log_trace(
+                "telegram",
+                "sent",
+                "task_reminder",
+                serde_json::json!({ "route": res.route, "elapsed_ms": elapsed_ms }),
+            );
+        } else if let Some(err) = res.error {
+            diag::log_err("telegram.reminder", &format!("({elapsed_ms}ms): {err}"));
         }
     });
 }
@@ -302,11 +375,18 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             diag::log_err("runtime.record_focus_session", &e);
                         }
                     }
+                    // Refresh snapshot after recording session so UI gets updated today_sessions/today_minutes.
+                    if let (Ok(focus), Ok(db)) = (state.focus.lock(), state.db.lock()) {
+                        if let Ok((tc, tm, dc, dm)) = db.get_focus_totals() {
+                            today_pomo = dc;
+                            snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
+                        }
+                    }
                 }
                 dispatch_telegram_transitions(
                     Arc::clone(&state.db),
                     evt.transitions.clone(),
-                    today_pomo + 1,
+                    today_pomo,
                 );
                 let (sounds_on, pomo_sound, break_sound, notif_prefs, lang) = state
                     .db
@@ -504,6 +584,7 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                                         dispatch_telegram_reminder(
                                             Arc::clone(&state.db),
                                             &d.item_uid,
+                                            d.id,
                                             &d.title,
                                         );
                                     }

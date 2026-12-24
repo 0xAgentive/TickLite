@@ -207,8 +207,9 @@
   .inline-meta-pop {
     position: fixed;
     z-index: 95;
-    width: 256px;
-    max-height: calc(100vh - 16px);
+    width: min(256px, calc(100vw - 16px));
+    max-height: calc(100dvh - 16px);
+    box-sizing: border-box;
     background: var(--bg-overlay);
     border-radius: 10px;
     padding: 8px;

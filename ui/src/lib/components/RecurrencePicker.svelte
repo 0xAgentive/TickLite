@@ -208,7 +208,9 @@
 
 <style>
   .rec-pop {
-    width: 286px;
+    width: min(286px, calc(100vw - 20px));
+    max-width: 100%;
+    box-sizing: border-box;
     padding: 8px;
     border-radius: 10px;
     background: var(--bg-overlay, #1a1822);

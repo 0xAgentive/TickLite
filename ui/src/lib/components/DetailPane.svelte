@@ -11,7 +11,7 @@
   import { extractUniqueLinks, openParsedTarget, splitTextWithLinks } from "../linkParser";
   import { renderMarkdownReadHtml, toggleCheckboxOnLine } from "../markdownRender";
   import { platform } from "../platform.svelte";
-  import { popoverScope } from "../popover.svelte";
+  import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
   import { store } from "../store.svelte";
@@ -101,12 +101,26 @@
   }
 
   function canGoBack(): boolean {
+    if (!standalone) return store.canNavBack;
     return navIndex > 0;
   }
   function canGoForward(): boolean {
+    if (!standalone) return store.canNavForward;
     return navIndex >= 0 && navIndex < navHistory.length - 1;
   }
+  function goBackTitle(): string {
+    if (!standalone) return store.navBackTitle;
+    return navHistory[navIndex - 1]?.title ?? "";
+  }
+  function goForwardTitle(): string {
+    if (!standalone) return store.navForwardTitle;
+    return navHistory[navIndex + 1]?.title ?? "";
+  }
   function goHistory(delta: -1 | 1) {
+    if (!standalone) {
+      void store.goNavHistory(delta);
+      return;
+    }
     const nextIdx = navIndex + delta;
     if (nextIdx < 0 || nextIdx >= navHistory.length) return;
     const entry = navHistory[nextIdx];
@@ -314,6 +328,14 @@
       );
       void api.windowControlAction("main", "focus");
     } else {
+      if (store.selectedDetail) {
+        store.pushNavSnapshot({
+          view: store.currentView,
+          uid: store.selectedDetail.uid,
+          mobileDetailOpen: store.mobileDetailOpen,
+          label: store.selectedDetail.title,
+        });
+      }
       store.activeTab = "tasks";
       if (platform.caps.is_mobile) store.mobileDetailOpen = false;
       void store.loadView({ kind: "list", uid: listUid });
@@ -333,6 +355,14 @@
       );
       void api.windowControlAction("main", "focus");
     } else {
+      if (store.selectedDetail) {
+        store.pushNavSnapshot({
+          view: store.currentView,
+          uid: store.selectedDetail.uid,
+          mobileDetailOpen: store.mobileDetailOpen,
+          label: store.selectedDetail.title,
+        });
+      }
       store.activeTab = "tasks";
       if (platform.caps.is_mobile) store.mobileDetailOpen = false;
       void store.loadView({ kind: "tag", uid });
@@ -962,8 +992,33 @@
 
   function addCustomReminder() {
     const val = Math.max(1, Math.min(999, Math.round(Number(customRemNum) || 10)));
-    const trig = customRemUnit === "D" ? `TRIGGER:-P${val}D` : `TRIGGER:-PT${val}${customRemUnit}`;
+    const token = customRemUnit === "D" ? `-P${val}D` : `-PT${val}${customRemUnit}`;
+    const trig = `TRIGGER:${token}`;
     addReminderTrigger(trig);
+    const std = new Set(
+      (store.appPrefs.defaults.reminder_presets ?? []).map((p) => p.replace(/^TRIGGER:/, "")),
+    );
+    if (!std.has(token)) {
+      const prev = store.appPrefs.defaults.recent_custom_reminders ?? [];
+      const nextRecent = [token, ...prev.filter((x) => x !== token)].slice(0, 3);
+      void store.saveAppPrefs({
+        defaults: {
+          ...store.appPrefs.defaults,
+          recent_custom_reminders: nextRecent,
+        },
+      });
+    }
+  }
+
+  function removeRecentCustomReminder(token: string) {
+    const prev = store.appPrefs.defaults.recent_custom_reminders ?? [];
+    const nextRecent = prev.filter((x) => x !== token);
+    void store.saveAppPrefs({
+      defaults: {
+        ...store.appPrefs.defaults,
+        recent_custom_reminders: nextRecent,
+      },
+    });
   }
 
   function hasUsefulNlp(p: ParsedQuickAdd | null): boolean {
@@ -2117,15 +2172,21 @@
           class="hdr-btn hdr-hist"
           disabled={!canGoBack()}
           onclick={() => goHistory(-1)}
-          title={canGoBack() ? `${isEn() ? "Back" : "Назад"}: ${navHistory[navIndex - 1]?.title}` : (isEn() ? "Back (Alt+←)" : "Назад (Alt+←)")}
-        >←</button>
+          aria-label={isEn() ? "Back" : "Назад"}
+          title={canGoBack() ? `${isEn() ? "Back" : "Назад"}: ${goBackTitle()}` : (isEn() ? "Back (Alt+←)" : "Назад (Alt+←)")}
+        >
+          <Icon name="arrow-left" size={14} strokeWidth={2.2} />
+        </button>
         <button
           type="button"
           class="hdr-btn hdr-hist"
           disabled={!canGoForward()}
           onclick={() => goHistory(1)}
-          title={canGoForward() ? `${isEn() ? "Forward" : "Вперёд"}: ${navHistory[navIndex + 1]?.title}` : (isEn() ? "Forward (Alt+→)" : "Вперёд (Alt+→)")}
-        >→</button>
+          aria-label={isEn() ? "Forward" : "Вперёд"}
+          title={canGoForward() ? `${isEn() ? "Forward" : "Вперёд"}: ${goForwardTitle()}` : (isEn() ? "Forward (Alt+→)" : "Вперёд (Alt+→)")}
+        >
+          <Icon name="arrow-right" size={14} strokeWidth={2.2} />
+        </button>
       </div>
 
       {#if det.kind !== "note"}
@@ -2175,7 +2236,8 @@
             <span class="truncate">{due.text}</span>
           </button>
           {#if duePillMenuOpen}
-            <div class="due-pill-pop dtp-pop-anchor" role="menu" onclick={(e) => e.stopPropagation()}>
+            <div class="mob-pop-scrim" role="presentation" onclick={() => (duePillMenuOpen = false)}></div>
+            <div class="due-pill-pop dtp-pop-anchor" use:viewportClamp role="menu" onclick={(e) => e.stopPropagation()}>
               <DateTimePicker
                 value={parseLocalDraftToIso(dueDraft, allDayDraft)}
                 allDay={allDayDraft}
@@ -2221,7 +2283,7 @@
             <Icon name="flag" size={17} color={pm.color} filled={pm.filled} />
           </button>
           {#if prioMenuOpen}
-            <div class="hdr-pop hairline-panel">
+            <div class="hdr-pop hairline-panel" use:viewportClamp>
               {#each ["high", "medium", "low", "none"] as pKey}
                 {@const m = prioMeta(pKey)}
                 <button
@@ -2550,7 +2612,8 @@
             <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
           </button>
           {#if recPickerOpen}
-            <div class="rec-pop-anchor">
+            <div class="mob-pop-scrim" role="presentation" onclick={() => (recPickerOpen = false)}></div>
+            <div class="rec-pop-anchor" use:viewportClamp>
               <RecurrencePicker
                 value={repeatDraft}
                 baseDate={dueDraft || det.due_at || null}
@@ -2623,7 +2686,8 @@
             <span>{startDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(startDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Start" : "Начало")}</span>
           </button>
           {#if activeDatePop === "start"}
-            <div class="dtp-pop-anchor">
+            <div class="mob-pop-scrim" role="presentation" onclick={() => (activeDatePop = null)}></div>
+            <div class="dtp-pop-anchor" use:viewportClamp>
               <DateTimePicker
                 value={parseLocalDraftToIso(startDraft, allDayDraft)}
                 allDay={allDayDraft}
@@ -2652,7 +2716,8 @@
             <span>{dueDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(dueDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Due" : "Срок")}</span>
           </button>
           {#if activeDatePop === "due"}
-            <div class="dtp-pop-anchor">
+            <div class="mob-pop-scrim" role="presentation" onclick={() => (activeDatePop = null)}></div>
+            <div class="dtp-pop-anchor" use:viewportClamp>
               <DateTimePicker
                 value={parseLocalDraftToIso(dueDraft, allDayDraft)}
                 allDay={allDayDraft}
@@ -2700,7 +2765,8 @@
           <Icon name="bell" size={12} /> +
         </button>
         {#if remPickerOpen}
-          <div class="rem-pop hairline-panel" onclick={(e) => e.stopPropagation()}>
+          <div class="mob-pop-scrim" role="presentation" onclick={() => (remPickerOpen = false)}></div>
+          <div class="rem-pop hairline-panel" use:viewportClamp onclick={(e) => e.stopPropagation()}>
             {#each store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"] as preset}
               {@const trig = preset.startsWith("TRIGGER:") ? preset : `TRIGGER:${preset}`}
               {@const past = isReminderInPast(trig)}
@@ -2715,6 +2781,32 @@
                 {#if past}<span class="past-tag">{isEn() ? "past" : "прошло"}</span>{/if}
               </button>
             {/each}
+            {#if (store.appPrefs.defaults.recent_custom_reminders?.length ?? 0) > 0}
+              <div class="rem-recent-sep">{isEn() ? "Recent custom" : "Недавние"}</div>
+              {#each store.appPrefs.defaults.recent_custom_reminders ?? [] as tok (tok)}
+                {@const trig = tok.startsWith("TRIGGER:") ? tok : `TRIGGER:${tok}`}
+                {@const past = isReminderInPast(trig)}
+                <div class="rem-recent-row">
+                  <button
+                    type="button"
+                    class="rem-recent-btn"
+                    class:past-rem={past}
+                    disabled={past}
+                    onclick={() => addReminderTrigger(trig)}
+                  >
+                    <span>{formatReminderLabel(trig)}</span>
+                    {#if past}<span class="past-tag">{isEn() ? "past" : "прошло"}</span>{/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="rem-recent-x"
+                    onclick={() => removeRecentCustomReminder(tok)}
+                    aria-label={isEn() ? "Remove saved offset" : "Удалить сохранённый интервал"}
+                    title={isEn() ? "Forget" : "Убрать"}
+                  >×</button>
+                </div>
+              {/each}
+            {/if}
             <div class="rem-custom-row">
               <span>{isEn() ? "−" : "За"}</span>
               <input type="number" min="1" max="999" bind:value={customRemNum} />
@@ -3869,11 +3961,12 @@
     top: 26px;
     left: 0;
     z-index: 45;
-    padding: 4px;
-    border-radius: 8px;
+    padding: 6px;
+    border-radius: 10px;
     display: flex;
     flex-direction: column;
-    min-width: 140px;
+    min-width: 204px;
+    box-sizing: border-box;
   }
   .rem-pop button {
     display: flex;
@@ -4861,9 +4954,10 @@
   .rem-custom-row {
     display: flex;
     align-items: center;
-    gap: 4px;
+    justify-content: space-between;
+    gap: 6px;
     margin-top: 4px;
-    padding-top: 5px;
+    padding: 6px 4px 2px;
     border-top: 1px solid var(--border-subtle);
     font-size: 11.5px;
     color: var(--ink-secondary);
@@ -5383,19 +5477,90 @@
     gap: 2px;
     flex-shrink: 0;
   }
+  .rem-recent-sep {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-muted);
+    padding: 5px 8px 2px;
+    margin-top: 2px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .rem-recent-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .rem-recent-btn {
+    flex: 1;
+    min-width: 0;
+  }
+  .rem-recent-x {
+    width: 22px;
+    height: 22px;
+    padding: 0 !important;
+    justify-content: center !important;
+    color: var(--ink-muted);
+    border-radius: 5px;
+    flex-shrink: 0;
+  }
+  .rem-recent-x:hover {
+    color: var(--danger);
+    background: rgba(255, 77, 109, 0.12);
+  }
+  .mob-pop-scrim {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .mob-pop-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 8, 0.56);
+    z-index: 155;
+  }
+  @media (max-width: 640px) {
+    .mob-pop-scrim {
+      display: block;
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 4, 8, 0.56);
+      z-index: 155;
+    }
+  }
   .hdr-hist-grp {
     display: inline-flex;
     align-items: center;
-    gap: 1px;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    flex-shrink: 0;
   }
   .hdr-hist {
-    width: 24px;
-    font-size: 13px;
-    font-weight: 600;
+    width: 26px;
+    height: 24px;
+    min-width: 26px;
+    border-radius: 6px;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    color: var(--ink-primary);
+    background: transparent;
+  }
+  .hdr-hist:hover:not(:disabled) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .hdr-hist:disabled {
-    opacity: 0.3;
+    opacity: 0.35;
     cursor: default;
+  }
+  :global(html.is-mobile-ui) .hdr-hist {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
   }
   .meta-schedule-unified {
     padding: 2px 0 4px;

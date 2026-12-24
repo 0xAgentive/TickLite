@@ -2301,6 +2301,34 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_explorer_path(raw: &std::path::Path) -> Result<String, String> {
+    let s = raw.to_string_lossy();
+    let mut norm = s.replace('/', "\\");
+    if let Some(stripped) = norm.strip_prefix(r"\\?\UNC\") {
+        norm = format!(r"\\{stripped}");
+    } else if let Some(stripped) = norm.strip_prefix(r"\\?\") {
+        norm = stripped.to_string();
+    }
+    let trimmed = norm.trim_end().to_string();
+    if trimmed.is_empty() {
+        return Err("Пустой локальный путь".into());
+    }
+    if trimmed.chars().any(|c| c == '"' || c.is_control()) {
+        return Err("Недопустимые символы в пути".into());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_explorer_raw_arg(norm_path: &str, is_file: bool) -> String {
+    if is_file {
+        format!("/select,\"{norm_path}\"")
+    } else {
+        format!("\"{norm_path}\"")
+    }
+}
+
 #[tauri::command]
 fn open_local_path(raw_path: String) -> Result<String, String> {
     let cleaned = raw_path
@@ -2317,14 +2345,14 @@ fn open_local_path(raw_path: String) -> Result<String, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("explorer.exe");
-        if p.is_file() {
-            cmd.arg(format!("/select,{}", p.display()));
-        } else {
-            cmd.arg(&p);
-        }
-        cmd.spawn().map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
-        return Ok(p.display().to_string());
+        use std::os::windows::process::CommandExt;
+        let norm = normalize_windows_explorer_path(&p)?;
+        let raw_arg = format_windows_explorer_raw_arg(&norm, p.is_file());
+        std::process::Command::new("explorer.exe")
+            .raw_arg(&raw_arg)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        return Ok(norm);
     }
     #[cfg(all(desktop, not(target_os = "windows")))]
     {
@@ -3455,6 +3483,28 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
     }
 
     if report.applied_ops > 0 {
+        // Reload synced focus_config into the live FocusStateMachine (strict lock order: focus -> db).
+        let updated_snap = if let (Ok(mut focus), Ok(db)) = (state.focus.lock(), state.db.lock()) {
+            if let Ok(cfg) = db.load_focus_config() {
+                focus.config = cfg.clone();
+                if focus.phase == ticklite_core::FocusPhase::Idle {
+                    focus.target_secs = if focus.mode == ticklite_core::FocusMode::Pomodoro {
+                        cfg.pomo_minutes.max(1) * 60
+                    } else {
+                        0
+                    };
+                }
+                let (tc, tm, dc, dm) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
+                Some(focus.snapshot(tc, tm, dc, dm))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = updated_snap {
+            let _ = app.emit("pomo:tick", &snap);
+        }
         emit_items_changed(&app, "sync_pull");
     }
     Ok(report)
@@ -4967,4 +5017,27 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{format_windows_explorer_raw_arg, normalize_windows_explorer_path};
+    use std::path::Path;
+
+    #[test]
+    fn windows_explorer_raw_arg_handles_spaces_cyrillic_and_prefix() {
+        let p = Path::new(r"\\?\G:/Мои файлы/Notes Vault/1-Projects/Demo Work/Docs/Summary.md");
+        let norm = normalize_windows_explorer_path(p).unwrap();
+        assert_eq!(norm, r"G:\Мои файлы\Notes Vault\1-Projects\Demo Work\Docs\Summary.md");
+        assert_eq!(
+            format_windows_explorer_raw_arg(&norm, true),
+            r#"/select,"G:\Мои файлы\Notes Vault\1-Projects\Demo Work\Docs\Summary.md""#
+        );
+        let dir_norm = normalize_windows_explorer_path(Path::new(r"G:\Мои файлы\Demo Work, 2026")).unwrap();
+        assert_eq!(
+            format_windows_explorer_raw_arg(&dir_norm, false),
+            r#""G:\Мои файлы\Demo Work, 2026""#
+        );
+        assert!(normalize_windows_explorer_path(Path::new("C:\\bad\"path")).is_err());
+    }
 }

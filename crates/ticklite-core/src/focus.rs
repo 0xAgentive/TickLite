@@ -197,7 +197,7 @@ impl FocusStateMachine {
         self.running = false;
         self.elapsed_secs = 0;
         self.target_secs = if mode == FocusMode::Pomodoro {
-            self.config.pomo_minutes * 60
+            self.config.pomo_minutes.max(1) * 60
         } else {
             0
         };
@@ -291,7 +291,7 @@ impl FocusStateMachine {
             self.mode = FocusMode::Pomodoro;
             self.phase = FocusPhase::Focus;
             self.elapsed_secs = 0;
-            self.target_secs = self.config.pomo_minutes * 60;
+            self.target_secs = self.config.pomo_minutes.max(1) * 60;
             transitions.push(FocusTransition {
                 signal: FocusSignal::PomoStart,
                 item_uid: self.linked_item_uid.clone(),
@@ -392,7 +392,7 @@ impl FocusStateMachine {
         self.running = false;
         self.phase = FocusPhase::Idle;
         self.elapsed_secs = 0;
-        self.target_secs = self.config.pomo_minutes * 60;
+        self.target_secs = self.config.pomo_minutes.max(1) * 60;
         transitions
     }
 
@@ -405,7 +405,7 @@ impl FocusStateMachine {
         self.mode = FocusMode::Pomodoro;
         self.phase = FocusPhase::Focus;
         self.elapsed_secs = 0;
-        self.target_secs = self.config.pomo_minutes * 60;
+        self.target_secs = self.config.pomo_minutes.max(1) * 60;
         self.running = true;
         vec![
             FocusTransition {
@@ -498,9 +498,9 @@ impl FocusStateMachine {
                 };
                 self.elapsed_secs = 0;
                 self.target_secs = if is_long {
-                    self.config.long_break_minutes * 60
+                    self.config.long_break_minutes.max(1) * 60
                 } else {
-                    self.config.short_break_minutes * 60
+                    self.config.short_break_minutes.max(1) * 60
                 };
                 self.running = self.config.auto_break;
                 let mut transitions = vec![FocusTransition {
@@ -531,7 +531,7 @@ impl FocusStateMachine {
                 let was_long = finished == FocusPhase::LongBreak;
                 self.phase = FocusPhase::Focus;
                 self.elapsed_secs = 0;
-                self.target_secs = self.config.pomo_minutes * 60;
+                self.target_secs = self.config.pomo_minutes.max(1) * 60;
                 self.running = self.config.auto_pomo;
                 let mut transitions = vec![FocusTransition {
                     signal: FocusSignal::BreakEnd { is_long: was_long },
@@ -662,43 +662,76 @@ impl FocusStateMachine {
         }
 
         // Phase expired while the app was closed/killed within the 4h grace window.
+        let overflow = total_elapsed.saturating_sub(target as u64);
         match state.phase {
             FocusPhase::Focus => {
                 self.completed_in_cycle = self.completed_in_cycle.saturating_add(1);
                 let is_long = self.config.long_break_interval > 0
                     && self.completed_in_cycle % self.config.long_break_interval == 0;
-                self.phase = if is_long {
-                    FocusPhase::LongBreak
+                let break_target = if is_long {
+                    self.config.long_break_minutes.max(1) * 60
                 } else {
-                    FocusPhase::ShortBreak
+                    self.config.short_break_minutes.max(1) * 60
                 };
-                self.elapsed_secs = 0;
-                self.target_secs = if is_long {
-                    self.config.long_break_minutes * 60
+                let mut transitions = vec![FocusTransition {
+                    signal: FocusSignal::PomoEnd,
+                    item_uid: self.linked_item_uid.clone(),
+                    item_title: self.linked_item_title.clone(),
+                    duration_secs: target,
+                    completed_in_cycle: self.completed_in_cycle,
+                }];
+                if self.config.auto_break && overflow < break_target as u64 {
+                    self.phase = if is_long {
+                        FocusPhase::LongBreak
+                    } else {
+                        FocusPhase::ShortBreak
+                    };
+                    self.elapsed_secs = overflow as u32;
+                    self.target_secs = break_target;
+                    self.running = true;
+                    transitions.push(FocusTransition {
+                        signal: FocusSignal::BreakStart { is_long },
+                        item_uid: self.linked_item_uid.clone(),
+                        item_title: self.linked_item_title.clone(),
+                        duration_secs: break_target,
+                        completed_in_cycle: self.completed_in_cycle,
+                    });
+                } else if self.config.auto_break {
+                    // Break also fully elapsed while closed; land cleanly on Focus idle without silent loops.
+                    self.phase = FocusPhase::Focus;
+                    self.elapsed_secs = 0;
+                    self.target_secs = self.config.pomo_minutes.max(1) * 60;
+                    self.running = false;
                 } else {
-                    self.config.short_break_minutes * 60
-                };
-                self.running = false;
+                    self.phase = if is_long {
+                        FocusPhase::LongBreak
+                    } else {
+                        FocusPhase::ShortBreak
+                    };
+                    self.elapsed_secs = 0;
+                    self.target_secs = break_target;
+                    self.running = false;
+                }
                 let evt = FocusCompletionEvent {
                     item_uid: self.linked_item_uid.clone(),
                     mode: FocusMode::Pomodoro,
                     duration_secs: target,
                     phase_finished: FocusPhase::Focus,
-                    transitions: vec![FocusTransition {
-                        signal: FocusSignal::PomoEnd,
-                        item_uid: self.linked_item_uid.clone(),
-                        item_title: self.linked_item_title.clone(),
-                        duration_secs: target,
-                        completed_in_cycle: self.completed_in_cycle,
-                    }],
+                    transitions,
                 };
                 Some(evt)
             }
             FocusPhase::ShortBreak | FocusPhase::LongBreak => {
+                let pomo_target = self.config.pomo_minutes.max(1) * 60;
                 self.phase = FocusPhase::Focus;
-                self.elapsed_secs = 0;
-                self.target_secs = self.config.pomo_minutes * 60;
-                self.running = false;
+                self.target_secs = pomo_target;
+                if self.config.auto_pomo && overflow < pomo_target as u64 {
+                    self.elapsed_secs = overflow as u32;
+                    self.running = true;
+                } else {
+                    self.elapsed_secs = 0;
+                    self.running = false;
+                }
                 None
             }
             FocusPhase::Idle | FocusPhase::Stopwatch => None,
@@ -1077,6 +1110,86 @@ mod tests {
             assert_eq!(tr[0].signal, FocusSignal::BreakEnd { is_long: false });
             assert_eq!(tr[1].signal, FocusSignal::PomoStart);
         }
+    }
+
+    #[test]
+    fn auto_break_tick_and_restore_runtime_state() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 1;
+        cfg.short_break_minutes = 5;
+        cfg.long_break_minutes = 15;
+        cfg.long_break_interval = 4;
+        cfg.auto_break = true;
+        cfg.auto_pomo = true;
+
+        // Tick path: auto_break starts ShortBreak running and counts down
+        let mut sm = FocusStateMachine::new(cfg.clone());
+        sm.start_focus(Some("t1".into()), Some("Focus".into()));
+        for _ in 0..59 {
+            assert!(sm.tick_one_sec().is_none());
+        }
+        let evt = sm.tick_one_sec().expect("focus completes");
+        assert_eq!(evt.phase_finished, FocusPhase::Focus);
+        assert_eq!(sm.phase, FocusPhase::ShortBreak);
+        assert!(sm.running, "auto_break=true must keep running into break");
+        assert_eq!(sm.remaining_secs_for_test(), 300);
+        assert!(sm.tick_one_sec().is_none());
+        assert_eq!(sm.remaining_secs_for_test(), 299);
+
+        // Restore partial overflow into break
+        let mut sm2 = FocusStateMachine::new(cfg.clone());
+        sm2.start_focus(Some("t2".into()), Some("Task 2".into()));
+        sm2.elapsed_secs = 50;
+        let saved = sm2.export_runtime_state(1000);
+        let mut sm2_r = FocusStateMachine::new(cfg.clone());
+        let re = sm2_r.restore_runtime_state(saved, 1040).expect("expired focus");
+        assert_eq!(sm2_r.phase, FocusPhase::ShortBreak);
+        assert!(sm2_r.running);
+        assert_eq!(sm2_r.elapsed_secs, 30);
+        assert_eq!(re.transitions.len(), 2);
+        assert_eq!(re.transitions[1].signal, FocusSignal::BreakStart { is_long: false });
+
+        // Restore full overflow past break lands on Focus idle
+        let mut sm3 = FocusStateMachine::new(cfg.clone());
+        sm3.start_focus(Some("t3".into()), None);
+        sm3.elapsed_secs = 50;
+        let saved3 = sm3.export_runtime_state(1000);
+        let mut sm3_r = FocusStateMachine::new(cfg.clone());
+        let _ = sm3_r.restore_runtime_state(saved3, 1000 + 600);
+        assert_eq!(sm3_r.phase, FocusPhase::Focus);
+        assert!(!sm3_r.running);
+        assert_eq!(sm3_r.elapsed_secs, 0);
+
+        // Restore expired break with auto_pomo=true resumes Focus
+        let mut smb = FocusStateMachine::new(cfg.clone());
+        smb.phase = FocusPhase::ShortBreak;
+        smb.target_secs = 300;
+        smb.elapsed_secs = 290;
+        smb.running = true;
+        let savedb = smb.export_runtime_state(2000);
+        let mut smb_r = FocusStateMachine::new(cfg);
+        assert!(smb_r.restore_runtime_state(savedb, 2025).is_none());
+        assert_eq!(smb_r.phase, FocusPhase::Focus);
+        assert!(smb_r.running);
+        assert_eq!(smb_r.elapsed_secs, 15);
+    }
+
+    #[test]
+    fn zero_minute_config_is_clamped_to_one_minute() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 0;
+        cfg.short_break_minutes = 0;
+        cfg.long_break_minutes = 0;
+        cfg.auto_break = true;
+        let mut sm = FocusStateMachine::new(cfg);
+        sm.start_focus(None, None);
+        assert_eq!(sm.target_secs, 60);
+        for _ in 0..60 {
+            sm.tick_one_sec();
+        }
+        assert_eq!(sm.phase, FocusPhase::ShortBreak);
+        assert_eq!(sm.target_secs, 60);
+        assert!(sm.running);
     }
 }
 

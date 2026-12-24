@@ -78,17 +78,6 @@
       <span class="p5-swatch active-dot" style="background:var(--accent);box-shadow:var(--accent-glow-sm);"></span>
       <span class="p5-swatch" style="background:var(--ink-primary);"></span>
     </div>
-    <div class="p5-desc">
-      {#if store.appPrefs.theme === "plum"}
-        {isEn()
-          ? "Warm dark plum #1B191C canvas, soft #E5E5EA ink, and lavender #9B7ED9 accent."
-          : "Тёплый сливово-графитовый фон #1B191C, текст #E5E5EA и мягкий лавандовый акцент #9B7ED9."}
-      {:else}
-        {isEn()
-          ? "OLED #070708 canvas, pure #FFFFFF text, and #8A04ED neon violet accent."
-          : "Глубокий чёрный #070708, текст #FFFFFF и акцент #8A04ED."}
-      {/if}
-    </div>
   </div>
 
   <div class="p5-card">

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { store } from "../store.svelte";
   import { isEn } from "../i18n.svelte";
-  import { popoverScope } from "../popover.svelte";
+  import { popoverScope, viewportClamp } from "../popover.svelte";
   import type { ViewPrefsDto } from "../api";
   import Icon from "./Icon.svelte";
 
@@ -73,10 +73,12 @@
 </script>
 
 {#if open}
+  <div class="mob-menu-scrim" role="presentation" onclick={onClose}></div>
   <div
     class="menu-pop hairline-panel"
     role="menu"
     use:popoverScope={{ id: "view-sort-menu", open, close: onClose }}
+    use:viewportClamp
   >
     <div class="pop-section">
       <div class="pop-title">
@@ -163,11 +165,23 @@
 {/if}
 
 <style>
+  .mob-menu-scrim {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .mob-menu-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 44;
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(2px);
+  }
   .menu-pop {
     position: absolute;
     top: 38px;
     right: 42px;
-    width: 268px;
+    width: min(268px, calc(100vw - 16px));
+    box-sizing: border-box;
     border-radius: 10px;
     padding: 8px;
     z-index: 45;

@@ -37,10 +37,34 @@
     playNotificationRingtone(kind, vol, `toast:${payload.id}`);
   }
 
+  const TOAST_TTL_MS = 90_000;
+
+  function isFreshToast(payload: ToastOverlayPayload): boolean {
+    if (!payload?.created_at) return true;
+    const ms = Date.parse(payload.created_at);
+    if (Number.isNaN(ms)) return true;
+    return Date.now() - ms <= TOAST_TTL_MS;
+  }
+
+  function collapsePomoToasts(list: ToastOverlayPayload[]): ToastOverlayPayload[] {
+    let lastPomoIdx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].kind.startsWith("pomo")) {
+        lastPomoIdx = i;
+        break;
+      }
+    }
+    if (lastPomoIdx === -1) return list;
+    return list.filter((t, i) => !t.kind.startsWith("pomo") || i === lastPomoIdx);
+  }
+
   function pushToast(payload: ToastOverlayPayload) {
-    if (!payload) return;
+    if (!payload || !isFreshToast(payload)) return;
     if (toasts.some((t) => t.id === payload.id)) return;
-    toasts = [...toasts, payload].slice(-4);
+    const base = payload.kind.startsWith("pomo")
+      ? toasts.filter((t) => !t.kind.startsWith("pomo"))
+      : toasts.filter(isFreshToast);
+    toasts = [...base, payload].slice(-4);
     playToastSound(payload);
     scheduleAutoHide();
   }
@@ -209,10 +233,14 @@
     try {
       const pending = await api.takePendingToasts();
       if (Array.isArray(pending) && pending.length > 0) {
-        const recent = pending.slice(-4);
-        toasts = recent;
-        playToastSound(recent[recent.length - 1]);
-        scheduleAutoHide();
+        const fresh = collapsePomoToasts(pending.filter(isFreshToast)).slice(-4);
+        if (fresh.length > 0) {
+          toasts = fresh;
+          playToastSound(fresh[fresh.length - 1]);
+          scheduleAutoHide();
+        } else {
+          await api.hideToastOverlay();
+        }
       }
     } catch {
       // ignore initial pull failures
@@ -332,7 +360,7 @@
         <button class="t-btn" disabled={busy} onclick={() => void handleOpen()}>{isEn() ? "Focus" : "Фокус"}</button>
         <button class="t-btn" disabled={busy} onclick={() => void dismissCurrent()}>{isEn() ? "OK" : "Ок"}</button>
       {:else if current.kind === "pomo_break_done"}
-        <button class="t-btn primary" disabled={busy} onclick={() => void handlePomoAction("toggle_pause")}>
+        <button class="t-btn primary" disabled={busy} onclick={() => void handlePomoAction("start_focus")}>
           <Icon name="play" size={12} />
           <span>{isEn() ? "Start focus" : "Начать фокус"}</span>
         </button>
