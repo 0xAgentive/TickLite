@@ -18,6 +18,8 @@
   import EditorToolbar from "./EditorToolbar.svelte";
   import InlineMetaPicker from "./InlineMetaPicker.svelte";
   import RecurrencePicker from "./RecurrencePicker.svelte";
+  import DateTimePicker from "./DateTimePicker.svelte";
+  import { triggerHaptic } from "../haptics";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -76,6 +78,47 @@
     titleInputEl.style.height = `${Math.max(28, titleInputEl.scrollHeight)}px`;
   }
 
+  // BL-111 Browser-style Back / Forward navigation history per window
+  let navHistory = $state<Array<{ uid: string; title: string }>>([]);
+  let navIndex = $state(-1);
+  let navIgnorePush = false;
+
+  function recordHistoryEntry(uid: string, title: string) {
+    if (!uid) return;
+    if (navIgnorePush) {
+      navIgnorePush = false;
+      return;
+    }
+    if (navIndex >= 0 && navHistory[navIndex]?.uid === uid) {
+      if (navHistory[navIndex].title !== title && title) {
+        navHistory = navHistory.map((e, i) => (i === navIndex ? { uid, title } : e));
+      }
+      return;
+    }
+    const next = [...navHistory.slice(0, navIndex + 1), { uid, title }];
+    navHistory = next.slice(-30);
+    navIndex = navHistory.length - 1;
+  }
+
+  function canGoBack(): boolean {
+    return navIndex > 0;
+  }
+  function canGoForward(): boolean {
+    return navIndex >= 0 && navIndex < navHistory.length - 1;
+  }
+  function goHistory(delta: -1 | 1) {
+    const nextIdx = navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= navHistory.length) return;
+    const entry = navHistory[nextIdx];
+    navIndex = nextIdx;
+    navIgnorePush = true;
+    if (onNavigateItem) {
+      onNavigateItem(entry.uid);
+    } else {
+      void store.selectItem(entry.uid);
+    }
+  }
+
   function navigateToItem(uid: string) {
     if (onNavigateItem) {
       onNavigateItem(uid);
@@ -83,6 +126,97 @@
     }
     void store.selectItem(uid);
   }
+
+  // BL-102 Persisted collapsible states for Subtasks & Checklist
+  let subtasksCollapsed = $state(
+    typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_subtasks_collapsed") === "1" : false,
+  );
+  let checklistCollapsed = $state(
+    typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_checklist_collapsed") === "1" : false,
+  );
+  function toggleSubtasksCollapsed() {
+    subtasksCollapsed = !subtasksCollapsed;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ticklite_subtasks_collapsed", subtasksCollapsed ? "1" : "0");
+    }
+  }
+  function toggleChecklistCollapsed() {
+    checklistCollapsed = !checklistCollapsed;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ticklite_checklist_collapsed", checklistCollapsed ? "1" : "0");
+    }
+  }
+
+  // BL-114 File-type badge classifier
+  function attachmentBadge(fileType: string, fileName: string | null): { label: string; color: string } {
+    const name = (fileName ?? "").toLowerCase();
+    const ext = name.includes(".") ? name.split(".").pop() ?? "" : "";
+    const ft = fileType.toLowerCase();
+    if (ext === "pdf" || ft.includes("pdf")) return { label: "PDF", color: "#ef4444" };
+    if (["doc", "docx", "rtf", "odt"].includes(ext) || ft.includes("word")) return { label: "DOC", color: "#3b82f6" };
+    if (["md", "txt", "log"].includes(ext)) return { label: ext.toUpperCase() || "TXT", color: "#14b8a6" };
+    if (["zip", "rar", "7z", "tar", "gz"].includes(ext) || ft.includes("zip")) return { label: "ZIP", color: "#f59e0b" };
+    if (["xls", "xlsx", "csv"].includes(ext) || ft.includes("sheet")) return { label: "XLS", color: "#22c55e" };
+    if (["ppt", "pptx"].includes(ext)) return { label: "PPT", color: "#f97316" };
+    if (["json", "js", "ts", "py", "rs", "toml", "yaml", "yml", "xml", "html", "css"].includes(ext)) return { label: "CODE", color: "#a855f7" };
+    if (["mp3", "wav", "ogg", "m4a", "flac"].includes(ext) || ft.startsWith("audio/")) return { label: "AUD", color: "#ec4899" };
+    if (["mp4", "mkv", "mov", "webm"].includes(ext) || ft.startsWith("video/")) return { label: "VID", color: "#6366f1" };
+    return { label: (ext || "FILE").slice(0, 4).toUpperCase(), color: "#64748b" };
+  }
+
+  // BL-110 Copy raw link target helper
+  async function copyLinkTarget(target: string, e?: MouseEvent) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    try {
+      await navigator.clipboard?.writeText(target);
+      store.showToast(isEn() ? "Link copied" : "Ссылка скопирована");
+    } catch (err) {
+      store.showToast(isEn() ? `Copy failed: ${err}` : `Ошибка копирования: ${err}`);
+    }
+  }
+
+  // BL-105 Mobile checklist long-press drag reorder
+  let touchDragChkId = $state<string | null>(null);
+  let touchDragTimer: ReturnType<typeof setTimeout> | undefined;
+  let touchStartY = 0;
+  function onChkTouchStart(e: TouchEvent, chkId: string) {
+    if (!platform.caps.is_mobile || editingChkId === chkId || e.touches.length !== 1) return;
+    touchStartY = e.touches[0].clientY;
+    clearTimeout(touchDragTimer);
+    touchDragTimer = setTimeout(() => {
+      touchDragChkId = chkId;
+      triggerHaptic("drag");
+    }, 340);
+  }
+  function onChkTouchMove(e: TouchEvent) {
+    if (!platform.caps.is_mobile || e.touches.length !== 1) return;
+    if (!touchDragChkId) {
+      if (Math.abs(e.touches[0].clientY - touchStartY) > 8) {
+        clearTimeout(touchDragTimer);
+      }
+      return;
+    }
+    e.preventDefault();
+    const el = document.elementFromPoint(e.touches[0].clientX, e.touches[0].clientY) as HTMLElement | null;
+    const row = el?.closest("[data-chk-id]") as HTMLElement | null;
+    const overId = row?.getAttribute("data-chk-id");
+    if (overId && overId !== touchDragChkId) {
+      dragOverChkId = overId;
+    }
+  }
+  function onChkTouchEnd(itemUid: string) {
+    clearTimeout(touchDragTimer);
+    if (touchDragChkId && dragOverChkId && touchDragChkId !== dragOverChkId) {
+      dragChkId = touchDragChkId;
+      void dropChecklistItem(itemUid, dragOverChkId);
+    }
+    touchDragChkId = null;
+    dragOverChkId = null;
+  }
+
+  // BL-124 Inline DateTimePicker popovers in DetailPane
+  let activeDatePop = $state<"start" | "due" | null>(null);
   let view: EditorView | undefined = $state();
   let titleDraft = $state("");
   let contentDraft = $state("");
@@ -1041,6 +1175,7 @@
       lastLoadedUid = det.uid;
       lastLoadedUpdatedAt = nextUpd;
       lastBaseDetail = det;
+      recordHistoryEntry(det.uid, det.title);
 
       if (uidChanged || (!dirtyFields.has("title") && document.activeElement !== titleInputEl)) {
         titleDraft = det.title;
@@ -1552,6 +1687,10 @@
 <svelte:window
   onpointermove={onWindowPointerMove}
   onpointerup={onWindowPointerUp}
+  onmouseup={(e) => {
+    if (e.button === 3 && canGoBack()) { e.preventDefault(); goHistory(-1); }
+    else if (e.button === 4 && canGoForward()) { e.preventDefault(); goHistory(1); }
+  }}
   onkeydown={(e) => {
     if (e.key === "Escape" && lightboxAtt) {
       e.preventDefault();
@@ -1568,10 +1707,22 @@
       return;
     }
     if (e.altKey && e.key === "ArrowLeft") {
+      if (canGoBack()) {
+        e.preventDefault();
+        goHistory(-1);
+        return;
+      }
       const pUid = immediateParentUid();
       if (pUid) {
         e.preventDefault();
         navigateToItem(pUid);
+        return;
+      }
+    }
+    if (e.altKey && e.key === "ArrowRight") {
+      if (canGoForward()) {
+        e.preventDefault();
+        goHistory(1);
         return;
       }
     }
@@ -1866,6 +2017,23 @@
         </button>
       {/if}
 
+      <div class="hdr-hist-grp" role="group" aria-label={isEn() ? "Task navigation history" : "История переходов"}>
+        <button
+          type="button"
+          class="hdr-btn hdr-hist"
+          disabled={!canGoBack()}
+          onclick={() => goHistory(-1)}
+          title={canGoBack() ? `${isEn() ? "Back" : "Назад"}: ${navHistory[navIndex - 1]?.title}` : (isEn() ? "Back (Alt+←)" : "Назад (Alt+←)")}
+        >←</button>
+        <button
+          type="button"
+          class="hdr-btn hdr-hist"
+          disabled={!canGoForward()}
+          onclick={() => goHistory(1)}
+          title={canGoForward() ? `${isEn() ? "Forward" : "Вперёд"}: ${navHistory[navIndex + 1]?.title}` : (isEn() ? "Forward (Alt+→)" : "Вперёд (Alt+→)")}
+        >→</button>
+      </div>
+
       {#if det.kind !== "note"}
         <button
           type="button"
@@ -1879,7 +2047,9 @@
           title={det.status === "completed" ? (isEn() ? "Reopen task" : "Вернуть в открытые") : (isEn() ? "Complete task (Ctrl+M)" : "Завершить задачу (Ctrl+M)")}
         >
           {#if det.status === "completed"}
-            <Icon name="check" size={11} strokeWidth={2.5} color="var(--accent-text)" />
+            <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.2 8.4L6.4 11.6L12.8 4.8" />
+            </svg>
           {:else if det.status === "cancelled"}
             <Icon name="ban" size={11} />
           {/if}
@@ -1911,20 +2081,29 @@
             <span class="truncate">{due.text}</span>
           </button>
           {#if duePillMenuOpen}
-            <div class="due-pill-pop hairline-panel" role="menu" onclick={(e) => e.stopPropagation()}>
-              <button type="button" onclick={() => void applyDuePillPreset(0)}>{isEn() ? "Today" : "Сегодня"}</button>
-              <button type="button" onclick={() => void applyDuePillPreset(1)}>{isEn() ? "Tomorrow" : "Завтра"}</button>
-              <button type="button" onclick={() => void applyDuePillPreset(7)}>{isEn() ? "Next week (+7d)" : "Через неделю (+7д)"}</button>
-              <div class="dp-sep"></div>
-              <div class="dp-custom-row">
-                <input
-                  type={allDayDraft ? "date" : "datetime-local"}
-                  bind:value={duePillCustomVal}
-                  onclick={openDateInputPicker}
-                />
-                <button type="button" class="dp-ok" onclick={() => void applyDuePillCustom()}>OK</button>
-              </div>
-              <button type="button" class="dp-clear" onclick={() => void applyDuePillPreset(null)}>{isEn() ? "Clear date" : "Убрать срок"}</button>
+            <div class="due-pill-pop dtp-pop-anchor" role="menu" onclick={(e) => e.stopPropagation()}>
+              <DateTimePicker
+                value={parseLocalDraftToIso(dueDraft, allDayDraft)}
+                allDay={allDayDraft}
+                lang={store.appPrefs.language}
+                showTime={true}
+                showPresets={true}
+                onApply={async (iso, isAllDay) => {
+                  duePillMenuOpen = false;
+                  if (!iso) {
+                    startDraft = "";
+                    dueDraft = "";
+                  } else {
+                    const local = toLocalInput(iso);
+                    allDayDraft = isAllDay;
+                    startDraft = local;
+                    dueDraft = local;
+                  }
+                  scheduleSave(["start_at", "due_at", "all_day"]);
+                  await flushPendingSave();
+                }}
+                onCancel={() => (duePillMenuOpen = false)}
+              />
             </div>
           {/if}
         </div>
@@ -2039,10 +2218,12 @@
             class="hdr-btn hdr-pomo tabular"
             class:active={det.focus_sessions > 0}
             onclick={() => void handleHeaderPomoClick()}
-            title={isEn() ? "Start Pomodoro on this task" : "Запустить Помодоро на этой задаче"}
+            title={det.focus_sessions > 0
+              ? (isEn() ? `Start Pomodoro · History: ${det.focus_sessions} sessions (${det.focus_sessions * 25}m)` : `Запустить Помодоро · Всего: ${det.focus_sessions} сессий (${det.focus_sessions * 25}м)`)
+              : (isEn() ? "Start Pomodoro on this task" : "Запустить Помодоро на этой задаче")}
           >
             <Icon name="play" size={11} color="var(--accent-text)" />
-            <span>{det.focus_sessions > 0 ? `Pomo · ${det.focus_sessions}` : "Pomo"}</span>
+            <span>{det.focus_sessions > 0 ? `${det.focus_sessions} · ${det.focus_sessions * 25}${isEn() ? "m" : "м"}` : "Pomo"}</span>
           </button>
         {/if}
 
@@ -2150,13 +2331,6 @@
         <button type="button" onclick={() => void flushPendingSave()}>{isEn() ? "Retry" : "Повторить"}</button>
       </div>
     {/if}
-    {#if det.focus_sessions > 0}
-      <div class="focus-badge icon-inline tabular">
-        <span>{t("focusedOn")}:</span>
-        <Icon name="pomodoro" size={13} color="var(--accent-text)" />
-        <span>{det.focus_sessions} · {det.focus_sessions * 25}m</span>
-      </div>
-    {/if}
 
     {#if (det.parent_chain ?? []).length > 0}
       <nav class="parent-breadcrumb" aria-label={isEn() ? "Parent task breadcrumb" : "Путь к родительской задаче"}>
@@ -2219,85 +2393,97 @@
       </div>
     {/if}
 
-    {#if titleLinks.length > 0}
+    {#if store.appPrefs.show_title_links && titleLinks.length > 0}
       <div class="title-link-chips">
         {#each titleLinks as lk (`${lk.kind}:${lk.target}`)}
-          <button
-            type="button"
-            class="title-link-chip"
-            onclick={() => void handleOpenLink(lk.kind, lk.target)}
-            title={lk.target}
-          >
-            <Icon name={lk.kind === "url" ? "external-link" : "folder"} size={11} />
-            <span class="truncate">{lk.label}</span>
-          </button>
+          <div class="title-link-chip-wrap">
+            <button
+              type="button"
+              class="title-link-chip"
+              onclick={() => void handleOpenLink(lk.kind, lk.target)}
+              title={lk.target}
+            >
+              <Icon name={lk.kind === "url" ? "external-link" : "folder"} size={11} />
+              <span class="truncate">{lk.label}</span>
+            </button>
+            <button
+              type="button"
+              class="link-copy-mini"
+              onclick={(e) => void copyLinkTarget(lk.target, e)}
+              title={isEn() ? `Copy: ${lk.target}` : `Копировать: ${lk.target}`}
+              aria-label={isEn() ? "Copy link" : "Копировать ссылку"}
+            >
+              <Icon name="copy" size={10} />
+            </button>
+          </div>
         {/each}
       </div>
     {/if}
 
-    <div class="meta-strip">
-      <button
-        type="button"
-        class="meta-list-btn icon-inline"
-        onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
-        title={isEn() ? "Move to another list" : "Переместить в другой список"}
-      >
-        <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
-      </button>
-      <div
-        class="rec-wrap"
-        use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
-      >
+    <div class="meta-schedule-unified">
+      <div class="meta-strip">
         <button
           type="button"
-          class="repeat-pill icon-inline"
-          class:is-set={Boolean(repeatDraft)}
-          onclick={() => (recPickerOpen = !recPickerOpen)}
-          title={repeatDraft ? `${isEn() ? "Repeat" : "Повторение"}: ${formatRruleHuman(repeatDraft)}\n(${repeatDraft})` : (isEn() ? "Configure task repeat" : "Настроить повторение задачи")}
+          class="meta-list-btn icon-inline"
+          onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
+          title={isEn() ? "Move to another list" : "Переместить в другой список"}
         >
-          <Icon name="repeat" size={12} color={repeatDraft ? "var(--accent)" : "currentColor"} />
-          <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
+          <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
         </button>
-        {#if recPickerOpen}
-          <div class="rec-pop-anchor">
-            <RecurrencePicker
-              value={repeatDraft}
-              baseDate={dueDraft || det.due_at || null}
-              onApply={async (nextRrule) => {
-                repeatDraft = nextRrule;
-                scheduleSave(["repeat_rrule"]);
-                await flushPendingSave();
-                if (!saveErrorMsg) {
-                  store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
-                }
-              }}
-              onClose={() => (recPickerOpen = false)}
-            />
-          </div>
-        {/if}
-      </div>
-      {#each det.tags as tg}
+        <div
+          class="rec-wrap"
+          use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
+        >
+          <button
+            type="button"
+            class="repeat-pill icon-inline"
+            class:is-set={Boolean(repeatDraft)}
+            onclick={() => (recPickerOpen = !recPickerOpen)}
+            title={repeatDraft ? `${isEn() ? "Repeat" : "Повторение"}: ${formatRruleHuman(repeatDraft)}\n(${repeatDraft})` : (isEn() ? "Configure task repeat" : "Настроить повторение задачи")}
+          >
+            <Icon name="repeat" size={12} color={repeatDraft ? "var(--accent)" : "currentColor"} />
+            <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
+          </button>
+          {#if recPickerOpen}
+            <div class="rec-pop-anchor">
+              <RecurrencePicker
+                value={repeatDraft}
+                baseDate={dueDraft || det.due_at || null}
+                onApply={async (nextRrule) => {
+                  repeatDraft = nextRrule;
+                  scheduleSave(["repeat_rrule"]);
+                  await flushPendingSave();
+                  if (!saveErrorMsg) {
+                    store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
+                  }
+                }}
+                onClose={() => (recPickerOpen = false)}
+              />
+            </div>
+          {/if}
+        </div>
+        {#each det.tags as tg}
+          <button
+            type="button"
+            class="tag-pill clickable"
+            onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
+            title={isEn() ? "Edit tags" : "Изменить метки"}
+          >
+            #{tg}
+          </button>
+        {/each}
         <button
           type="button"
-          class="tag-pill clickable"
+          class="tag-pill add-tag-pill"
           onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
-          title={isEn() ? "Edit tags" : "Изменить метки"}
+          title={t("addTag")}
         >
-          #{tg}
+          {t("addTag")}
         </button>
-      {/each}
-      <button
-        type="button"
-        class="tag-pill add-tag-pill"
-        onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
-        title={t("addTag")}
-      >
-        {t("addTag")}
-      </button>
-    </div>
 
-    <div class="schedule-box">
-      <div class="schedule-row">
+        <span class="meta-sched-sep" aria-hidden="true">|</span>
+
+        <div class="sched-inline-group">
         <button
           type="button"
           class="all-day-toggle"
@@ -2308,89 +2494,85 @@
         >
           {isEn() ? "All day" : "Весь день"}
         </button>
-        <label class="dt-field">
-          <span>{t("startDate")}:</span>
-          {#if allDayDraft}
-            <input
-              type="date"
-              value={startDraft ? startDraft.slice(0, 10) : ""}
-              onclick={openDateInputPicker}
-              onchange={(e) => {
-                const v = (e.currentTarget as HTMLInputElement).value;
-                startDraft = v ? `${v}T00:00` : "";
-                onStartDraftChange();
-              }}
-            />
-          {:else}
-            <input type="datetime-local" bind:value={startDraft} onclick={openDateInputPicker} onchange={onStartDraftChange} />
-          {/if}
-        </label>
-        <span class="sched-arrow">→</span>
-        {#if !allDayDraft}
-        <select
-          class="dur-select tabular"
-          aria-label={isEn() ? "Task duration" : "Длительность задачи"}
-          title={isEn() ? "Select duration (updates end time)" : "Выбрать длительность (обновит время окончания)"}
-          value={currentDurationMins() > 0 ? String(currentDurationMins()) : ""}
-          onchange={(e) => {
-            const v = Number((e.currentTarget as HTMLSelectElement).value);
-            if (!Number.isNaN(v)) applyDurationMinutes(v);
-          }}
-        >
-          <option value="">{durationLabel() ? durationLabel() : (isEn() ? "Dur." : "Длит.")}</option>
-          <option value="0">{isEn() ? "0m (Point)" : "0м (Точка)"}</option>
-          {#each [15, 30, 45, 60, 90, 120, 180] as mins}
-            <option value={String(mins)}>{mins < 60 ? `${mins}${isEn() ? "m" : "м"}` : `${mins / 60}${isEn() ? "h" : "ч"}`}</option>
-          {/each}
-          {#if currentDurationMins() > 0 && ![15, 30, 45, 60, 90, 120, 180].includes(currentDurationMins())}
-            <option value={String(currentDurationMins())}>{durationLabel()}</option>
-          {/if}
-        </select>
-        {/if}
-        <label class="dt-field">
-          <span>{t("endDate")}:</span>
-          {#if allDayDraft}
-            <input
-              type="date"
-              value={dueDraft ? dueDraft.slice(0, 10) : ""}
-              onclick={openDateInputPicker}
-              onchange={(e) => {
-                const v = (e.currentTarget as HTMLInputElement).value;
-                dueDraft = v ? `${v}T00:00` : "";
-                onDueDraftChange();
-              }}
-            />
-          {:else}
-            <input type="datetime-local" bind:value={dueDraft} onclick={openDateInputPicker} onchange={onDueDraftChange} />
-          {/if}
-        </label>
-        {#if startDraft && dueDraft && startDraft !== dueDraft}
+        <div class="dtp-trigger-wrap" use:popoverScope={{ id: "detail-start-dtp", open: activeDatePop === "start", close: () => (activeDatePop = null) }}>
           <button
             type="button"
-            class="sched-clear-btn"
-            onclick={() => {
-              startDraft = dueDraft;
-              scheduleSave(["start_at"]);
-            }}
-            title={isEn() ? "Reset start date to due date" : "Сбросить дату начала к окончанию"}
+            class="dtp-pill tabular"
+            onclick={() => (activeDatePop = activeDatePop === "start" ? null : "start")}
+            title={t("startDate")}
           >
-            <Icon name="close" size={11} />
+            <span>{startDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(startDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Start" : "Начало")}</span>
           </button>
+          {#if activeDatePop === "start"}
+            <div class="dtp-pop-anchor">
+              <DateTimePicker
+                value={parseLocalDraftToIso(startDraft, allDayDraft)}
+                allDay={allDayDraft}
+                lang={store.appPrefs.language}
+                showTime={true}
+                showPresets={true}
+                onApply={(iso, isAllDay) => {
+                  allDayDraft = isAllDay;
+                  startDraft = iso ? toLocalInput(iso) : "";
+                  activeDatePop = null;
+                  onStartDraftChange();
+                }}
+                onCancel={() => (activeDatePop = null)}
+              />
+            </div>
+          {/if}
+        </div>
+        <span class="sched-arrow">→</span>
+        <div class="dtp-trigger-wrap" use:popoverScope={{ id: "detail-due-dtp", open: activeDatePop === "due", close: () => (activeDatePop = null) }}>
+          <button
+            type="button"
+            class="dtp-pill tabular"
+            onclick={() => (activeDatePop = activeDatePop === "due" ? null : "due")}
+            title={t("endDate")}
+          >
+            <span>{dueDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(dueDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Due" : "Срок")}</span>
+          </button>
+          {#if activeDatePop === "due"}
+            <div class="dtp-pop-anchor">
+              <DateTimePicker
+                value={parseLocalDraftToIso(dueDraft, allDayDraft)}
+                allDay={allDayDraft}
+                lang={store.appPrefs.language}
+                showTime={true}
+                showPresets={true}
+                onApply={(iso, isAllDay) => {
+                  allDayDraft = isAllDay;
+                  dueDraft = iso ? toLocalInput(iso) : "";
+                  activeDatePop = null;
+                  onDueDraftChange();
+                }}
+                onCancel={() => (activeDatePop = null)}
+              />
+            </div>
+          {/if}
+        </div>
+        {#if !allDayDraft && startDraft && dueDraft}
+          <select
+            class="dur-select tabular"
+            aria-label={isEn() ? "Task duration" : "Длительность задачи"}
+            title={isEn() ? "Select duration (updates end time)" : "Выбрать длительность (обновит время окончания)"}
+            value={currentDurationMins() > 0 ? String(currentDurationMins()) : ""}
+            onchange={(e) => {
+              const v = Number((e.currentTarget as HTMLSelectElement).value);
+              if (!Number.isNaN(v)) applyDurationMinutes(v);
+            }}
+          >
+            <option value="">{durationLabel() ? durationLabel() : (isEn() ? "Dur." : "Длит.")}</option>
+            <option value="0">{isEn() ? "0m" : "0м"}</option>
+            {#each [15, 30, 45, 60, 90, 120, 180] as mins}
+              <option value={String(mins)}>{mins < 60 ? `${mins}${isEn() ? "m" : "м"}` : `${mins / 60}${isEn() ? "h" : "ч"}`}</option>
+            {/each}
+            {#if currentDurationMins() > 0 && ![15, 30, 45, 60, 90, 120, 180].includes(currentDurationMins())}
+              <option value={String(currentDurationMins())}>{durationLabel()}</option>
+            {/if}
+          </select>
         {/if}
-        {#if store.appPrefs.date_time.enable_timezone}
-          <label class="dt-field">
-            <span>TZ:</span>
-            <select class="tz-select" bind:value={timezoneDraft} onchange={() => scheduleSave(["timezone"])}>
-              <option value="">{isEn() ? "System" : "Системная"}</option>
-              {#each commonTimezones.filter(Boolean) as tz}
-                <option value={tz}>{tz}</option>
-              {/each}
-              {#if timezoneDraft && !commonTimezones.includes(timezoneDraft)}
-                <option value={timezoneDraft}>{timezoneDraft}</option>
-              {/if}
-            </select>
-          </label>
-        {/if}
+        </div>
         <div
           class="rem-wrap"
           use:popoverScope={{ id: "detail-rem-pop", open: remPickerOpen, close: () => (remPickerOpen = false) }}
@@ -2521,68 +2703,99 @@
 
       {:else if secId === "subtasks"}
         <div class="subtasks-box">
-          <div class="sub-header tabular">{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</div>
-          {#each det.subtasks as sub (sub.uid)}
-            <div
-              class="chk-row sub-ctx-row"
-              oncontextmenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                store.contextMenu = { x: e.clientX, y: e.clientY, item: sub, refreshUid: det.uid };
-              }}
-            >
-              <button
-                class="chk-mini"
-                class:checked={sub.status === "completed"}
-                onclick={async () => {
-                  const prevDone = sub.status === "completed";
-                  const res = await api.toggleComplete(sub.uid);
-                  if (!prevDone && res?.status === "completed") {
-                    store.playDoneSound();
-                  }
-                  await store.refreshAfterMutation(det.uid);
-                }}
-              >
-                {#if sub.status === "completed"}<Icon name="check" size={10} strokeWidth={2.5} />{/if}
-              </button>
-              <button class="sub-link" class:done={sub.status === "completed"} onclick={() => navigateToItem(sub.uid)}>
-                {sub.title}
-              </button>
-              <button
-                type="button"
-                class="del-mini sub-more-btn"
-                onclick={(e) => {
+          <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
+            <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+            <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
+          </button>
+          {#if !subtasksCollapsed}
+            {#each det.subtasks as sub (sub.uid)}
+              {@const subDue = overdueBadge(sub.due_at, Boolean(sub.all_day), sub.status)}
+              {@const subPrio = prioMeta(sub.priority)}
+              <div
+                class="chk-row sub-ctx-row sub-compact-row"
+                oncontextmenu={(e) => {
+                  e.preventDefault();
                   e.stopPropagation();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item: sub, refreshUid: det.uid };
                 }}
-                title={isEn() ? "Subtask actions" : "Действия с подзадачей"}
-                aria-label={isEn() ? "Subtask actions" : "Действия с подзадачей"}
               >
-                <Icon name="more-horizontal" size={13} />
-              </button>
-              {#if platform.caps.multi_window}
                 <button
-                  class="del-mini"
-                  onclick={() => api.openPopoutWindow("item", sub.uid, sub.title, false)}
-                  title={isEn() ? "Open subtask in separate window" : "Открыть подзадачу в отдельном окне"}
+                  class="chk-mini"
+                  class:checked={sub.status === "completed"}
+                  style="border-color: {sub.status === 'completed' ? 'var(--chk-done-border)' : subPrio.color};"
+                  onclick={async () => {
+                    const prevDone = sub.status === "completed";
+                    const res = await api.toggleComplete(sub.uid);
+                    if (!prevDone && res?.status === "completed") {
+                      store.playDoneSound();
+                      triggerHaptic("complete");
+                    }
+                    await store.refreshAfterMutation(det.uid);
+                  }}
                 >
-                  <Icon name="external-link" size={12} />
+                  {#if sub.status === "completed"}
+                    <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M3.2 8.4L6.4 11.6L12.8 4.8" />
+                    </svg>
+                  {/if}
                 </button>
-              {/if}
-            </div>
-          {/each}
-          <form class="chk-add" onsubmit={addSubtask}>
-            <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
-          </form>
+                {#if sub.pinned}
+                  <Icon name="pin" size={11} color="var(--accent-text)" />
+                {/if}
+                <button class="sub-link truncate" class:done={sub.status === "completed"} onclick={() => navigateToItem(sub.uid)}>
+                  {sub.title}
+                </button>
+                {#if subDue}
+                  <span class="sub-meta-due tabular" class:overdue={subDue.overdue}>{subDue.text}</span>
+                {/if}
+                {#if sub.list_uid && sub.list_uid !== det.list_uid && sub.list_name}
+                  <span class="sub-meta-tag">{sub.list_name}</span>
+                {/if}
+                {#if sub.subtask_total > 0}
+                  <span class="sub-meta-cnt tabular">↳{sub.subtask_done}/{sub.subtask_total}</span>
+                {/if}
+                <button
+                  type="button"
+                  class="del-mini sub-more-btn"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    store.contextMenu = { x: e.clientX, y: e.clientY, item: sub, refreshUid: det.uid };
+                  }}
+                  title={isEn() ? "Subtask actions" : "Действия с подзадачей"}
+                  aria-label={isEn() ? "Subtask actions" : "Действия с подзадачей"}
+                >
+                  <Icon name="more-horizontal" size={13} />
+                </button>
+                {#if platform.caps.multi_window}
+                  <button
+                    class="del-mini"
+                    onclick={() => api.openPopoutWindow("item", sub.uid, sub.title, false)}
+                    title={isEn() ? "Open subtask in separate window" : "Открыть подзадачу в отдельном окне"}
+                  >
+                    <Icon name="external-link" size={12} />
+                  </button>
+                {/if}
+              </div>
+            {/each}
+            <form class="chk-add" onsubmit={addSubtask}>
+              <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
+            </form>
+          {/if}
         </div>
 
       {:else if secId === "checklist"}
         <div class="checklist-box">
-          <div class="sub-header tabular">{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</div>
+          <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleChecklistCollapsed}>
+            <Icon name={checklistCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+            <span>{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</span>
+          </button>
+          {#if !checklistCollapsed}
           {#each det.checklist as chk, cIdx (chk.id)}
             <div
               class="chk-row"
               class:drag-over={dragOverChkId === chk.id}
+              class:touch-dragging={touchDragChkId === chk.id}
+              data-chk-id={chk.id}
               draggable={!platform.caps.is_mobile && editingChkId !== chk.id}
               ondragstart={(e) => {
                 dragChkId = chk.id;
@@ -2605,6 +2818,10 @@
                 dragChkId = null;
                 dragOverChkId = null;
               }}
+              ontouchstart={(e) => onChkTouchStart(e, chk.id)}
+              ontouchmove={onChkTouchMove}
+              ontouchend={() => onChkTouchEnd(det.uid)}
+              ontouchcancel={() => onChkTouchEnd(det.uid)}
             >
               {#if !platform.caps.is_mobile && det.checklist.length > 1}
                 <span class="chk-grip" title={isEn() ? "Drag to reorder" : "Перетащите для сортировки"} aria-hidden="true">⋮⋮</span>
@@ -2614,7 +2831,11 @@
                 class:checked={chk.completed}
                 onclick={() => void handleChecklistToggle(det.uid, chk.id)}
               >
-                {#if chk.completed}<Icon name="check" size={10} strokeWidth={2.5} />{/if}
+                {#if chk.completed}
+                  <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.2 8.4L6.4 11.6L12.8 4.8" />
+                  </svg>
+                {/if}
               </button>
               {#if editingChkId === chk.id}
                 <input
@@ -2655,18 +2876,29 @@
                     {#if part.kind === "text"}
                       {part.text}
                     {:else}
-                      <a
-                        class="chk-inline-link"
-                        href={part.kind === "url" ? part.target : undefined}
-                        title={part.target}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleOpenLink(part.kind === "path" ? "path" : "url", part.target);
-                        }}
-                      >
-                        {part.label}
-                      </a>
+                      <span class="inline-link-with-copy">
+                        <a
+                          class="chk-inline-link"
+                          href={part.kind === "url" ? part.target : undefined}
+                          title={part.target}
+                          onclick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleOpenLink(part.kind === "path" ? "path" : "url", part.target);
+                          }}
+                        >
+                          {part.label}
+                        </a>
+                        <button
+                          type="button"
+                          class="link-copy-mini"
+                          onclick={(e) => void copyLinkTarget(part.target, e)}
+                          title={isEn() ? `Copy: ${part.target}` : `Копировать: ${part.target}`}
+                          aria-label={isEn() ? "Copy link" : "Копировать ссылку"}
+                        >
+                          <Icon name="copy" size={10} />
+                        </button>
+                      </span>
                     {/if}
                   {/each}
                 </span>
@@ -2677,34 +2909,21 @@
                   {formatDateTimeByPrefs(chk.reminder_at, false, store.appPrefs.date_time, true)}
                 </span>
               {/if}
-              {#if platform.caps.is_mobile && det.checklist.length > 1}
+              {#if !platform.caps.is_mobile}
                 <button
-                  type="button"
                   class="del-mini"
-                  disabled={cIdx === 0}
-                  onclick={() => void moveChecklistItemStep(det.uid, chk.id, -1)}
-                  title={isEn() ? "Move up" : "Выше"}
-                >↑</button>
-                <button
-                  type="button"
-                  class="del-mini"
-                  disabled={cIdx === det.checklist.length - 1}
-                  onclick={() => void moveChecklistItemStep(det.uid, chk.id, 1)}
-                  title={isEn() ? "Move down" : "Ниже"}
-                >↓</button>
+                  onclick={() => {
+                    editingChkId = chk.id;
+                    editingChkTitle = chk.title;
+                  }}
+                  title={isEn() ? "Edit checklist item" : "Редактировать пункт"}
+                >
+                  <Icon name="edit" size={11} />
+                </button>
               {/if}
               <button
                 class="del-mini"
-                onclick={() => {
-                  editingChkId = chk.id;
-                  editingChkTitle = chk.title;
-                }}
-                title={isEn() ? "Edit checklist item" : "Редактировать пункт"}
-              >
-                <Icon name="edit" size={11} />
-              </button>
-              <button
-                class="del-mini"
+                class:mob-chk-act={platform.caps.is_mobile}
                 onclick={() => {
                   chkRemEditId = chkRemEditId === chk.id ? null : chk.id;
                   chkRemDraft = toLocalInput(chk.reminder_at);
@@ -2715,6 +2934,7 @@
               </button>
               <button
                 class="del-mini"
+                class:mob-chk-act={platform.caps.is_mobile}
                 onclick={async () => {
                   store.markLocalMutation();
                   store.selectedDetail = await api.deleteChecklistItem(det.uid, chk.id);
@@ -2730,10 +2950,19 @@
               </button>
             </div>
             {#if chkRemEditId === chk.id}
-              <div class="chk-rem-edit">
-                <input type="datetime-local" bind:value={chkRemDraft} />
-                <button type="button" class="mini-save" onclick={() => saveChecklistReminder(chk.id)}>OK</button>
-                <button type="button" class="mini-clr" onclick={() => { chkRemDraft = ""; saveChecklistReminder(chk.id); }}>{isEn() ? "Reset" : "Сброс"}</button>
+              <div class="chk-rem-edit dtp-pop-inline">
+                <DateTimePicker
+                  value={chkRemDraft ? new Date(chkRemDraft).toISOString() : null}
+                  allDay={false}
+                  lang={store.appPrefs.language}
+                  showTime={true}
+                  showPresets={true}
+                  onApply={(iso) => {
+                    chkRemDraft = iso ? toLocalInput(iso) : "";
+                    void saveChecklistReminder(chk.id);
+                  }}
+                  onCancel={() => (chkRemEditId = null)}
+                />
               </div>
             {/if}
           {/each}
@@ -2760,16 +2989,27 @@
               </div>
             </div>
           {/if}
+          {/if}
         </div>
       {/if}
     {/each}
 
     <div class="att-box">
       <div class="att-head-row">
-        <div class="sub-header">{t("attachments")} ({det.attachments.length})</div>
+        <div
+          class="sub-header"
+          title={isEn() ? "Paste (Ctrl+V) or drag & drop images (≤300 KB compressed)" : "Ctrl+V или перетащите фото (≤300 КБ со сжатием)"}
+        >{t("attachments")} ({det.attachments.length})</div>
         <div class="att-head-actions">
-          <span class="att-hint">{uploadingAtt ? (isEn() ? "Compressing…" : "Сжатие…") : (isEn() ? "Paste or drop image (≤300 KB)" : "Ctrl+V или перетащите фото (≤300 КБ)")}</span>
-          <button type="button" class="att-add-mini" onclick={() => void attachFile()} title={t("attachFile")}>
+          {#if uploadingAtt}
+            <span class="att-hint">{isEn() ? "Compressing…" : "Сжатие…"}</span>
+          {/if}
+          <button
+            type="button"
+            class="att-add-mini"
+            onclick={() => void attachFile()}
+            title={isEn() ? "Attach file · Paste (Ctrl+V) or drop images (≤300 KB)" : "Прикрепить файл · Ctrl+V или перетащите фото (≤300 КБ)"}
+          >
             <Icon name="paperclip" size={12} /> <span>{t("attachFile")}</span>
           </button>
         </div>
@@ -2781,42 +3021,57 @@
         </div>
       {/if}
       {#if det.attachments.length > 0}
-        {#each det.attachments as att (att.id)}
-          <div class="att-item">
-            <button type="button" class="att-main-btn" onclick={() => void openAttClick(att)} title={isImageAttachment(att.file_type, att.file_name) ? (isEn() ? "Preview image" : "Открыть просмотр изображения") : (isEn() ? "Open attachment (or download from VPS)" : "Открыть вложение (или загрузить с VPS)")}>
-              {#if previewUrls[att.id]}
-                <img class="att-thumb" src={previewUrls[att.id]} alt={att.file_name ?? att.id} />
-              {:else}
-                <Icon name="paperclip" size={13} />
-              {/if}
-              <span class="att-name truncate">{att.file_name ?? att.id}</span>
-            </button>
-            <div class="att-right">
-              <span class="att-meta tabular">
-                {att.file_type}
-                {#if att.size_bytes} · {(att.size_bytes / 1024).toFixed(1)} KB{/if}
-                {#if !att.available && att.sha256} · VPS{/if}
-              </span>
+        <div class="att-grid">
+          {#each det.attachments as att (att.id)}
+            {@const badge = attachmentBadge(att.file_type, att.file_name)}
+            <div class="att-card">
               <button
                 type="button"
-                class="att-save-btn"
-                onclick={(e) => void saveAttCopy(att.id, e)}
-                title={isEn() ? "Save attachment" : "Сохранить вложение"}
-                aria-label={isEn() ? "Save attachment" : "Сохранить вложение"}
+                class="att-card-main"
+                onclick={() => void openAttClick(att)}
+                title={att.file_name ?? att.id}
               >
-                <Icon name="download" size={12} />
+                {#if previewUrls[att.id]}
+                  <img class="att-card-img" src={previewUrls[att.id]} alt={att.file_name ?? att.id} />
+                {:else if isImageAttachment(att.file_type, att.file_name)}
+                  <div class="att-card-badge" style="background: color-mix(in srgb, #38bdf8 22%, var(--bg-void)); color: #38bdf8;">
+                    IMG
+                  </div>
+                {:else}
+                  <div class="att-card-badge" style="background: color-mix(in srgb, {badge.color} 22%, var(--bg-void)); color: {badge.color};">
+                    {badge.label}
+                  </div>
+                {/if}
+                <div class="att-card-meta">
+                  <span class="att-name truncate">{att.file_name ?? att.id}</span>
+                  <span class="att-meta tabular">
+                    {#if att.size_bytes}{(att.size_bytes / 1024).toFixed(1)} KB{:else}{badge.label}{/if}
+                    {#if !att.available && att.sha256} · VPS{/if}
+                  </span>
+                </div>
               </button>
-              <button
-                type="button"
-                class="att-del-btn"
-                onclick={(e) => void removeAttachmentItem(att.id, e)}
-                title={isEn() ? "Delete attachment" : "Удалить вложение"}
-              >
-                <Icon name="close" size={12} />
-              </button>
+              <div class="att-card-acts">
+                <button
+                  type="button"
+                  class="att-save-btn"
+                  onclick={(e) => void saveAttCopy(att.id, e)}
+                  title={isEn() ? "Save attachment" : "Сохранить вложение"}
+                  aria-label={isEn() ? "Save attachment" : "Сохранить вложение"}
+                >
+                  <Icon name="download" size={12} />
+                </button>
+                <button
+                  type="button"
+                  class="att-del-btn"
+                  onclick={(e) => void removeAttachmentItem(att.id, e)}
+                  title={isEn() ? "Delete attachment" : "Удалить вложение"}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
             </div>
-          </div>
-        {/each}
+          {/each}
+        </div>
       {/if}
     </div>
 
@@ -4900,5 +5155,179 @@
     gap: 8px;
     color: var(--ink-secondary);
     font-size: 13px;
+  }
+  .att-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 8px;
+  }
+  .att-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 6px;
+    min-width: 0;
+  }
+  .att-card-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+    color: var(--ink-primary);
+  }
+  .att-card-img {
+    width: 64px;
+    height: 48px;
+    border-radius: 7px;
+    object-fit: cover;
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+  .att-card-badge {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    flex-shrink: 0;
+  }
+  .att-card-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+  }
+  .att-card-acts {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .hdr-hist-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+  }
+  .hdr-hist {
+    width: 24px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .hdr-hist:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+  .meta-schedule-unified {
+    padding: 2px 0 4px;
+  }
+  .meta-sched-sep {
+    color: var(--border-default);
+    margin: 0 2px;
+    font-size: 12px;
+  }
+  .sched-inline-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .dtp-trigger-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+  .dtp-pill {
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+  }
+  .dtp-pill:hover {
+    border-color: var(--accent-border);
+  }
+  .dtp-pop-anchor {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 95;
+  }
+  .dtp-pop-inline {
+    display: flex;
+    justify-content: center;
+    padding: 6px 0;
+  }
+  .sub-compact-row {
+    min-height: 28px;
+    padding: 2px 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  }
+  .sub-meta-due {
+    font-size: 10.5px;
+    color: var(--due-color, var(--ink-muted));
+    white-space: nowrap;
+  }
+  .sub-meta-due.overdue {
+    color: var(--danger);
+  }
+  .sub-meta-tag {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+  .sub-meta-cnt {
+    font-size: 10px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+  .title-link-chip-wrap,
+  .inline-link-with-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+  }
+  .link-copy-mini {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-muted);
+    opacity: 0.65;
+    flex-shrink: 0;
+  }
+  .link-copy-mini:hover {
+    opacity: 1;
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .chk-row.touch-dragging {
+    background: color-mix(in srgb, var(--accent-solid, var(--accent)) 22%, var(--bg-elevated));
+    border-radius: 8px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+  .del-mini.mob-chk-act {
+    min-width: 36px;
+    min-height: 36px;
+    display: inline-grid;
+    place-items: center;
+    border-radius: 8px;
+  }
+  :global(html.is-mobile-ui) .sub-compact-row {
+    min-height: 42px;
   }
 </style>

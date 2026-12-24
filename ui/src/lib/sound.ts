@@ -75,26 +75,35 @@ function playTone(freq: number, durationSec: number, gainPeak: number, delaySec 
   osc.stop(t0 + durationSec + 0.02);
 }
 
-const customUrlCache = new Map<string, string>();
+const customBufCache = new Map<string, AudioBuffer>();
 
 async function playCustomFile(soundId: string, volumePct: number): Promise<boolean> {
   try {
-    let url = customUrlCache.get(soundId);
-    if (!url) {
+    const ac = ctx();
+    if (!ac) return false;
+    let buf = customBufCache.get(soundId);
+    if (!buf) {
       const loaded = await api.readCustomRingtoneDataUrl(soundId);
       if (!loaded) return false;
-      url = loaded;
-      if (customUrlCache.size > 6) {
-        const first = customUrlCache.keys().next().value;
-        if (first) customUrlCache.delete(first);
+      const res = await fetch(loaded);
+      const ab = await res.arrayBuffer();
+      buf = await ac.decodeAudioData(ab);
+      if (customBufCache.size > 6) {
+        const first = customBufCache.keys().next().value;
+        if (first) customBufCache.delete(first);
       }
-      customUrlCache.set(soundId, url);
+      customBufCache.set(soundId, buf);
     }
-    const audio = new Audio(url);
-    audio.volume = Math.min(1, Math.max(0, volumePct / 100));
-    await audio.play();
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    const gain = ac.createGain();
+    gain.gain.value = Math.min(1, Math.max(0, volumePct / 100));
+    src.connect(gain);
+    gain.connect(ac.destination);
+    src.start(0);
     return true;
-  } catch {
+  } catch (err) {
+    console.warn("[sound] custom ringtone decode/play failed:", err);
     return false;
   }
 }

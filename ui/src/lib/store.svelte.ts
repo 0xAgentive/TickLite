@@ -4,6 +4,7 @@ import {
   smartViewKey,
   type AppIconId,
   type AppPrefsDto,
+  type AppUpdateInfoDto,
   type CustomFilterDto,
   type DatePresetDto,
   type FocusLogEntryDto,
@@ -20,6 +21,7 @@ import {
   type WindowGroupStatusDto,
 } from "./api";
 import { localIsoDate } from "./dateFormat";
+import { configureHaptics, triggerHaptic } from "./haptics";
 import { platform } from "./platform.svelte";
 import { playCompletionSound } from "./sound";
 import { applyThemeVariables, normalizeThemeId } from "./theme";
@@ -83,7 +85,28 @@ export class AppStore {
   toastMsg = $state<string | null>(null);
   toastAction = $state<{ label: string; onClick: () => void } | null>(null);
   onboardingOpen = $state(false);
+  demoModeActive = $state(false);
+  appUpdateInfo = $state.raw<AppUpdateInfoDto | null>(null);
+  appUpdateDismissedVer = $state<string | null>(null);
+  appUpdateBusy = $state(false);
+  appUpdateProgress = $state<{ stage: string; percent: number } | null>(null);
+  highlightedItemUid = $state<string | null>(null);
+  // BL-122: 10s non-blocking bottom Undo snackbar queue for task completions
+  undoQueue = $state<
+    Array<{
+      id: string;
+      title: string;
+      uids: string[];
+      createdAt: number;
+      expiresAt: number;
+    }>
+  >([]);
+  private undoTickTimer: ReturnType<typeof setInterval> | null = null;
+  undoNowMs = $state(Date.now());
+  undoPaused = $state(false);
+  private undoPauseStartedAt = 0;
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
+  private highlightTimer: ReturnType<typeof setTimeout> | undefined;
   hasMoreItems = $state(false);
   dataVersion = $state(0);
   syncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -275,7 +298,14 @@ export class AppStore {
       api.hasAppLockPin().then((hasPin) => {
         this.hasAppLockPin = hasPin;
       }),
+      api.getDemoModeStatus().then((st) => {
+        this.demoModeActive = st.active;
+      }).catch(() => {}),
     ]);
+    configureHaptics(this.appPrefs.haptic_enabled !== false, this.appPrefs.haptic_intensity ?? "medium");
+    if (this.appPrefs.auto_check_updates !== false) {
+      void this.checkForUpdates(true);
+    }
     if (this.appPrefs.app_lock_enabled && this.hasAppLockPin) {
       this.appLocked = true;
     } else if (!this.appPrefs.onboarding_completed) {
@@ -304,9 +334,150 @@ export class AppStore {
       };
       document.addEventListener("visibilitychange", this.todayVisListener);
     }
-    if (this.appPrefs.auto_sync && this.appPrefs.sync_interval_mode !== "manual_only") {
+    if (this.appPrefs.auto_sync && this.appPrefs.sync_interval_mode !== "manual_only" && !this.demoModeActive) {
       void this.runSyncNow(false);
     }
+  }
+
+  async checkForUpdates(silent = true) {
+    try {
+      const info = await api.checkAppUpdate();
+      this.appUpdateInfo = info;
+      if (!silent) {
+        if (info.update_available) {
+          this.showToast(
+            this.appPrefs.language === "en"
+              ? `Update available: v${info.latest_version}`
+              : `Доступно обновление: v${info.latest_version}`,
+          );
+        } else {
+          this.showToast(
+            this.appPrefs.language === "en"
+              ? `Up to date (v${info.current_version})`
+              : `Установлена актуальная версия (v${info.current_version})`,
+          );
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        this.showToast(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  async installPendingUpdate() {
+    if (!this.appUpdateInfo || this.appUpdateBusy) return;
+    this.appUpdateBusy = true;
+    this.appUpdateProgress = { stage: "downloading", percent: 0 };
+    try {
+      const outPath = await api.downloadAndInstallUpdate(this.appUpdateInfo);
+      if (platform.caps.is_mobile && outPath) {
+        const res = (window as unknown as { TickLiteAndroid?: { installUpdateApk?: (p: string) => string } })
+          .TickLiteAndroid?.installUpdateApk?.(outPath);
+        if (res === "permission_required") {
+          this.showToast(
+            this.appPrefs.language === "en"
+              ? "Allow 'Install unknown apps' in Android settings, then tap Install again"
+              : "Разрешите установку из этого источника в настройках Android и нажмите снова",
+          );
+        }
+      }
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      this.appUpdateBusy = false;
+    }
+  }
+
+  async toggleDemoMode(enable: boolean) {
+    const st = await api.toggleDemoMode(enable);
+    this.demoModeActive = st.active;
+    this.selectedUid = null;
+    this.selectedDetail = null;
+    this.undoQueue = [];
+    await this.reloadWorkspace();
+    this.showToast(
+      enable
+        ? this.appPrefs.language === "en"
+          ? "Demo Mode enabled (isolated DB, sync paused)"
+          : "Демо-режим включён (изолированная БД, синк приостановлен)"
+        : this.appPrefs.language === "en"
+          ? "Returned to personal workspace"
+          : "Возврат к личному пространству",
+    );
+  }
+
+  async resetDemoData() {
+    await api.resetDemoMode();
+    if (this.demoModeActive) {
+      await this.reloadWorkspace();
+    }
+    this.showToast(
+      this.appPrefs.language === "en" ? "Demo dataset reset" : "Демо-данные сброшены",
+    );
+  }
+
+  highlightItemBriefly(uid: string) {
+    clearTimeout(this.highlightTimer);
+    this.highlightedItemUid = uid;
+    this.highlightTimer = setTimeout(() => {
+      if (this.highlightedItemUid === uid) this.highlightedItemUid = null;
+    }, 2600);
+  }
+
+  private ensureUndoTicker() {
+    if (this.undoTickTimer || typeof window === "undefined") return;
+    this.undoTickTimer = setInterval(() => {
+      if (this.undoPaused) return;
+      const now = Date.now();
+      this.undoNowMs = now;
+      const next = this.undoQueue.filter((e) => e.expiresAt > now);
+      if (next.length !== this.undoQueue.length) {
+        this.undoQueue = next;
+      }
+      if (this.undoQueue.length === 0 && this.undoTickTimer) {
+        clearInterval(this.undoTickTimer);
+        this.undoTickTimer = null;
+      }
+    }, 150);
+  }
+
+  setUndoHover(paused: boolean) {
+    if (paused && !this.undoPaused) {
+      this.undoPaused = true;
+      this.undoPauseStartedAt = Date.now();
+    } else if (!paused && this.undoPaused) {
+      const delta = Date.now() - this.undoPauseStartedAt;
+      this.undoPaused = false;
+      this.undoNowMs = Date.now();
+      this.undoQueue = this.undoQueue.map((e) => ({ ...e, expiresAt: e.expiresAt + delta }));
+    }
+  }
+
+  dismissUndo(id?: string) {
+    if (!id) {
+      this.undoQueue = [];
+    } else {
+      this.undoQueue = this.undoQueue.filter((e) => e.id !== id);
+    }
+  }
+
+  async undoEntry(id: string) {
+    const entry = this.undoQueue.find((e) => e.id === id);
+    if (!entry) return;
+    this.undoQueue = this.undoQueue.filter((e) => e.id !== id);
+    await api.reopenItemsBatch(entry.uids);
+    triggerHaptic("tap");
+    await this.refreshAfterMutation(entry.uids[0]);
+  }
+
+  async undoAllPending() {
+    const allUids = this.undoQueue.flatMap((e) => e.uids);
+    this.undoQueue = [];
+    if (allUids.length === 0) return;
+    await api.reopenItemsBatch(allUids);
+    triggerHaptic("tap");
+    await this.refreshAfterMutation(allUids[0]);
   }
 
   async reloadWorkspace(): Promise<void> {
@@ -939,11 +1110,11 @@ export class AppStore {
     if (!skipMarkLocal) {
       this.markLocalMutation();
     }
-    this.dataVersion += 1;
+    this.invalidateCache();
     const target = keepSelectedUid ?? this.selectedUid;
     const currentSel = this.selectedUid;
     const isItemPopout = typeof window !== "undefined" && window.location.hash.startsWith("#popout/item/");
-    await Promise.all([
+    const jobs: Promise<unknown>[] = [
       this.refreshSidebar(),
       isItemPopout ? Promise.resolve() : this.loadView(this.currentView, false, true),
       target
@@ -956,8 +1127,12 @@ export class AppStore {
             if (this.selectedUid === currentSel) this.selectedDetail = det;
           })
         : Promise.resolve(),
-    ]);
-    if (triggerSync) {
+    ];
+    if (keepSelectedUid === "ai_apply" || keepSelectedUid === "ai_rollback") {
+      jobs.push(this.refreshHabits(), this.refreshFocus(), this.refreshFilters());
+    }
+    await Promise.all(jobs);
+    if (triggerSync && !this.demoModeActive) {
       this.scheduleAutoSync();
     }
   }
@@ -1087,9 +1262,30 @@ export class AppStore {
 
   async toggleComplete(uid: string) {
     this.markLocalMutation();
-    const updated = await api.toggleComplete(uid);
+    const [updated, cascaded] = await api.toggleCompleteWithCascade(uid);
     if (updated?.status === "completed") {
       this.playDoneSound();
+      triggerHaptic("complete");
+      const now = Date.now();
+      this.undoNowMs = now;
+      const undoUids = [uid, ...cascaded];
+      const title =
+        this.items.find((i) => i.uid === uid)?.title ??
+        updated.title ??
+        (this.appPrefs.language === "en" ? "Task" : "Задача");
+      this.undoQueue = [
+        {
+          id: `undo_${uid}_${now}`,
+          title,
+          uids: undoUids,
+          createdAt: now,
+          expiresAt: now + 10_000,
+        },
+        ...this.undoQueue.filter((e) => !e.uids.includes(uid)),
+      ].slice(0, 6);
+      this.ensureUndoTicker();
+    } else {
+      triggerHaptic("tap");
     }
     await this.refreshAfterMutation(uid);
   }

@@ -263,6 +263,7 @@
       __tickliteOpenSearch?: () => void;
       __tickliteToggleFocus?: () => void;
       __tickliteOnResume?: () => void;
+      __tickliteOnPause?: () => void;
       __tickliteOnQuickBallDismissed?: () => void;
       __ticklitePendingShare?: { title?: string; text?: string };
       __ticklitePendingPair?: string;
@@ -393,7 +394,11 @@
         }
       });
     };
+    w.__tickliteOnPause = () => {
+      document.documentElement.classList.add("is-paused");
+    };
     w.__tickliteOnResume = () => {
+      document.documentElement.classList.remove("is-paused");
       void api
         .drainNativePendingActions()
         .then(async (drained) => {
@@ -521,6 +526,19 @@
     let pendingItems = false;
     let pendingRefreshAll = false;
 
+    let unlistenUpdateProg: (() => void) | null = null;
+    let unlistenSegSaved: (() => void) | null = null;
+    if (!isSecondaryRoute && isTauriRuntime()) {
+      listen<{ stage: string; percent: number }>("update:progress", (e) => {
+        store.appUpdateProgress = e.payload;
+      }).then((fn) => (unlistenUpdateProg = fn));
+      listen<{ title?: string | null; duration_secs: number }>("pomo:segment_saved", (e) => {
+        const mins = Math.max(1, Math.round((e.payload?.duration_secs ?? 60) / 60));
+        const label = e.payload?.title?.trim() || (isEn() ? "task" : "задачу");
+        store.showToast(isEn() ? `Saved ${mins}m on "${label}"` : `Сохранено ${mins}м на «${label}»`);
+      }).then((fn) => (unlistenSegSaved = fn));
+    }
+
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         if (store.appPrefs.auto_sync && store.appPrefs.sync_interval_mode !== "manual_only") {
@@ -597,7 +615,7 @@
             pendingPrefs = false;
             pendingItems = false;
             pendingRefreshAll = false;
-            if (store.isRecentLocalMutation()) return;
+            if (payload !== "ai_apply" && payload !== "ai_rollback" && store.isRecentLocalMutation()) return;
             if (doPrefs) {
               await store.refreshAppPrefs();
             }
@@ -690,6 +708,11 @@
       delete w.__tickliteStartFocusItem;
       delete w.__tickliteOpenSearch;
       delete w.__tickliteToggleFocus;
+      if (isTauriRuntime()) {
+        delete w.__tickliteOnPause;
+      }
+      unlistenUpdateProg?.();
+      unlistenSegSaved?.();
       delete w.__tickliteOnResume;
       delete w.__tickliteOnQuickBallDismissed;
       window.removeEventListener("hashchange", onHash);
@@ -873,7 +896,7 @@
       {:else if tb === "pomodoro"}
         <button type="button" aria-label={t("pomodoro")} class:active={store.activeTab === "pomodoro" && !store.commandPaletteOpen} onclick={() => { store.commandPaletteOpen = false; store.activeTab = "pomodoro"; store.refreshFocus(); }}>
           <span class="mbn-ico mbn-pomo">
-            {#if pomoRunning}
+            {#if pomoRunning || (store.focus && store.focus.phase !== "idle" && store.focus.elapsed_secs > 0)}
               <svg class="mbn-ring" viewBox="0 0 28 28" width={navIconsOnly ? 30 : 24} height={navIconsOnly ? 30 : 24} aria-hidden="true">
                 <circle cx="14" cy="14" r="11" fill="none" stroke="var(--rail-ring-track)" stroke-width="2.2" />
                 <circle
@@ -889,7 +912,7 @@
                   transform="rotate(-90 14 14)"
                 />
               </svg>
-              <span class="mbn-badge tabular">{pomoRemainMin}</span>
+              <span class="mbn-badge tabular" class:paused={!pomoRunning}>{pomoRemainMin}</span>
             {/if}
             <Icon name="pomodoro" size={navIconsOnly ? 22 : 17} />
           </span>
@@ -986,6 +1009,87 @@
   {/if}
 {/if}
 
+{#if store.demoModeActive && !isSecondaryRoute}
+  <button
+    type="button"
+    class="demo-mode-pill"
+    onclick={() => void store.toggleDemoMode(false)}
+    title={isEn() ? "Exit Demo Mode and return to personal DB" : "Выйти из демо-режима и вернуться к личной БД"}
+  >
+    <span>{isEn() ? "DEMO MODE · Exit" : "ДЕМО-РЕЖИМ · Выйти"}</span>
+  </button>
+{/if}
+
+{#if store.appUpdateInfo?.update_available && store.appUpdateDismissedVer !== store.appUpdateInfo.latest_version && !isSecondaryRoute}
+  {@const upd = store.appUpdateInfo}
+  <div class="update-banner hairline-panel" role="status">
+    <div class="ub-text">
+      <strong>{isEn() ? `Update v${upd.latest_version} available` : `Доступно обновление v${upd.latest_version}`}</strong>
+      {#if store.appUpdateBusy && store.appUpdateProgress}
+        <span class="ub-sub tabular">
+          {store.appUpdateProgress.stage === "verifying"
+            ? (isEn() ? "Verifying SHA-256…" : "Проверка SHA-256…")
+            : store.appUpdateProgress.stage === "backup"
+              ? (isEn() ? "Backing up DB…" : "Резервная копия БД…")
+              : `${store.appUpdateProgress.percent}%`}
+        </span>
+      {/if}
+    </div>
+    <div class="ub-actions">
+      <button
+        type="button"
+        class="ub-btn primary"
+        disabled={store.appUpdateBusy}
+        onclick={() => void store.installPendingUpdate()}
+      >
+        {store.appUpdateBusy ? "…" : isEn() ? "Install" : "Обновить"}
+      </button>
+      <button
+        type="button"
+        class="ub-btn ghost"
+        onclick={() => (store.appUpdateDismissedVer = upd.latest_version)}
+        aria-label={isEn() ? "Dismiss" : "Скрыть"}
+      >
+        ×
+      </button>
+    </div>
+  </div>
+{/if}
+
+{#if store.undoQueue.length > 0 && !isSecondaryRoute}
+  <div
+    class="undo-stack-wrap"
+    role="region"
+    aria-label={isEn() ? "Undo completed tasks" : "Отмена выполненных задач"}
+    onmouseenter={() => store.setUndoHover(true)}
+    onmouseleave={() => store.setUndoHover(false)}
+  >
+    {#each store.undoQueue.slice(0, 3) as entry (entry.id)}
+      {@const remainMs = Math.max(0, entry.expiresAt - store.undoNowMs)}
+      {@const pct = Math.max(0, Math.min(100, (remainMs / 10000) * 100))}
+      <div class="undo-pill hairline-panel">
+        <div class="undo-progress" style="width: {pct}%;"></div>
+        <span class="undo-txt">
+          {isEn() ? "Completed" : "Выполнено"}: <strong>{entry.title}</strong>
+          {#if entry.uids.length > 1}
+            <span class="undo-extra">+{entry.uids.length - 1}</span>
+          {/if}
+        </span>
+        <span class="undo-sec tabular">{Math.ceil(remainMs / 1000)}s</span>
+        <button type="button" class="toast-undo-btn" onclick={() => void store.undoEntry(entry.id)}>
+          {isEn() ? "Undo" : "Отменить"}
+        </button>
+        <button type="button" class="undo-x" onclick={() => store.dismissUndo(entry.id)} aria-label="Close">×</button>
+      </div>
+    {/each}
+    {#if store.undoQueue.length > 1}
+      <button type="button" class="undo-all-pill" onclick={() => void store.undoAllPending()}>
+        {isEn() ? `Undo all (${store.undoQueue.length})` : `Отменить все (${store.undoQueue.length})`}
+      </button>
+    {/if}
+  </div>
+{/if}
+
 {#if store.toastMsg}
   <div class="toast hairline-panel" role="status" aria-live="polite">
     <span class="toast-txt">{store.toastMsg}</span>
@@ -1062,6 +1166,147 @@
     font-size: 12.5px;
     font-weight: 700;
     min-height: 30px;
+  }
+  .demo-mode-pill {
+    position: fixed;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 150;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    background: #7c3aed;
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  }
+  .update-banner {
+    position: fixed;
+    top: 12px;
+    right: 16px;
+    z-index: 145;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border-color: var(--accent-border);
+    font-size: 12.5px;
+  }
+  .ub-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .ub-sub {
+    font-size: 11px;
+    color: var(--accent-text);
+  }
+  .ub-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ub-btn {
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ub-btn.primary {
+    background: var(--accent);
+    color: #fff;
+  }
+  .ub-btn.ghost {
+    color: var(--ink-muted);
+    padding: 2px 6px;
+  }
+  .undo-stack-wrap {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 22px;
+    z-index: 130;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+    max-width: min(460px, calc(100vw - 24px));
+    width: max-content;
+  }
+  .undo-pill {
+    pointer-events: auto;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 11px;
+    border-color: var(--accent-border);
+    font-size: 12.5px;
+    max-width: 100%;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  }
+  .undo-progress {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 3px;
+    background: var(--accent);
+    transition: width 0.15s linear;
+  }
+  .undo-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 240px;
+  }
+  .undo-extra {
+    margin-left: 4px;
+    font-size: 11px;
+    color: var(--accent-text);
+  }
+  .undo-sec {
+    font-size: 11px;
+    color: var(--ink-muted);
+    min-width: 22px;
+    text-align: right;
+  }
+  .undo-x {
+    color: var(--ink-muted);
+    font-size: 15px;
+    padding: 0 4px;
+  }
+  .undo-all-pill {
+    pointer-events: auto;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--bg-overlay);
+    border: 1px solid var(--border-strong);
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  :global(html.is-mobile-ui) .undo-stack-wrap {
+    bottom: calc(74px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    width: calc(100vw - 24px);
+  }
+  :global(html.is-mobile-ui) .undo-pill {
+    width: 100%;
+    justify-content: space-between;
+  }
+  :global(html.is-mobile-ui) .update-banner {
+    left: 12px;
+    right: 12px;
+    top: calc(10px + var(--mobile-safe-top, env(safe-area-inset-top, 0px)));
+  }
+  .mbn-badge.paused {
+    opacity: 0.65;
   }
   :global(html.is-mobile-ui) .shell {
     height: calc(100% - 60px - var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));

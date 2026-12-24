@@ -152,6 +152,17 @@ export function applyThemeVariables(prefs: AppPrefsDto) {
   root.dataset.fontScale = prefs.font_scale ?? "normal";
   root.lang = prefs.language === "en" ? "en" : "ru";
 
+  const fontChoice = prefs.ui_font ?? "default";
+  const fontStack =
+    fontChoice === "inter"
+      ? '"Inter", "Segoe UI Variable", system-ui, -apple-system, sans-serif'
+      : fontChoice === "google-sans"
+        ? '"Google Sans", "Product Sans", "Inter", "Segoe UI Variable", system-ui, sans-serif'
+        : fontChoice === "system"
+          ? 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+          : '"Segoe UI Variable", "Segoe UI", "Inter", system-ui, -apple-system, sans-serif';
+  root.style.setProperty("--font-sans", fontStack);
+
   const preset = getPresetMeta(theme);
   const cBg = normalizeHex(prefs.custom_background);
   const cFg = normalizeHex(prefs.custom_foreground);

@@ -1027,6 +1027,7 @@ pub fn pin_window_group(
 
     let mut affected = 0usize;
     let ext_wins = enumerate_desktop_windows(app);
+    let mut claimed = std::collections::HashSet::new();
     for m in &mut grp.windows {
         m.always_on_top = pinned;
         if m.kind == "ticklite" {
@@ -1042,7 +1043,8 @@ pub fn pin_window_group(
             }
         } else {
             #[cfg(target_os = "windows")]
-            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &claimed) {
+                claimed.insert(h);
                 apply_pin_to_hwnd(h, pinned);
                 affected += 1;
             }
@@ -2315,7 +2317,12 @@ fn resolve_ticklite_window_for_member(app: &AppHandle, m: &WindowGroupMemberDto)
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[DesktopWindowInfoDto]) -> Option<isize> {
+fn resolve_member_hwnd(
+    app: &AppHandle,
+    m: &WindowGroupMemberDto,
+    ext_wins: &[DesktopWindowInfoDto],
+    claimed: &std::collections::HashSet<isize>,
+) -> Option<isize> {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
     if m.kind == "ticklite" {
@@ -2325,7 +2332,8 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
         if !vis && !min {
             return None;
         }
-        return win.hwnd().ok().map(|h| h.0 as isize);
+        let h = win.hwnd().ok().map(|h| h.0 as isize)?;
+        return if claimed.contains(&h) { None } else { Some(h) };
     }
     let want_exe = m.exe_name.as_deref().unwrap_or("");
     let want_exp_key = m
@@ -2337,13 +2345,14 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
 
     if is_explorer_with_path {
         let key = want_exp_key.as_deref().unwrap();
-        // Match ONLY an Explorer window showing the exact same folder path (never blind CabinetWClass fallback).
+        // Match ONLY an unclaimed Explorer window showing the exact same folder path.
         return ext_wins
             .iter()
             .find(|w| {
                 w.kind == "external"
                     && w.exe_name.eq_ignore_ascii_case("explorer.exe")
                     && w.class_name == "CabinetWClass"
+                    && !claimed.contains(&w.hwnd)
                     && w.explorer_path
                         .as_deref()
                         .map(normalize_win_path_key)
@@ -2354,17 +2363,18 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
     }
 
     if let Some(h) = m.hwnd {
-        if h != 0 && unsafe { IsWindow(h as HWND) != 0 } {
+        if h != 0 && !claimed.contains(&h) && unsafe { IsWindow(h as HWND) != 0 } {
             let (exe_n, _) = win32_exe_info(h as HWND);
             if want_exe.is_empty() || exe_n.eq_ignore_ascii_case(want_exe) {
                 return Some(h);
             }
         }
     }
-    // Fallback match by exe_name + class_name / title snippet among currently open external windows
+    // Fallback match by exe_name + class_name / title snippet among currently open unclaimed external windows
     if let Some(want_exe) = m.exe_name.as_deref().filter(|s| !s.is_empty()) {
         if let Some(found) = ext_wins.iter().find(|w| {
             w.kind == "external"
+                && !claimed.contains(&w.hwnd)
                 && w.exe_name.eq_ignore_ascii_case(want_exe)
                 && (m.title.is_empty()
                     || w.title == m.title
@@ -2376,6 +2386,7 @@ fn resolve_member_hwnd(app: &AppHandle, m: &WindowGroupMemberDto, ext_wins: &[De
         if !want_exe.eq_ignore_ascii_case("explorer.exe") {
             if let Some(found) = ext_wins.iter().find(|w| {
                 w.kind == "external"
+                    && !claimed.contains(&w.hwnd)
                     && w.exe_name.eq_ignore_ascii_case(want_exe)
                     && m.class_name.as_deref().map(|c| c == w.class_name).unwrap_or(true)
             }) {
@@ -2495,8 +2506,10 @@ pub fn compute_window_groups_status(app: &AppHandle, groups: &[WindowGroupDto]) 
             #[cfg(target_os = "windows")]
             {
                 let mut live = Vec::new();
+                let mut claimed = std::collections::HashSet::new();
                 for m in &g.windows {
-                    if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+                    if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &claimed) {
+                        claimed.insert(h);
                         live.push(h);
                     }
                 }
@@ -2568,6 +2581,7 @@ pub fn capture_window_group_from_desktop(
 
 pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDto) -> WindowGroupDto {
     let all = enumerate_desktop_windows(app);
+    let mut claimed = std::collections::HashSet::new();
     for m in &mut grp.windows {
         if m.kind == "ticklite" {
             let label = match (m.target_kind.as_deref(), m.target_id.as_deref()) {
@@ -2575,14 +2589,16 @@ pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDt
                 (Some(tk), Some(tid)) => popout_label_for(tk, tid),
                 (None, Some(tid)) => tid.to_string(),
             };
-            if let Some(live) = all.iter().find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(label.as_str())) {
+            if let Some(live) = all.iter().find(|w| w.kind == "ticklite" && w.label.as_deref() == Some(label.as_str()) && !claimed.contains(&w.hwnd)) {
+                claimed.insert(live.hwnd);
                 if !live.is_minimized {
                     *m = desktop_win_to_member(live);
                 }
             }
         } else {
             #[cfg(target_os = "windows")]
-            if let Some(h) = resolve_member_hwnd(app, m, &all) {
+            if let Some(h) = resolve_member_hwnd(app, m, &all, &claimed) {
+                claimed.insert(h);
                 if let Some(live) = all.iter().find(|w| w.hwnd == h) {
                     if !live.is_minimized {
                         let prev_exp = m.explorer_path.clone();
@@ -2634,10 +2650,12 @@ pub fn toggle_window_group_by_id(
         let ignore_main = !group_includes_main && caller_label == Some("main");
 
         let mut existing_pairs: Vec<(usize, isize)> = Vec::new();
+        let mut claimed_existing: std::collections::HashSet<isize> = std::collections::HashSet::new();
         let mut missing_ticklite_indices: Vec<usize> = Vec::new();
         let mut missing_explorer_indices: Vec<usize> = Vec::new();
         for (idx, m) in grp.windows.iter().enumerate() {
-            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins) {
+            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &claimed_existing) {
+                claimed_existing.insert(h);
                 existing_pairs.push((idx, h));
             } else if m.kind == "ticklite" {
                 missing_ticklite_indices.push(idx);
@@ -2890,9 +2908,11 @@ pub fn toggle_window_group_by_id(
             }
 
             // Promote ALL group windows atomically above external apps in one pass so 1st click opens every window without geometry shift
+            // BL-116: Detect colliding/identical member rects (e.g. 2 windows saved at [1,1,852,709]) and apply non-destructive cascade offset (+32,+32) so no window is buried 100%.
             #[cfg(target_os = "windows")]
             {
                 let mut plan = Vec::with_capacity(live_pairs.len());
+                let mut used_rects: Vec<(i32, i32, u32, u32)> = Vec::new();
                 for &(idx, h) in &live_pairs {
                     let m = &grp.windows[idx];
                     let (min_w, min_h) = if m.kind == "ticklite" {
@@ -2904,7 +2924,40 @@ pub fn toggle_window_group_by_id(
                     } else {
                         (120u32, 50u32)
                     };
-                    let (cx, cy, cw, ch) = clamp_bounds_to_monitors(app, m.x, m.y, m.width, m.height, min_w, min_h);
+                    let (mut cx, mut cy, cw, ch) = clamp_bounds_to_monitors(app, m.x, m.y, m.width, m.height, min_w, min_h);
+                    if !m.maximized {
+                        let mut bumps = 0i32;
+                        while bumps < 8
+                            && used_rects.iter().any(|&(ux, uy, uw, uh)| {
+                                (ux - cx).abs() <= 6
+                                    && (uy - cy).abs() <= 6
+                                    && uw.abs_diff(cw) <= 12
+                                    && uh.abs_diff(ch) <= 12
+                            })
+                        {
+                            cx += 36;
+                            cy += 36;
+                            let (ncx, ncy, _, _) = clamp_bounds_to_monitors(app, cx, cy, cw, ch, min_w, min_h);
+                            cx = ncx;
+                            cy = ncy;
+                            bumps += 1;
+                        }
+                        if bumps > 0 {
+                            diag::log_trace(
+                                "window_groups",
+                                "collision_cascade",
+                                "Auto-cascaded colliding window group member rect",
+                                serde_json::json!({
+                                    "group_id": grp.id,
+                                    "title": m.title,
+                                    "bumps": bumps,
+                                    "orig": [m.x, m.y, m.width, m.height],
+                                    "adjusted": [cx, cy, cw, ch],
+                                }),
+                            );
+                        }
+                        used_rects.push((cx, cy, cw, ch));
+                    }
                     let lbl = m.target_id.clone().unwrap_or_else(|| m.title.clone());
                     plan.push((h as HWND, cx, cy, cw, ch, m.maximized, m.always_on_top, lbl));
                 }

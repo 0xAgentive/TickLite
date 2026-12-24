@@ -181,6 +181,95 @@ impl FocusStateMachine {
         }
     }
 
+    pub fn set_mode(&mut self, mode: FocusMode) -> Vec<FocusTransition> {
+        let mut transitions = Vec::new();
+        if self.phase != FocusPhase::Idle && self.mode == FocusMode::Pomodoro && self.elapsed_secs > 0 {
+            transitions.push(FocusTransition {
+                signal: FocusSignal::PomoStop,
+                item_uid: self.linked_item_uid.clone(),
+                item_title: self.linked_item_title.clone(),
+                duration_secs: self.elapsed_secs,
+                completed_in_cycle: self.completed_in_cycle,
+            });
+        }
+        self.mode = mode;
+        self.phase = FocusPhase::Idle;
+        self.running = false;
+        self.elapsed_secs = 0;
+        self.target_secs = if mode == FocusMode::Pomodoro {
+            self.config.pomo_minutes * 60
+        } else {
+            0
+        };
+        transitions
+    }
+
+    pub fn take_segment_if_meaningful(&mut self, min_secs: u32) -> Option<FocusCompletionEvent> {
+        let is_work = matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch);
+        if !is_work || self.elapsed_secs < min_secs {
+            return None;
+        }
+        let elapsed = self.elapsed_secs;
+        let evt = FocusCompletionEvent {
+            item_uid: self.linked_item_uid.clone(),
+            mode: self.mode,
+            duration_secs: elapsed,
+            phase_finished: self.phase,
+            transitions: Vec::new(),
+        };
+        self.elapsed_secs = 0;
+        Some(evt)
+    }
+
+    pub fn stop_with_save(&mut self, save: bool) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
+        let saved_evt = if save && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) && self.elapsed_secs > 0 {
+            Some(FocusCompletionEvent {
+                item_uid: self.linked_item_uid.clone(),
+                mode: self.mode,
+                duration_secs: self.elapsed_secs,
+                phase_finished: self.phase,
+                transitions: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let transitions = self.stop_series();
+        (saved_evt, transitions)
+    }
+
+    pub fn switch_task_with_segment(
+        &mut self,
+        item_uid: Option<String>,
+        item_title: Option<String>,
+        min_save_secs: u32,
+    ) -> Option<FocusCompletionEvent> {
+        let changing_task = self.linked_item_uid != item_uid;
+        let saved = if changing_task && (self.running || self.elapsed_secs >= min_save_secs) {
+            self.take_segment_if_meaningful(min_save_secs)
+        } else {
+            None
+        };
+        self.linked_item_uid = item_uid;
+        self.linked_item_title = item_title;
+        saved
+    }
+
+    pub fn start_focus_with_segment(
+        &mut self,
+        item_uid: Option<String>,
+        item_title: Option<String>,
+        min_save_secs: u32,
+    ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
+        let changing_task = item_uid.is_some() && self.linked_item_uid != item_uid;
+        let saved = if changing_task && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) {
+            self.take_segment_if_meaningful(min_save_secs)
+        } else {
+            None
+        };
+        let transitions = self.start_focus(item_uid, item_title);
+        (saved, transitions)
+    }
+
     pub fn start_focus(&mut self, item_uid: Option<String>, item_title: Option<String>) -> Vec<FocusTransition> {
         if item_uid.is_some() {
             self.linked_item_uid = item_uid;
@@ -890,6 +979,78 @@ mod tests {
         assert_eq!(tr2.len(), 2);
         assert_eq!(tr2[0].signal, FocusSignal::BreakEnd { is_long: true });
         assert_eq!(tr2[1].signal, FocusSignal::PomoStart);
+    }
+
+    #[test]
+    fn stopwatch_reset_and_set_mode_allows_return_to_pomodoro() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 25;
+        let mut sm = FocusStateMachine::new(cfg);
+
+        sm.start_stopwatch(Some("t1".into()), Some("Task 1".into()));
+        for _ in 0..75 {
+            sm.tick_one_sec();
+        }
+        assert_eq!(sm.mode, FocusMode::Stopwatch);
+        assert_eq!(sm.phase, FocusPhase::Stopwatch);
+
+        let _ = sm.reset();
+        assert_eq!(sm.phase, FocusPhase::Idle);
+        assert!(!sm.running);
+        assert_eq!(sm.elapsed_secs, 0);
+
+        // Switching back to Pomodoro resets mode, phase, and target cleanly
+        let _ = sm.set_mode(FocusMode::Pomodoro);
+        assert_eq!(sm.mode, FocusMode::Pomodoro);
+        assert_eq!(sm.phase, FocusPhase::Idle);
+        assert!(!sm.running);
+        assert_eq!(sm.target_secs, 25 * 60);
+
+        let tr = sm.start_focus(Some("t1".into()), Some("Task 1".into()));
+        assert_eq!(sm.phase, FocusPhase::Focus);
+        assert!(sm.running);
+        assert_eq!(tr.len(), 1);
+    }
+
+    #[test]
+    fn stop_with_save_and_mid_tick_switch_avoid_double_counting() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 25;
+        let mut sm = FocusStateMachine::new(cfg);
+
+        sm.start_focus(Some("a".into()), Some("Task A".into()));
+        for _ in 0..180 {
+            sm.tick_one_sec();
+        }
+        let seg1 = sm
+            .switch_task_with_segment(Some("b".into()), Some("Task B".into()), 60)
+            .expect("must save Task A segment >= 60s");
+        assert_eq!(seg1.item_uid.as_deref(), Some("a"));
+        assert_eq!(seg1.duration_secs, 180);
+        // Elapsed resets to 0 so Task B does not double-count Task A's 180s
+        assert_eq!(sm.elapsed_secs, 0);
+        assert!(sm.running);
+        assert_eq!(sm.linked_item_uid.as_deref(), Some("b"));
+
+        // Work 90s on Task B, then Stop & Save
+        for _ in 0..90 {
+            sm.tick_one_sec();
+        }
+        let (saved_b, _tr) = sm.stop_with_save(true);
+        let seg2 = saved_b.expect("stop_with_save(true) must emit segment");
+        assert_eq!(seg2.item_uid.as_deref(), Some("b"));
+        assert_eq!(seg2.duration_secs, 90);
+        assert_eq!(sm.phase, FocusPhase::Idle);
+        assert_eq!(sm.elapsed_secs, 0);
+
+        // Stop & Discard emits None
+        sm.start_focus(Some("c".into()), Some("Task C".into()));
+        for _ in 0..120 {
+            sm.tick_one_sec();
+        }
+        let (discarded, _) = sm.stop_with_save(false);
+        assert!(discarded.is_none());
+        assert_eq!(sm.phase, FocusPhase::Idle);
     }
 
     #[test]

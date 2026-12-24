@@ -418,9 +418,9 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                 }
             }
 
-            // Poll reminder queue every 15s
+            // Poll reminder queue every 15s (on Desktop only; on Android, Kotlin ReminderScheduler owns reminder_queue alarms so Rust must never mark them fired prematurely).
+            #[cfg(desktop)]
             if tick_counter % 15 == 0 {
-                #[cfg(desktop)]
                 let main_focused = app_bg
                     .get_webview_window("main")
                     .map(|w| {
@@ -429,8 +429,6 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             && w.is_focused().unwrap_or(false)
                     })
                     .unwrap_or(false);
-                #[cfg(not(desktop))]
-                let main_focused = false;
 
                 if let Ok(mut db) = state.db.lock() {
                     let app_prefs = db.get_app_prefs().unwrap_or_default();
@@ -519,9 +517,11 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                 }
             }
 
-            // Bidirectional Obsidian Vault Sync poller (desktop only, every 6s when enabled)
+            // Bidirectional Obsidian Vault Sync poller (desktop only, every 6s when enabled; skipped in Demo Mode)
             #[cfg(desktop)]
-            if tick_counter % 6 == 0 {
+            if tick_counter % 6 == 0
+                && !state.demo_mode.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 crate::desktop::poll_obsidian_sync_tick(&app_bg, &state);
             }
         }
@@ -555,6 +555,9 @@ fn spawn_remote_ai_worker(app: AppHandle) {
 
             let cfg_opt = {
                 let state = app.state::<SharedState>();
+                if state.demo_mode.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let res = state.db.lock().ok().and_then(|db| {
                     let endpoint = db.get_setting("sync_endpoint").ok().flatten().unwrap_or_default();
                     let token = db.get_setting("sync_token").ok().flatten().unwrap_or_default();

@@ -1040,6 +1040,192 @@ pub fn compute_statistics_bundle(
         None
     };
 
+    let week_detail = if norm_period == "week" {
+        let mut days = Vec::with_capacity(7);
+        let mut best_day: Option<(String, i64)> = None;
+        let mut worst_day: Option<(String, i64)> = None;
+        for offset in 0..span_days.min(7) {
+            let d = from_date + Duration::days(offset);
+            let comp = daily_tasks_done.get(&d).copied().unwrap_or(0);
+            let cr = daily_tasks_created.get(&d).copied().unwrap_or(0);
+            let fmin = daily_focus_sec.get(&d).copied().unwrap_or(0) / 60;
+            let pomo = daily_focus_cnt.get(&d).copied().unwrap_or(0);
+            let hdone = daily_habits_done.get(&d).copied().unwrap_or(0);
+            let lbl = format!("{} {}", weekday_ru(d.weekday()), d.format("%d.%m"));
+            if best_day.as_ref().map(|(_, v)| comp > *v).unwrap_or(true) {
+                best_day = Some((lbl.clone(), comp));
+            }
+            if worst_day.as_ref().map(|(_, v)| comp < *v).unwrap_or(true) {
+                worst_day = Some((lbl.clone(), comp));
+            }
+            days.push(StatsWeekDayDto {
+                date: d.format("%Y-%m-%d").to_string(),
+                label: lbl,
+                weekday_idx: d.weekday().num_days_from_monday(),
+                completed: comp,
+                planned: cr,
+                focus_minutes: fmin,
+                pomo_count: pomo,
+                habits_done: hdone,
+                habits_total: active_habits_count,
+            });
+        }
+        let mut habits_grid = Vec::new();
+        for h in habits_list.iter().filter(|h| h.status == "active").take(12) {
+            let mut hdays = Vec::with_capacity(7);
+            let mut done_cnt = 0i64;
+            let stamps = habit_all_stamps.get(&h.uid);
+            for offset in 0..span_days.min(7) {
+                let d = from_date + Duration::days(offset);
+                let st = d.format("%Y%m%d").to_string().parse::<i64>().unwrap_or(0);
+                let ok = stamps.map(|v| v.contains(&st)).unwrap_or(false);
+                if ok {
+                    done_cnt += 1;
+                }
+                hdays.push(ok);
+            }
+            habits_grid.push(StatsWeekHabitRowDto {
+                uid: h.uid.clone(),
+                name: h.name.clone(),
+                icon: h.icon.clone(),
+                color: h.color.clone(),
+                days: hdays,
+                done_count: done_cnt,
+            });
+        }
+        Some(StatsWeekDetailDto {
+            days,
+            best_day_label: best_day.as_ref().map(|(l, _)| l.clone()),
+            best_day_completed: best_day.map(|(_, v)| v).unwrap_or(0),
+            worst_day_label: worst_day.as_ref().map(|(l, _)| l.clone()),
+            worst_day_completed: worst_day.map(|(_, v)| v).unwrap_or(0),
+            prev_week_completed: prev_completed,
+            prev_week_focus_minutes: prev_focus_sec / 60,
+            habits_grid,
+        })
+    } else {
+        None
+    };
+
+    let month_detail = if norm_period == "month" {
+        let mut calendar_cells = Vec::new();
+        let mut active_days = 0i64;
+        let mut weeks = Vec::new();
+        let mut w_start = from_date;
+        let mut w_idx = 1usize;
+        while w_start <= to_date {
+            let w_end = (w_start + Duration::days(6)).min(to_date);
+            let mut w_comp = 0i64;
+            let mut w_fsec = 0i64;
+            let mut w_pomo = 0i64;
+            let mut d = w_start;
+            while d <= w_end {
+                let comp = daily_tasks_done.get(&d).copied().unwrap_or(0);
+                let fsec = daily_focus_sec.get(&d).copied().unwrap_or(0);
+                let fmin = fsec / 60;
+                let pomo = daily_focus_cnt.get(&d).copied().unwrap_or(0);
+                let hdone = daily_habits_done.get(&d).copied().unwrap_or(0);
+                if comp > 0 || fmin > 0 || hdone > 0 {
+                    active_days += 1;
+                }
+                w_comp += comp;
+                w_fsec += fsec;
+                w_pomo += pomo;
+                calendar_cells.push(StatsHeatmapCell {
+                    date: d.format("%Y-%m-%d").to_string(),
+                    focus_minutes: fmin,
+                    pomo_count: pomo,
+                    tasks_completed: comp,
+                    habits_done: hdone,
+                    level: heatmap_level(fmin, comp),
+                });
+                d += Duration::days(1);
+            }
+            weeks.push(StatsMonthWeekBucketDto {
+                label: format!("W{w_idx}"),
+                from_date: w_start.format("%d.%m").to_string(),
+                to_date: w_end.format("%d.%m").to_string(),
+                completed: w_comp,
+                focus_minutes: w_fsec / 60,
+                pomo_count: w_pomo,
+            });
+            w_idx += 1;
+            w_start = w_end + Duration::days(1);
+        }
+        Some(StatsMonthDetailDto {
+            weeks,
+            calendar_cells,
+            prev_month_completed: prev_completed,
+            prev_month_focus_minutes: prev_focus_sec / 60,
+            active_days,
+            total_days: span_days,
+        })
+    } else {
+        None
+    };
+
+    let year_detail = if norm_period == "year" || norm_period == "all" {
+        let mut month_buckets: BTreeMap<(i32, u32), (i64, i64, i64)> = BTreeMap::new();
+        let mut active_days = 0i64;
+        let mut best_streak = 0i64;
+        let mut cur_streak = 0i64;
+        let mut d = heat_start;
+        while d <= local_today {
+            let comp = daily_tasks_done.get(&d).copied().unwrap_or(0);
+            let fsec = daily_focus_sec.get(&d).copied().unwrap_or(0);
+            let pomo = daily_focus_cnt.get(&d).copied().unwrap_or(0);
+            let hdone = daily_habits_done.get(&d).copied().unwrap_or(0);
+            let entry = month_buckets.entry((d.year(), d.month())).or_insert((0, 0, 0));
+            entry.0 += comp;
+            entry.1 += fsec;
+            entry.2 += pomo;
+            if comp > 0 || fsec >= 60 || hdone > 0 {
+                active_days += 1;
+                cur_streak += 1;
+                if cur_streak > best_streak {
+                    best_streak = cur_streak;
+                }
+            } else {
+                cur_streak = 0;
+            }
+            d += Duration::days(1);
+        }
+        let mut best_month: Option<(String, i64)> = None;
+        let months: Vec<StatsYearMonthBucketDto> = month_buckets
+            .into_iter()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|((y, m), (comp, fsec, pomo))| {
+                let lbl = format!("{m:02}.{y:04}");
+                if best_month.as_ref().map(|(_, v)| comp > *v).unwrap_or(true) {
+                    best_month = Some((lbl.clone(), comp));
+                }
+                StatsYearMonthBucketDto {
+                    month_key: format!("{y:04}-{m:02}"),
+                    label: lbl,
+                    completed: comp,
+                    focus_minutes: fsec / 60,
+                    pomo_count: pomo,
+                }
+            })
+            .collect();
+        let mut top_lists = by_list.clone();
+        top_lists.truncate(6);
+        Some(StatsYearDetailDto {
+            months,
+            best_month_label: best_month.as_ref().map(|(l, _)| l.clone()),
+            best_month_completed: best_month.map(|(_, v)| v).unwrap_or(0),
+            best_streak_days: best_streak,
+            active_days,
+            top_lists,
+        })
+    } else {
+        None
+    };
+
     Ok(StatisticsBundleDto {
         period: norm_period.to_string(),
         from_date: from_date.format("%Y-%m-%d").to_string(),
@@ -1111,6 +1297,9 @@ pub fn compute_statistics_bundle(
             habits: habit_rows,
         },
         day_detail,
+        week_detail,
+        month_detail,
+        year_detail,
     })
 }
 

@@ -251,21 +251,60 @@
   <div class="st-subhead" style="margin-top:6px">{isEn() ? "Theme Palette (Antigravity style)" : "Палитра темы (как в Antigravity)"}</div>
   <div class="ag-theme-panel">
     <div class="ag-row">
+      <span class="ag-lbl">{isEn() ? "UI Font" : "Шрифт интерфейса"}</span>
+      <div class="ag-ctrl">
+        <select
+          class="ag-select"
+          value={store.appPrefs.ui_font ?? "default"}
+          onchange={(e) =>
+            store.saveAppPrefs({
+              ui_font: (e.currentTarget as HTMLSelectElement).value as AppPrefsDto["ui_font"],
+            })}
+        >
+          <option value="default">{isEn() ? "Default (Segoe UI)" : "По умолчанию (Segoe UI)"}</option>
+          <option value="system">System UI</option>
+          <option value="inter">Inter</option>
+          <option value="google-sans">Google Sans</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="ag-row">
       <span class="ag-lbl">Preset</span>
       <div class="ag-ctrl">
-        {#if hasCustomColors}
+        {#if hasCustomColors || store.appPrefs.active_custom_profile_id}
           <button type="button" class="ag-reset-btn" onclick={resetCustomColors} title={isEn() ? "Reset custom colors to preset" : "Сбросить пользовательские цвета к пресету"}>
             ↺
           </button>
         {/if}
         <select
           class="ag-select"
-          value={store.appPrefs.theme}
-          onchange={(e) => onSelectTheme((e.currentTarget as HTMLSelectElement).value as AppPrefsDto["theme"])}
+          value={store.appPrefs.active_custom_profile_id ? `profile:${store.appPrefs.active_custom_profile_id}` : `preset:${store.appPrefs.theme}`}
+          onchange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value;
+            if (val.startsWith("profile:")) {
+              const id = val.slice("profile:".length);
+              const prof = savedProfiles.find((p) => p.id === id);
+              if (prof) void applyThemeProfile(prof);
+            } else if (val.startsWith("preset:")) {
+              const presetId = val.slice("preset:".length) as AppPrefsDto["theme"];
+              onSelectTheme(presetId);
+              void store.saveAppPrefs({ active_custom_profile_id: null });
+            }
+          }}
         >
-          {#each THEME_PRESETS as preset (preset.id)}
-            <option value={preset.id}>{preset.name}</option>
-          {/each}
+          <optgroup label={isEn() ? "Built-in themes" : "Встроенные темы"}>
+            {#each THEME_PRESETS as preset (preset.id)}
+              <option value={`preset:${preset.id}`}>{preset.name}</option>
+            {/each}
+          </optgroup>
+          {#if savedProfiles.length > 0}
+            <optgroup label={isEn() ? "Saved custom profiles" : "Пользовательские профили"}>
+              {#each savedProfiles as prof (prof.id)}
+                <option value={`profile:${prof.id}`}>{prof.name}</option>
+              {/each}
+            </optgroup>
+          {/if}
         </select>
       </div>
     </div>
@@ -502,8 +541,19 @@
   </div>
 
   <div class="st-card">
-    <div class="card-title">{isEn() ? "Task detail section order" : "Порядок блоков в карточке задачи"}</div>
-    <div class="st-note">{isEn() ? "Controls section order in the task detail pane (Notes, Checklist, Subtasks)." : "Определяет порядок секций в правой панели задачи («Заметки», «Чек-лист», «Подзадачи»)."}</div>
+    <div class="card-title">{isEn() ? "Task Card Layout" : "Макет карточки задачи"}</div>
+    <div class="st-row" style="padding:4px 0 8px;">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Show extracted link chips under title" : "Показывать чипсы ссылок под заголовком"}</div>
+        <div class="st-note">{isEn() ? "Off by default to keep header compact; links remain clickable in Notes & Checklist." : "По умолчанию выключено для компактной шапки; ссылки всегда кликабельны в Заметках и Чек-листе."}</div>
+      </div>
+      <input
+        type="checkbox"
+        checked={Boolean(store.appPrefs.show_title_links)}
+        onchange={(e) => store.saveAppPrefs({ show_title_links: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-note">{isEn() ? "Controls global section order across main window, popouts, and mobile (Notes, Checklist, Subtasks)." : "Задаёт глобальный порядок секций в главном окне, отдельных окнах и на телефоне («Заметки», «Чек-лист», «Подзадачи»)."}</div>
     <div class="sec-order-list">
       {#each currentDetailOrder() as secId, i (secId)}
         <div class="sec-order-row">

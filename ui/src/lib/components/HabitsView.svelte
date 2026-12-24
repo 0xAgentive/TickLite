@@ -10,6 +10,7 @@
   import { isEn, t } from "../i18n.svelte";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
+  import { triggerHaptic } from "../haptics";
   import HabitQuickModals from "./HabitQuickModals.svelte";
   import Icon from "./Icon.svelte";
 
@@ -330,12 +331,19 @@
                       store.habits = await api.toggleHabitToday(h.uid);
                       if (!wasDone) {
                         store.playDoneSound();
+                        triggerHaptic("complete");
                       }
                       await store.notifyMutated({ sync: true, invalidate: true, habits: true });
                     }}
                     title={isEn() ? "Check in today" : "Отметить сегодня"}
                   >
-                    {#if h.checked_today}<Icon name="check" size={14} strokeWidth={2.5} color="#fff" />{:else}<span class="h-emoji-sm">{hIco}</span>{/if}
+                    {#if h.checked_today}
+                      <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3.2 8.4L6.4 11.6L12.8 4.8" />
+                      </svg>
+                    {:else}
+                      <span class="h-emoji-sm">{hIco}</span>
+                    {/if}
                   </button>
 
                   <div class="h-main">

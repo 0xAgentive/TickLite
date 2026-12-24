@@ -2,65 +2,100 @@ import { api, type FocusSnapshot } from "./api";
 
 const AUDIO_SRC = "/audio/pink_noise.mp3";
 
+/**
+ * Pure Web Audio API pink-noise engine (no HTMLAudioElement).
+ * Ensures WebView2 / Chromium NEVER registers a phantom Windows SMTC media session
+ * ("Microsoft Edge: TickLite") in the Notification Center or MediaControlCard (BL-108).
+ */
 class PinkNoiseEngine {
   playing = $state(false);
   volume = $state(45);
   error = $state<string | null>(null);
 
-  private audio: HTMLAudioElement | null = null;
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
-  private sourceAttached = false;
+  private buffer: AudioBuffer | null = null;
+  private source: AudioBufferSourceNode | null = null;
+  private loadPromise: Promise<AudioBuffer | null> | null = null;
   private manualOverride: "none" | "playing" | "paused" = "none";
   private pauseExternalOnPlay = false;
   private lastSig = "";
   private pauseTimer: ReturnType<typeof setTimeout> | undefined;
 
-  private ensureAudio(): HTMLAudioElement | null {
-    if (typeof window === "undefined" || typeof Audio === "undefined") return null;
-    if (!this.audio) {
-      const el = new Audio(AUDIO_SRC);
-      el.loop = true;
-      el.preload = "auto";
-      el.volume = Math.max(0, Math.min(1, this.volume / 100));
-      el.addEventListener("ended", () => {
-        // Extra safety in case WebView ever ignores loop
-        el.currentTime = 0;
-        void el.play().catch(() => {});
-      });
-      el.addEventListener("error", () => {
-        this.error = "Не удалось загрузить pink_noise.mp3";
-        this.playing = false;
-      });
-      this.audio = el;
+  private ensureContext(): AudioContext | null {
+    if (typeof window === "undefined") return null;
+    if (!this.ctx) {
+      const Ctor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return null;
+      this.ctx = new Ctor();
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(Math.max(0.0001, this.volume / 100), this.ctx.currentTime);
+      g.connect(this.ctx.destination);
+      this.gain = g;
     }
-    return this.audio;
+    return this.ctx;
   }
 
-  private ensureGraph(el: HTMLAudioElement) {
-    if (this.sourceAttached || typeof window === "undefined") return;
-    const Ctor =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) return;
-    try {
-      const ctx = new Ctor();
-      const src = ctx.createMediaElementSource(el);
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(Math.max(0.0001, this.volume / 100), ctx.currentTime);
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      el.volume = 1;
-      this.ctx = ctx;
-      this.gain = gain;
-      this.sourceAttached = true;
-    } catch {
-      // Fallback to direct HTMLAudioElement volume control
+  private async ensureBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
+    if (this.buffer) return this.buffer;
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const res = await fetch(AUDIO_SRC);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const raw = await res.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(raw);
+        this.buffer = decoded;
+        return decoded;
+      } catch (e) {
+        // Fallback: synthesize smooth procedural pink noise buffer (4s seamless loop)
+        try {
+          const sampleRate = ctx.sampleRate || 44100;
+          const length = sampleRate * 4;
+          const out = ctx.createBuffer(1, length, sampleRate);
+          const data = out.getChannelData(0);
+          let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+          for (let i = 0; i < length; i++) {
+            const white = Math.random() * 2 - 1;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            data[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.04;
+            b6 = white * 0.115926;
+          }
+          this.buffer = out;
+          this.error = null;
+          return out;
+        } catch {
+          this.error = e instanceof Error ? e.message : "Не удалось загрузить pink_noise.mp3";
+          return null;
+        }
+      } finally {
+        this.loadPromise = null;
+      }
+    })();
+    return this.loadPromise;
+  }
+
+  private stopSourceNode() {
+    if (this.source) {
+      try {
+        this.source.stop();
+        this.source.disconnect();
+      } catch (_err) {
+        this.source = null;
+      }
+      this.source = null;
     }
   }
 
   private applyGain(targetRatio: number, rampMs = 280) {
-    const clamped = Math.max(0, Math.min(1, targetRatio));
+    const clamped = Math.max(0.0001, Math.min(1, targetRatio));
     if (this.ctx && this.gain) {
       try {
         if (this.ctx.state === "suspended") {
@@ -68,15 +103,11 @@ class PinkNoiseEngine {
         }
         const now = this.ctx.currentTime;
         this.gain.gain.cancelScheduledValues(now);
-        this.gain.gain.setValueAtTime(this.gain.gain.value, now);
+        this.gain.gain.setValueAtTime(Math.max(0.0001, this.gain.gain.value), now);
         this.gain.gain.linearRampToValueAtTime(clamped, now + rampMs / 1000);
-        return;
-      } catch {
-        // fallback below
+      } catch (err) {
+        this.error = err instanceof Error ? err.message : "Audio gain update failed";
       }
-    }
-    if (this.audio) {
-      this.audio.volume = clamped;
     }
   }
 
@@ -85,8 +116,6 @@ class PinkNoiseEngine {
     this.volume = next;
     if (this.playing) {
       this.applyGain(next / 100, 120);
-    } else if (this.audio && !this.sourceAttached) {
-      this.audio.volume = next / 100;
     }
   }
 
@@ -96,22 +125,28 @@ class PinkNoiseEngine {
     }
     const shouldPauseExternal = pauseExternal ?? this.pauseExternalOnPlay;
     clearTimeout(this.pauseTimer);
-    const el = this.ensureAudio();
-    if (!el) return;
-    this.ensureGraph(el);
+    const ctx = this.ensureContext();
+    if (!ctx || !this.gain) return;
     this.error = null;
     try {
-      if (this.ctx && this.ctx.state === "suspended") {
-        await this.ctx.resume();
+      if (ctx.state === "suspended") {
+        await ctx.resume();
       }
-      if (this.gain && this.ctx) {
-        this.gain.gain.setValueAtTime(0.001, this.ctx.currentTime);
-      } else {
-        el.volume = Math.max(0, Math.min(1, this.volume / 100));
+      const buf = await this.ensureBuffer(ctx);
+      if (!buf) {
+        this.playing = false;
+        return;
       }
-      await el.play();
+      this.stopSourceNode();
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      src.connect(this.gain);
+      this.gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      src.start(0);
+      this.source = src;
       this.playing = true;
-      this.applyGain(this.volume / 100, 350);
+      this.applyGain(this.volume / 100, 320);
       if (shouldPauseExternal) {
         void api.pauseExternalMedia();
       }
@@ -123,20 +158,20 @@ class PinkNoiseEngine {
 
   pause(fade = true) {
     clearTimeout(this.pauseTimer);
-    if (!this.audio) {
+    if (!this.source) {
       this.playing = false;
       return;
     }
     this.playing = false;
     if (fade && this.ctx && this.gain) {
-      this.applyGain(0, 260);
+      this.applyGain(0.0001, 240);
       this.pauseTimer = setTimeout(() => {
         if (!this.playing) {
-          this.audio?.pause();
+          this.stopSourceNode();
         }
-      }, 280);
+      }, 260);
     } else {
-      this.audio.pause();
+      this.stopSourceNode();
     }
   }
 
@@ -163,7 +198,6 @@ class PinkNoiseEngine {
     const prevSig = this.lastSig;
     this.lastSig = sig;
     if (!prevSig) {
-      // Initial snapshot hydration: start automatically only if actively running focus with auto-enabled
       if (cfg.pink_noise_auto && snap.running && (snap.phase === "focus" || snap.phase === "stopwatch")) {
         void this.play(vol);
       }

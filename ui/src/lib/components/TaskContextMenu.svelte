@@ -9,13 +9,13 @@
   import { isEn, t } from "../i18n.svelte";
   import { platform } from "../platform.svelte";
   import RecurrencePicker from "./RecurrencePicker.svelte";
+  import DateTimePicker from "./DateTimePicker.svelte";
   import Icon from "./Icon.svelte";
 
   let menuEl: HTMLDivElement | undefined = $state();
   let subMode = $state<"main" | "move" | "tags" | "parent" | "focus" | "customDate" | "repeat" | "due" | "priority">("main");
   let newSubtaskTitle = $state("");
   let addingSubtask = $state(false);
-  let customDateVal = $state("");
   let parentSearch = $state("");
   let extraParentCands = $state.raw<import("../api").ItemSummaryDto[]>([]);
   let clampedPos = $state({ x: 8, y: 8 });
@@ -133,21 +133,18 @@
     }
   }
 
-  async function submitCustomDate() {
+  async function applyCustomDateIso(iso: string | null, allDay: boolean) {
     const cm = store.contextMenu;
-    if (!cm || !customDateVal) return;
-    const d = new Date(customDateVal);
+    if (!cm) return;
     const uids = [...activeUids];
     const refUid = refreshTargetUid(uids[0]);
     close();
-    if (!Number.isNaN(d.getTime())) {
-      if (uids.length > 1) {
-        await api.bulkUpdateItems({ uids, action: "set_due", due_at: d.toISOString(), all_day: false });
-        await store.refreshAfterMutation();
-      } else {
-        await api.setItemDue(uids[0], d.toISOString(), false);
-        await store.refreshAfterMutation(refUid);
-      }
+    if (uids.length > 1) {
+      await api.bulkUpdateItems({ uids, action: "set_due", due_at: iso, all_day: allDay });
+      await store.refreshAfterMutation();
+    } else {
+      await api.setItemDue(uids[0], iso, allDay);
+      await store.refreshAfterMutation(refUid);
     }
   }
 
@@ -264,21 +261,50 @@
         </div>
         <div class="icon-strip">
           {#each store.datePresets.filter((p) => p.enabled) as preset (preset.id)}
-            <button class="strip-btn" onclick={() => applyPresetDate(preset)} title={preset.label}>
-              {#if preset.id === "today"}<Icon name="sun" size={14} />
-              {:else if preset.id === "tonight"}<Icon name="moon" size={14} />
-              {:else if preset.id === "tomorrow"}<Icon name="sunrise" size={14} />
-              {:else if preset.id === "next_week"}<span class="strip-txt">+7</span>
-              {:else}<Icon name="clock" size={14} />
-              {/if}
-            </button>
+            {@const pinId = preset.id === "today" ? "due_today" : preset.id === "tonight" ? "due_tonight" : preset.id === "tomorrow" ? "due_tomorrow" : preset.id === "next_week" ? "due_next_week" : "due_custom_time"}
+            <div class="strip-cell">
+              <button class="strip-btn" onclick={() => applyPresetDate(preset)} title={preset.label}>
+                {#if preset.id === "today"}<Icon name="sun" size={14} />
+                {:else if preset.id === "tonight"}<Icon name="moon" size={14} />
+                {:else if preset.id === "tomorrow"}<Icon name="sunrise" size={14} />
+                {:else if preset.id === "next_week"}<span class="strip-txt">+7</span>
+                {:else}<Icon name="clock" size={14} />
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="strip-pin-dot"
+                class:pinned={isPinnedAction(pinId)}
+                onclick={(e) => { e.stopPropagation(); togglePinnedQuickAction(pinId); }}
+                title={isEn() ? `Pin "${preset.label}" to row` : `Закрепить «${preset.label}»`}
+                aria-label={preset.label}
+              >●</button>
+            </div>
           {/each}
-          <button class="strip-btn" onclick={() => (subMode = "customDate")} title={isEn() ? "Pick date and time" : "Выбрать дату и время"}>
-            <Icon name="calendar" size={14} />
-          </button>
-          <button class="strip-btn" onclick={clearDate} title={isEn() ? "Clear date" : "Убрать дату"}>
-            <Icon name="ban" size={14} />
-          </button>
+          <div class="strip-cell">
+            <button class="strip-btn" onclick={() => (subMode = "customDate")} title={isEn() ? "Pick date and time" : "Выбрать дату и время"}>
+              <Icon name="calendar" size={14} />
+            </button>
+            <button
+              type="button"
+              class="strip-pin-dot"
+              class:pinned={isPinnedAction("due_pick_date")}
+              onclick={(e) => { e.stopPropagation(); togglePinnedQuickAction("due_pick_date"); }}
+              title={isEn() ? 'Pin "Pick date" to row' : "Закрепить «Выбор даты»"}
+            >●</button>
+          </div>
+          <div class="strip-cell">
+            <button class="strip-btn" onclick={clearDate} title={isEn() ? "Clear date" : "Убрать дату"}>
+              <Icon name="ban" size={14} />
+            </button>
+            <button
+              type="button"
+              class="strip-pin-dot"
+              class:pinned={isPinnedAction("due_clear")}
+              onclick={(e) => { e.stopPropagation(); togglePinnedQuickAction("due_clear"); }}
+              title={isEn() ? 'Pin "Clear date" to row' : "Закрепить «Сбросить дату»"}
+            >●</button>
+          </div>
         </div>
 
         <div class="bar-label">
@@ -596,32 +622,17 @@
           <span class="ctx-left"><Icon name="clock" size={14} /><span>{isEn() ? "Start Stopwatch" : "Запустить Секундомер"}</span></span>
         </button>
 
-      {:else if subMode === "due"}
-        <button class="back-btn" onclick={() => (subMode = "main")}>
-          <Icon name="chevron-left" size={14} /> {t("dueDate")}
-        </button>
-        <div class="sub-scroll">
-          {#each store.datePresets.filter((p) => p.enabled) as preset (preset.id)}
-            <button type="button" class="ctx-row" onclick={() => applyPresetDate(preset)}>
-              <span class="ctx-left">
-                {#if preset.id === "today"}<Icon name="sun" size={16} color="var(--accent-text)" />
-                {:else if preset.id === "tonight"}<Icon name="moon" size={16} color="var(--info)" />
-                {:else if preset.id === "tomorrow"}<Icon name="sunrise" size={16} color="var(--warn)" />
-                {:else if preset.id === "next_week"}<Icon name="calendar-week" size={16} color="var(--ok)" />
-                {:else}<Icon name="clock" size={16} color="var(--accent-text)" />
-                {/if}
-                <span>{preset.label}</span>
-              </span>
-            </button>
-          {/each}
-          <div class="sep"></div>
-          <div class="custom-date-box">
-            <input type="datetime-local" bind:value={customDateVal} />
-            <div class="btn-pair">
-              <button type="button" class="mini-ok" onclick={submitCustomDate}>{t("apply")}</button>
-              <button type="button" class="mini-cancel" onclick={clearDate}>{store.appPrefs.language === "en" ? "Clear date" : "Убрать дату"}</button>
-            </div>
-          </div>
+      {:else if subMode === "due" || subMode === "customDate"}
+        <div class="dtp-embed-wrap">
+          <DateTimePicker
+            value={item.due_at ?? null}
+            allDay={Boolean(item.all_day)}
+            lang={store.appPrefs.language}
+            showTime={true}
+            showPresets={true}
+            onApply={(iso, isAllDay) => void applyCustomDateIso(iso, isAllDay)}
+            onCancel={() => (subMode = "main")}
+          />
         </div>
 
       {:else if subMode === "priority"}
@@ -645,18 +656,6 @@
             <span class="ctx-left"><Icon name="flag" size={16} /><span>{t("priorityNone")}</span></span>
             {#if item.priority === "none"}<span class="acc"><Icon name="check" size={15} /></span>{/if}
           </button>
-        </div>
-
-      {:else if subMode === "customDate"}
-        <button class="back-btn" onclick={() => (subMode = "main")}>
-          <Icon name="chevron-left" size={14} /> {isEn() ? "Back · Pick date" : "Назад · Выбор даты"}
-        </button>
-        <div class="custom-date-box">
-          <input type="datetime-local" bind:value={customDateVal} />
-          <div class="btn-pair">
-            <button class="mini-ok" onclick={submitCustomDate}>{isEn() ? "Apply" : "Применить"}</button>
-            <button class="mini-cancel" onclick={clearDate}>{isEn() ? "Reset" : "Сбросить"}</button>
-          </div>
         </div>
 
       {:else if subMode === "parent"}
@@ -792,6 +791,37 @@
     grid-template-columns: repeat(7, 1fr);
     gap: 4px;
     padding: 2px 4px 4px;
+  }
+  .strip-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+  }
+  .strip-cell .strip-btn {
+    width: 100%;
+  }
+  .strip-pin-dot {
+    font-size: 7px;
+    line-height: 1;
+    height: 10px;
+    width: 100%;
+    color: var(--ink-muted);
+    opacity: 0.25;
+    border-radius: 3px;
+    display: grid;
+    place-items: center;
+  }
+  .strip-cell:hover .strip-pin-dot,
+  .strip-pin-dot.pinned {
+    opacity: 1;
+  }
+  .strip-pin-dot.pinned {
+    color: var(--accent-text);
+  }
+  .dtp-embed-wrap {
+    display: flex;
+    justify-content: center;
   }
   .strip-btn {
     height: 28px;

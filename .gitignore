@@ -42,3 +42,5 @@ src-tauri/gen/android/app/src/main/**/generated/
 src-tauri/gen/android/local.properties
 src-tauri/gen/android/key.properties
 src-tauri/gen/android/keystore.properties
+# Graphify local knowledge graph (ignored)
+graphify-out/

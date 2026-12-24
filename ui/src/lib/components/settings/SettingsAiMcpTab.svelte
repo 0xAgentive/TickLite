@@ -391,6 +391,23 @@
     {/if}
   </div>
 
+  {#if platform.caps.local_cli_ai}
+    <label class="field" style="margin-top:6px;">
+      <span>{isEn() ? "Optional HTTP/SOCKS proxy for AI CLI (PC only)" : "Опциональный HTTP/SOCKS-прокси для AI CLI (только ПК)"}</span>
+      <input
+        type="text"
+        value={store.appPrefs.ai.cli_proxy_url ?? ""}
+        placeholder="http://127.0.0.1:8080"
+        onchange={(e) => void updateAiPrefs({ cli_proxy_url: (e.currentTarget as HTMLInputElement).value.trim() || null })}
+      />
+      <div class="st-note">
+        {isEn()
+          ? "Leave empty to use system routing (e.g., sing-box). Applied to agy / claude processes as HTTP_PROXY/HTTPS_PROXY/ALL_PROXY; never logged."
+          : "Оставьте пустым для системной маршрутизации (например, sing-box). Передаётся в процессы agy / claude как HTTP_PROXY/HTTPS_PROXY/ALL_PROXY; не логируется."}
+      </div>
+    </label>
+  {/if}
+
   <label class="field" style="margin-top:8px;">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
       <span>{isEn() ? "Custom system prompt (role, method, tone · optional)" : "Пользовательский системный промпт (роль, методика, тон · по умолчанию пусто)"}</span>

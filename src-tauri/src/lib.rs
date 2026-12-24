@@ -32,17 +32,17 @@ use ticklite_core::{
         TelegramEventContext,
     },
     AdvancedSearchQuery, AiApplyResultDto, AiChangeSetDto, AiModelsDiscoveryDto,
-    AiProposalResponseDto, AiRunRecordDto, AppPrefsDto, BulkItemActionDto, CloudShareDto,
-    CustomFilterDto, Database, DatePresetDto, DesktopWindowInfoDto, ExternalCalendarEventDto,
-    FocusConfig, FocusImportSummaryDto, FocusLogEntryDto, FocusSnapshot, FocusStateMachine,
-    FocusTransition, HabitJournalEntryDto, HabitSaveInputDto, ImportSummary,
-    IntegrationConnectionDto, ItemActivityDto, ItemDetailDto, ItemSummaryDto, ListDto,
-    ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto, PlatformCapabilitiesDto,
-    RuntimePathsDto, SearchHistoryEntryDto, SearchResponseDto, SettingsBundleDto,
-    SettingsImportReportDto, SidebarCountsDto, SmartRecogPrefsDto, SmartView, StatisticsBundleDto,
-    StatsReportDto, SyncSnapshotStats, SystemMediaSnapshotDto, TagDto, TaskTemplateDto,
-    TelegramPrefsDto, TelegramSendResultDto, ViewPrefsDto, VpsBlobQuotaDto, WindowGroupDto,
-    WindowGroupStatusDto, WindowPinResultDto,
+    AiProposalResponseDto, AiRunRecordDto, AppPrefsDto, AppUpdateInfoDto, BulkItemActionDto,
+    CloudShareDto, CustomFilterDto, Database, DatePresetDto, DemoModeStatusDto,
+    DesktopWindowInfoDto, ExternalCalendarEventDto, FocusConfig, FocusImportSummaryDto,
+    FocusLogEntryDto, FocusSnapshot, FocusStateMachine, FocusTransition, HabitJournalEntryDto,
+    HabitSaveInputDto, ImportSummary, IntegrationConnectionDto, ItemActivityDto, ItemDetailDto,
+    ItemSummaryDto, ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto,
+    PlatformCapabilitiesDto, RuntimePathsDto, SearchHistoryEntryDto, SearchResponseDto,
+    SettingsBundleDto, SettingsImportReportDto, SidebarCountsDto, SmartRecogPrefsDto, SmartView,
+    StatisticsBundleDto, StatsReportDto, SyncSnapshotStats, SystemMediaSnapshotDto, TagDto,
+    TaskTemplateDto, TelegramPrefsDto, TelegramSendResultDto, ViewPrefsDto, VpsBlobQuotaDto,
+    WindowGroupDto, WindowGroupStatusDto, WindowPinResultDto,
 };
 
 mod ai_runner;
@@ -54,11 +54,14 @@ mod desktop;
 mod mcp_http;
 mod media_control;
 mod runtime_engine;
+mod updater;
 
 pub struct SharedState {
     pub db: Arc<Mutex<Database>>,
     pub focus: Arc<Mutex<FocusStateMachine>>,
     pub data_dir: PathBuf,
+    pub personal_db_path: PathBuf,
+    pub demo_mode: Arc<AtomicBool>,
     #[cfg(desktop)]
     pub mcp: mcp_http::McpHttpRuntime,
 }
@@ -426,6 +429,38 @@ fn toggle_complete(
 }
 
 #[tauri::command]
+fn toggle_complete_with_cascade(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+) -> Result<(Option<ItemDetailDto>, Vec<String>), String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = diag::log_cmd_result(
+        "toggle_complete_with_cascade",
+        db.toggle_complete_with_cascade(&uid),
+    )?;
+    drop(db);
+    trigger_obsidian_item_push_if_enabled(&state, uid.clone());
+    emit_items_changed(&app, &uid);
+    Ok(res)
+}
+
+#[tauri::command]
+fn reopen_items_batch(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uids: Vec<String>,
+) -> Result<usize, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let count = diag::log_cmd_result("reopen_items_batch", db.reopen_items_batch(&uids))?;
+    drop(db);
+    if count > 0 {
+        emit_items_changed(&app, "undo_reopen");
+    }
+    Ok(count)
+}
+
+#[tauri::command]
 fn move_to_trash(app: AppHandle, state: State<'_, SharedState>, uid: String) -> Result<bool, String> {
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
     let ok = db.move_to_trash(&uid).map_err(|e| e.to_string())?;
@@ -738,7 +773,7 @@ async fn get_attachment_preview(
                 if let Ok(db) = state.db.lock() {
                     let _ = db.mark_attachment_available(&item_uid, &att_id, &rel_path);
                 }
-                if attachments::is_image_candidate(&fname, &bytes) && bytes.len() <= 2 * 1024 * 1024 {
+                if attachments::is_image_candidate(&fname, &bytes) && bytes.len() <= 4 * 1024 * 1024 {
                     let mime = attachments::guess_mime_from_ext(&fname);
                     return Ok(Some(attachments::encode_base64_data_url(mime, &bytes)));
                 }
@@ -1728,19 +1763,56 @@ fn focus_action(
     item_title: Option<String>,
     delta_secs: Option<i32>,
 ) -> Result<FocusSnapshot, String> {
-    let (transitions, dc, snap) = {
+    let (transitions, dc, snap, auto_saved_info) = {
         let mut focus = state.focus.lock().map_err(|e| e.to_string())?;
         let mut db = state.db.lock().map_err(|e| e.to_string())?;
         let mut transitions: Vec<FocusTransition> = Vec::new();
+        let mut auto_saved_info: Option<(Option<String>, u32)> = None;
         match action.as_str() {
-            "start_focus" => transitions = focus.start_focus(item_uid, item_title),
+            "start_focus" => {
+                let (saved_opt, tr) = focus.start_focus_with_segment(item_uid, item_title, 60);
+                if let Some(evt) = saved_opt {
+                    let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
+                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    auto_saved_info = Some((focus.linked_item_title.clone(), evt.duration_secs));
+                }
+                transitions = tr;
+            }
             "start_stopwatch" => focus.start_stopwatch(item_uid, item_title),
-            "switch_task" => focus.switch_task(item_uid, item_title),
+            "set_mode" => {
+                let target_mode = if item_title.as_deref() == Some("stopwatch") || item_uid.as_deref() == Some("stopwatch") {
+                    ticklite_core::FocusMode::Stopwatch
+                } else {
+                    ticklite_core::FocusMode::Pomodoro
+                };
+                transitions = focus.set_mode(target_mode);
+            }
+            "switch_task" => {
+                let prev_title = focus.linked_item_title.clone();
+                if let Some(evt) = focus.switch_task_with_segment(item_uid, item_title, 60) {
+                    let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
+                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    auto_saved_info = Some((prev_title, evt.duration_secs));
+                }
+            }
             "adjust_secs" => focus.adjust_remaining_secs(delta_secs.unwrap_or(0)),
             "toggle_pause" => transitions = focus.toggle_pause(),
             "reset" => transitions = focus.reset(),
             "skip_break" => transitions = focus.skip_break(),
-            "stop_series" => transitions = focus.stop_series(),
+            "stop_series" | "stop_discard" => {
+                let (_, tr) = focus.stop_with_save(false);
+                transitions = tr;
+            }
+            "stop_save" => {
+                let prev_title = focus.linked_item_title.clone();
+                let (saved_opt, tr) = focus.stop_with_save(true);
+                if let Some(evt) = saved_opt {
+                    let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
+                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    auto_saved_info = Some((prev_title, evt.duration_secs));
+                }
+                transitions = tr;
+            }
             "finish_stopwatch" => {
                 if let Some(evt) = focus.finish_stopwatch() {
                     let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, "stopwatch");
@@ -1752,9 +1824,16 @@ fn focus_action(
         let _ = db.save_focus_runtime_state(&focus.export_runtime_state(Utc::now().timestamp()));
         let (tc, tm, dc, dm) = db.get_focus_totals().map_err(|e| e.to_string())?;
         let snap = focus.snapshot(tc, tm, dc, dm);
-        (transitions, dc, snap)
+        (transitions, dc, snap, auto_saved_info)
     };
     let _ = app.emit("pomo:tick", &snap);
+    if let Some((prev_title, secs)) = auto_saved_info {
+        let _ = app.emit(
+            "pomo:segment_saved",
+            serde_json::json!({ "title": prev_title, "duration_secs": secs }),
+        );
+        emit_items_changed(&app, "focus_saved");
+    }
     runtime_engine::dispatch_telegram_transitions(Arc::clone(&state.db), transitions, dc);
     Ok(snap)
 }
@@ -2952,6 +3031,9 @@ async fn export_markdown_vault(state: State<'_, SharedState>, out_dir: String) -
 
 #[tauri::command]
 async fn push_full_snapshot(state: State<'_, SharedState>) -> Result<SyncSnapshotStats, String> {
+    if state.demo_mode.load(Ordering::SeqCst) {
+        return Err("Синхронизация с VPS отключена в демо-режиме".into());
+    }
     let (endpoint, token, db_path, dev_id) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let endpoint = db.get_setting("sync_endpoint").map_err(|e| e.to_string())?.unwrap_or_default();
@@ -2984,6 +3066,9 @@ fn dev_id_clone(state: &State<'_, SharedState>) -> Result<String, String> {
 
 #[tauri::command]
 async fn pull_full_snapshot(app: AppHandle, state: State<'_, SharedState>) -> Result<Option<SyncSnapshotStats>, String> {
+    if state.demo_mode.load(Ordering::SeqCst) {
+        return Err("Синхронизация с VPS отключена в демо-режиме".into());
+    }
     let (endpoint, token, db_path, dev_id) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let endpoint = db.get_setting("sync_endpoint").map_err(|e| e.to_string())?.unwrap_or_default();
@@ -3191,6 +3276,9 @@ fn drain_native_pending_actions(app: AppHandle, state: State<'_, SharedState>) -
 
 #[tauri::command]
 async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Result<SyncRunReport, String> {
+    if state.demo_mode.load(Ordering::SeqCst) {
+        return Err("Синхронизация с VPS отключена в демо-режиме".into());
+    }
     let (endpoint, token, db_path, dev_id, local_blobs, local_reports, synced_shas_raw, synced_rep_raw) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let endpoint = db
@@ -4030,6 +4118,9 @@ async fn ai_propose_changes(
     };
 
     if use_remote_relay {
+        if state.demo_mode.load(Ordering::SeqCst) {
+            return Err("Удалённый AI-релей отключён в демо-режиме (изолированные данные).".into());
+        }
         if sync_ep.is_empty() || sync_tok.is_empty() {
             return Err(
                 "Для удалённого запуска AI на ПК сначала настройте синхронизацию VPS в Настройках."
@@ -4413,6 +4504,88 @@ fn ai_launch_tui(
     }
 }
 
+#[tauri::command]
+fn get_demo_mode_status(state: State<'_, SharedState>) -> Result<DemoModeStatusDto, String> {
+    let active = state.demo_mode.load(Ordering::SeqCst);
+    let db_path = state
+        .db
+        .lock()
+        .map(|d| d.db_path().display().to_string())
+        .unwrap_or_default();
+    Ok(DemoModeStatusDto { active, db_path })
+}
+
+#[tauri::command]
+fn toggle_demo_mode(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    enable: bool,
+) -> Result<DemoModeStatusDto, String> {
+    let target_path = if enable {
+        state.data_dir.join("ticklite-demo.db")
+    } else {
+        state.personal_db_path.clone()
+    };
+    let mut next_db = Database::open(&target_path, "auto").map_err(|e| e.to_string())?;
+    if enable {
+        let item_cnt: i64 = next_db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap_or(0);
+        if item_cnt == 0 {
+            next_db.seed_demo_database().map_err(|e| e.to_string())?;
+        }
+    } else {
+        next_db.ensure_default_inbox().map_err(|e| e.to_string())?;
+    }
+    let focus_cfg = next_db.load_focus_config().unwrap_or_default();
+    {
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        *db_guard = next_db;
+    }
+    {
+        let mut focus_guard = state.focus.lock().map_err(|e| e.to_string())?;
+        *focus_guard = FocusStateMachine::new(focus_cfg);
+    }
+    state.demo_mode.store(enable, Ordering::SeqCst);
+    emit_items_changed(&app, "demo_mode");
+    let _ = app.emit("demo:changed", enable);
+    Ok(DemoModeStatusDto {
+        active: enable,
+        db_path: target_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn reset_demo_mode(app: AppHandle, state: State<'_, SharedState>) -> Result<bool, String> {
+    let demo_path = state.data_dir.join("ticklite-demo.db");
+    let mut demo_db = Database::open(&demo_path, "auto").map_err(|e| e.to_string())?;
+    demo_db.seed_demo_database().map_err(|e| e.to_string())?;
+    if state.demo_mode.load(Ordering::SeqCst) {
+        let focus_cfg = demo_db.load_focus_config().unwrap_or_default();
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        *db_guard = demo_db;
+        let mut focus_guard = state.focus.lock().map_err(|e| e.to_string())?;
+        *focus_guard = FocusStateMachine::new(focus_cfg);
+        emit_items_changed(&app, "demo_reset");
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<AppUpdateInfoDto, String> {
+    updater::check_app_update().await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    info: AppUpdateInfoDto,
+) -> Result<String, String> {
+    updater::download_and_prepare_update(&app, &state.db, &state.data_dir, info).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(desktop)]
@@ -4494,6 +4667,8 @@ pub fn run() {
                 db: db_arc,
                 focus: Arc::new(Mutex::new(focus_sm)),
                 data_dir,
+                personal_db_path: db_path,
+                demo_mode: Arc::new(AtomicBool::new(false)),
                 #[cfg(desktop)]
                 mcp: mcp_rt,
             });
@@ -4527,6 +4702,13 @@ pub fn run() {
             quick_add_item,
             upsert_item,
             toggle_complete,
+            toggle_complete_with_cascade,
+            reopen_items_batch,
+            get_demo_mode_status,
+            toggle_demo_mode,
+            reset_demo_mode,
+            check_app_update,
+            download_and_install_update,
             move_to_trash,
             set_item_status,
             set_item_due,

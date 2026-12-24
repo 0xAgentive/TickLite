@@ -321,16 +321,16 @@ object ReminderScheduler {
       var candidate: Long? = null
       db.rawQuery(
         """
-        SELECT rq.id, rq.item_uid, COALESCE(rq.snoozed_until, rq.trigger_at)
+        SELECT rq.id, rq.item_uid, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z')
         FROM reminder_queue rq
         JOIN items i ON i.uid = rq.item_uid
         LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
         WHERE rq.status = 'pending'
           AND i.status = 'open'
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
-          AND COALESCE(rq.snoozed_until, rq.trigger_at) > ?
-        ORDER BY COALESCE(rq.snoozed_until, rq.trigger_at) ASC
-        LIMIT 5
+          AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') > ?
+        ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') ASC
+        LIMIT 25
         """.trimIndent(),
         arrayOf(nowIso)
       ).use { c ->
@@ -470,7 +470,7 @@ object ReminderScheduler {
     NativeDbExecutor.withReadOnlyDb(context) { db ->
       db.rawQuery(
         """
-        SELECT rq.id, rq.item_uid, i.title, COALESCE(rq.snoozed_until, rq.trigger_at),
+        SELECT rq.id, rq.item_uid, i.title, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z'),
                COALESCE(NULLIF(TRIM(i.content), ''), NULLIF(TRIM(i.desc_text), '')),
                COALESCE(i.list_name, (SELECT l2.name FROM lists l2 WHERE l2.uid = i.list_uid))
         FROM reminder_queue rq
@@ -479,9 +479,9 @@ object ReminderScheduler {
         WHERE rq.status = 'pending'
           AND i.status = 'open'
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
-          AND COALESCE(rq.snoozed_until, rq.trigger_at) <= ?
-          AND COALESCE(rq.snoozed_until, rq.trigger_at) >= ?
-        ORDER BY COALESCE(rq.snoozed_until, rq.trigger_at) DESC
+          AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') <= ?
+          AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') >= ?
+        ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') DESC
         LIMIT 30
         """.trimIndent(),
         arrayOf(nowIso, minus48hIso)

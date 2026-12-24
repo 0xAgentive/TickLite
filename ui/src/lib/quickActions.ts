@@ -26,7 +26,12 @@ function makeAction(id: string, labelRu: string, labelEn: string, icon: string, 
 
 export const QUICK_ACTIONS: QuickActionDef[] = [
   makeAction("due_today", "На сегодня", "Due today", "sun"),
+  makeAction("due_tonight", "Сегодня вечером", "Tonight (19:00)", "moon"),
   makeAction("due_tomorrow", "На завтра", "Due tomorrow", "sunrise"),
+  makeAction("due_next_week", "Через неделю (+7д)", "Next week (+7d)", "calendar-plus"),
+  makeAction("due_custom_time", "Дата и время", "Date & time", "clock"),
+  makeAction("due_pick_date", "Выбрать дату", "Pick date", "calendar"),
+  makeAction("due_clear", "Сбросить дату", "Clear date", "calendar-off"),
   makeAction("priority_high", "Высокий приоритет", "High priority", "flag", "var(--danger)"),
   makeAction("add_subtask", "Добавить подзадачу", "Add subtask", "subtask"),
   makeAction("link_parent", "Связать родительскую задачу", "Link parent task", "link"),
@@ -77,10 +82,14 @@ export function togglePinnedQuickAction(actionId: string) {
   );
 }
 
-function localDayStartIso(offsetDays: number): string {
+function localDayStartIso(offsetDays: number, hour?: number): string {
   const d = new Date();
   d.setDate(d.getDate() + offsetDays);
-  d.setHours(0, 0, 0, 0);
+  if (typeof hour === "number") {
+    d.setHours(hour, 0, 0, 0);
+  } else {
+    d.setHours(0, 0, 0, 0);
+  }
   return d.toISOString();
 }
 
@@ -93,8 +102,24 @@ export async function runQuickAction(actionId: string, item: ItemSummaryDto, e?:
       await api.setItemDue(item.uid, localDayStartIso(0), true);
       await store.refreshAfterMutation(item.uid);
       return;
+    case "due_tonight":
+      await api.setItemDue(item.uid, localDayStartIso(0, 19), false);
+      await store.refreshAfterMutation(item.uid);
+      return;
     case "due_tomorrow":
       await api.setItemDue(item.uid, localDayStartIso(1), true);
+      await store.refreshAfterMutation(item.uid);
+      return;
+    case "due_next_week":
+      await api.setItemDue(item.uid, localDayStartIso(7), true);
+      await store.refreshAfterMutation(item.uid);
+      return;
+    case "due_custom_time":
+    case "due_pick_date":
+      store.contextMenu = { x, y, item, initialSub: "due" };
+      return;
+    case "due_clear":
+      await api.setItemDue(item.uid, null, false);
       await store.refreshAfterMutation(item.uid);
       return;
     case "priority_high": {

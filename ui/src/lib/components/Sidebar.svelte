@@ -609,7 +609,8 @@
   let focusMinsBadge = $derived.by(() => {
     const f = store.focus;
     if (!f || f.phase === "idle") return "";
-    if (!f.running && f.elapsed_secs === 0 && f.mode === "stopwatch") return "";
+    // BL-121: Hide badge whenever timer is stopped/idle at 0 elapsed seconds in any mode.
+    if (!f.running && f.elapsed_secs === 0) return "";
     const secs = f.mode === "stopwatch" ? f.elapsed_secs : f.remaining_secs;
     return `${Math.max(1, Math.ceil(secs / 60))}`;
   });
@@ -1424,6 +1425,7 @@
                   <div
                     class="nav-item wg-row"
                     class:active={st === "active"}
+                    class:wg-hidden={st === "hidden"}
                     role="button"
                     tabindex="0"
                     onclick={() => void toggleGroup(grp)}
@@ -2216,6 +2218,32 @@
   }
   .wg-dot.hidden {
     background: color-mix(in srgb, var(--accent-text) 62%, var(--ink-muted));
+  }
+  /* Full-button group state fill (BL-117) */
+  .nav-item.wg-row {
+    border: 1px solid transparent;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .nav-item.wg-row.active {
+    background: color-mix(in srgb, var(--accent-solid, var(--accent)) 28%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .nav-item.wg-row.wg-hidden {
+    background: color-mix(in srgb, var(--ink-muted) 14%, transparent);
+    border-color: color-mix(in srgb, var(--ink-muted) 32%, transparent);
+    color: var(--ink-secondary);
+  }
+  .nav-item.wg-row:not(.active):not(.wg-hidden) {
+    background: transparent;
+    border-color: rgba(255, 255, 255, 0.05);
+    color: var(--ink-muted);
+  }
+  .nav-item.wg-row:hover {
+    background: color-mix(in srgb, var(--accent-solid, var(--accent)) 20%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 44%, transparent);
+    color: var(--ink-primary);
   }
   .wg-hk {
     font-size: 9.5px;

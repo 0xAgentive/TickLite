@@ -55,6 +55,52 @@
   let applying = $state(false);
   let runsHistory = $state<AiRunRecordDto[]>([]);
   let showReasoning = $derived(store.appPrefs.ai.show_reasoning !== false);
+  // BL-101 post-apply feedback card
+  let lastAppliedSummary = $state<{
+    runId: string;
+    appliedCount: number;
+    blockedCount: number;
+    firstUid: string | null;
+    summary: string;
+  } | null>(null);
+  // BL-104 shield modal + multi-select follow-ups refine
+  let shieldModalOpen = $state(false);
+  let shieldDisableConfirm = $state(false);
+  let selectedFollowUps = $state<string[]>([]);
+  let pendingApplyWarn = $state(false);
+  // BL-106 mobile sheet swipe-down handle
+  let sheetStartY = 0;
+  let sheetOffset = $state(0);
+  function onAiHandleTouchStart(e: TouchEvent) {
+    if (!platform.caps.is_mobile || e.touches.length !== 1) return;
+    sheetStartY = e.touches[0].clientY;
+    sheetOffset = 0;
+  }
+  function onAiHandleTouchMove(e: TouchEvent) {
+    if (!platform.caps.is_mobile || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - sheetStartY;
+    sheetOffset = dy > 0 ? Math.min(220, dy) : 0;
+  }
+  function onAiHandleTouchEnd() {
+    if (!platform.caps.is_mobile) return;
+    if (sheetOffset > 70) {
+      sheetOffset = 0;
+      store.aiPanelOpen = false;
+      return;
+    }
+    sheetOffset = 0;
+  }
+  function toggleFollowUp(fu: string) {
+    if (selectedFollowUps.includes(fu)) {
+      selectedFollowUps = selectedFollowUps.filter((x) => x !== fu);
+    } else {
+      selectedFollowUps = [...selectedFollowUps, fu];
+    }
+    refineOpen = true;
+  }
+  let isGeoError = $derived(
+    Boolean(errorMsg && /GEO_HINT|User location is not supported|FAILED_PRECONDITION.*location/i.test(errorMsg)),
+  );
   let pendingRuns = $derived(runsHistory.filter((r) => r.status === "proposed"));
   let processedRuns = $derived(runsHistory.filter((r) => r.status !== "proposed"));
   let visibleRuns = $derived(historyBucket === "pending" ? pendingRuns : processedRuns);
@@ -1320,8 +1366,13 @@
     progressLog = [...progressLog, isEn() ? "Cancelled by user." : "Отменено пользователем."];
   }
 
-  async function applyDiff() {
+  async function applyDiff(forceIgnorePendingRefine = false) {
     if (!proposal || applying) return;
+    if (!forceIgnorePendingRefine && (selectedFollowUps.length > 0 || refineDraft.trim().length > 0)) {
+      pendingApplyWarn = true;
+      return;
+    }
+    pendingApplyWarn = false;
     const chosenOps = proposal.changeset.ops.filter((_, idx) => {
       const d = proposal?.diff.ops.find((x) => x.index === idx);
       return Boolean(d?.allowed) && selectedOps[idx] !== false;
@@ -1329,25 +1380,43 @@
     if (chosenOps.length === 0) return;
 
     applying = true;
+    const curRunId = proposal.run_id;
+    const curSummary = proposal.diff.summary;
     try {
       const res = await api.aiApplyProposal(
-        proposal.run_id,
+        curRunId,
         proposal.provider,
         proposal.model_id,
         proposal.session_id,
         promptText.trim(),
         { ...proposal.changeset, ops: chosenOps },
       );
-      await store.refreshAfterMutation(res.affected_uids[0] ?? store.selectedUid ?? undefined);
+      const firstUid = res.affected_uids[0] ?? store.selectedUid ?? null;
+      await store.refreshAfterMutation(firstUid ?? undefined);
       await loadAuditRuns();
       store.scheduleAutoSync();
+      lastAppliedSummary = {
+        runId: curRunId,
+        appliedCount: res.applied_count,
+        blockedCount: res.blocked_count,
+        firstUid,
+        summary: curSummary,
+      };
       store.showToast(
         isEn()
           ? `Applied operations: ${res.applied_count}${res.blocked_count > 0 ? ` (blocked by shield: ${res.blocked_count})` : ""}`
           : `Применено операций: ${res.applied_count}${res.blocked_count > 0 ? ` (отклонено щитом: ${res.blocked_count})` : ""}`,
+        {
+          label: isEn() ? "Rollback" : "Откатить",
+          onClick: () => void rollbackRun(curRunId),
+        },
+        6000,
       );
       proposal = null;
       selectedOps = {};
+      selectedFollowUps = [];
+      refineDraft = "";
+      refineOpen = false;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
@@ -1373,7 +1442,26 @@
 </script>
 
 {#if store.aiPanelOpen}
-  <aside class="ai-drawer" class:overlay={overlayMode} aria-label={t("aiAgent")}>
+  <aside
+    class="ai-drawer"
+    class:overlay={overlayMode}
+    aria-label={t("aiAgent")}
+    style={platform.caps.is_mobile && sheetOffset > 0 ? `transform: translateY(${sheetOffset}px);` : undefined}
+  >
+    {#if platform.caps.is_mobile}
+      <button
+        type="button"
+        class="ai-mobile-dismiss-handle"
+        onclick={() => (store.aiPanelOpen = false)}
+        ontouchstart={onAiHandleTouchStart}
+        ontouchmove={onAiHandleTouchMove}
+        ontouchend={onAiHandleTouchEnd}
+        ontouchcancel={onAiHandleTouchEnd}
+        aria-label={isEn() ? "Close AI Assistant" : "Закрыть AI-ассистента"}
+      >
+        <Icon name="chevron-down" size={26} strokeWidth={2.4} color="var(--ink-secondary)" />
+      </button>
+    {/if}
     <header class="ai-head" class:with-wc={isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
       <div class="ai-title-row" data-tauri-drag-region>
         <span class="ai-logo-dot" class:ok={providerReady} title={platform.caps.is_desktop ? (agyPath ?? providerLabel) : providerLabel}>
@@ -1406,9 +1494,11 @@
         >
           <Icon name="settings" size={14} />
         </button>
-        <button type="button" class="ai-icon-btn" onclick={() => (store.aiPanelOpen = false)} title={isEn() ? "Close" : "Закрыть"}>
-          <Icon name="close" size={14} />
-        </button>
+        {#if !platform.caps.is_mobile}
+          <button type="button" class="ai-icon-btn" onclick={() => (store.aiPanelOpen = false)} title={isEn() ? "Close" : "Закрыть"}>
+            <Icon name="close" size={14} />
+          </button>
+        {/if}
       </div>
     </header>
 
@@ -1446,10 +1536,13 @@
           type="button"
           class="shield-pill"
           class:active={store.appPrefs.ai.exclude_protected}
-          onclick={() => void persistAiPatch({ exclude_protected: !store.appPrefs.ai.exclude_protected })}
+          onclick={() => {
+            shieldDisableConfirm = false;
+            shieldModalOpen = true;
+          }}
           title={store.appPrefs.ai.exclude_protected
-            ? (isEn() ? "Shield active: protected items/lists are hidden from AI and blocked from edits" : "Щит активен: помеченные задачи/списки скрыты от ИИ и защищены от правок (нажмите, чтобы изменить)")
-            : (isEn() ? "AI may read protected items, but edits stay blocked" : "ИИ может читать помеченные задачи, но правки заблокированы")}
+            ? (isEn() ? "Shield active (click for details)" : "Щит активен (нажмите для подробностей)")
+            : (isEn() ? "Shield off (click for details)" : "Щит выключен (нажмите для подробностей)")}
         >
           <Icon name="shield" size={12} color={store.appPrefs.ai.exclude_protected ? "var(--accent-text)" : "currentColor"} />
           <span>{store.appPrefs.ai.exclude_protected ? t("aiShieldOn") : t("aiShieldOff")}</span>
@@ -1543,7 +1636,77 @@
         {/if}
 
         {#if errorMsg}
-          <div class="ai-error">{errorMsg}</div>
+          <div class="ai-error">
+            <div>{errorMsg}</div>
+            {#if isGeoError}
+              <div class="ai-geo-hint">
+                {isEn()
+                  ? "Tip: Your PC AI CLI (agy.exe) must be routed through a supported region proxy (a phone VPN is not needed). You can configure an optional proxy in Settings → AI & MCP."
+                  : "Подсказка: CLI на ПК (agy.exe) должен идти через прокси поддерживаемого региона (VPN на телефоне не нужен). Опциональный прокси можно указать в Настройках → AI и MCP."}
+              </div>
+              <button
+                type="button"
+                class="warn-cfg-btn"
+                onclick={() => {
+                  store.settingsSection = "mcp";
+                  store.settingsDirectOpen = true;
+                  store.settingsModalOpen = true;
+                }}
+              >
+                {isEn() ? "Open AI & Proxy settings" : "Открыть настройки AI и прокси"}
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        {#if lastAppliedSummary && !proposal && !running}
+          <div class="applied-card hairline-panel">
+            <div class="applied-head">
+              <strong>
+                {isEn()
+                  ? `Applied: ${lastAppliedSummary.appliedCount} op(s)`
+                  : `Применено: ${lastAppliedSummary.appliedCount} опер.`}
+              </strong>
+              <button type="button" class="ai-icon-btn" onclick={() => (lastAppliedSummary = null)} aria-label="Close">
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+            {#if lastAppliedSummary.summary}
+              <div class="applied-sub">{lastAppliedSummary.summary}</div>
+            {/if}
+            <div class="applied-btns">
+              {#if lastAppliedSummary.firstUid}
+                <button
+                  type="button"
+                  class="btn-run sm"
+                  onclick={async () => {
+                    const uid = lastAppliedSummary?.firstUid;
+                    if (!uid) return;
+                    store.aiPanelOpen = false;
+                    if (platform.caps.is_mobile) {
+                      await store.openDetailOverlay(uid);
+                    } else {
+                      await store.selectItem(uid);
+                    }
+                    store.highlightItemBriefly(uid);
+                  }}
+                >
+                  {isEn() ? "Show changes" : "Показать изменения"}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn-tui"
+                onclick={() => {
+                  const id = lastAppliedSummary?.runId;
+                  if (id) void rollbackRun(id);
+                  lastAppliedSummary = null;
+                }}
+              >
+                {isEn() ? "Rollback" : "Откатить"}
+              </button>
+            </div>
+          </div>
         {/if}
 
         {#if running}
@@ -1627,13 +1790,17 @@
                   </button>
                 </div>
                 {#if proposal.diff.follow_ups?.length}
-                  <div class="adv-followups">
-                    {#each proposal.diff.follow_ups as fu}
-                      <button type="button" class="fu-chip" onclick={() => void runProposal(fu, true)}>
-                        <Icon name="sparkles" size={11} color="var(--accent-text)" />
-                        <span>{fu}</span>
-                      </button>
-                    {/each}
+                  <div class="adv-followups-box">
+                    <div class="fu-title">{isEn() ? "Select follow-ups to refine (multi-select):" : "Выберите уточнения (можно несколько):"}</div>
+                    <div class="adv-followups">
+                      {#each proposal.diff.follow_ups as fu}
+                        {@const checked = selectedFollowUps.includes(fu)}
+                        <button type="button" class="fu-chip" class:checked onclick={() => toggleFollowUp(fu)}>
+                          <span class="fu-chk">{checked ? "☑" : "☐"}</span>
+                          <span>{fu}</span>
+                        </button>
+                      {/each}
+                    </div>
                   </div>
                 {/if}
               </div>
@@ -1691,31 +1858,70 @@
               </div>
             {/if}
 
-            {#if refineOpen}
-              <div class="refine-row">
-                <input
-                  type="text"
+            {#if refineOpen || selectedFollowUps.length > 0}
+              <div class="refine-box">
+                {#if selectedFollowUps.length > 0}
+                  <div class="refine-sel-note">
+                    {isEn() ? `Selected refinements: ${selectedFollowUps.length}` : `Выбрано уточнений: ${selectedFollowUps.length}`}
+                  </div>
+                {/if}
+                <textarea
+                  rows="2"
                   class="refine-input"
                   bind:value={refineDraft}
-                  placeholder={isEn() ? "What should be changed?" : "Что уточнить или поправить?"}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter" && refineDraft.trim()) {
-                      void runProposal(refineDraft, true);
+                  placeholder={isEn() ? "Optional extra note (keeps current plan ops)..." : "Доп. комментарий к уточнению (текущие пункты сохранятся)..."}
+                ></textarea>
+                <div class="refine-acts">
+                  <button
+                    type="button"
+                    class="btn-tui"
+                    onclick={() => { selectedFollowUps = []; refineDraft = ""; refineOpen = false; pendingApplyWarn = false; }}
+                  >
+                    {isEn() ? "Clear" : "Сброс"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-run sm"
+                    disabled={selectedFollowUps.length === 0 && !refineDraft.trim()}
+                    onclick={() => {
+                      const parts = [...selectedFollowUps];
+                      if (refineDraft.trim()) parts.push(refineDraft.trim());
+                      const merged = `${isEn() ? "Preserve currently selected ops and merge these refinements:" : "Сохрани уже выбранные операции и дополни план следующими уточнениями:"}\n- ${parts.join("\n- ")}`;
+                      selectedFollowUps = [];
                       refineDraft = "";
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  class="btn-tui"
-                  disabled={!refineDraft.trim()}
-                  onclick={() => {
-                    void runProposal(refineDraft, true);
-                    refineDraft = "";
-                  }}
-                >
-                  {isEn() ? "Send" : "Ок"}
-                </button>
+                      pendingApplyWarn = false;
+                      void runProposal(merged, true);
+                    }}
+                  >
+                    {isEn() ? "Update & merge" : "Обновить и объединить"}
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if pendingApplyWarn}
+              <div class="pending-refine-warn">
+                <span>{isEn() ? "You have pending refinements. Merge them first or apply current plan only?" : "Есть не применённые уточнения. Объединить их или применить только текущий план?"}</span>
+                <div class="refine-acts">
+                  <button
+                    type="button"
+                    class="btn-tui"
+                    onclick={() => {
+                      const parts = [...selectedFollowUps];
+                      if (refineDraft.trim()) parts.push(refineDraft.trim());
+                      const merged = `${isEn() ? "Preserve currently selected ops and merge:" : "Сохрани выбранные операции и объедини:"}\n- ${parts.join("\n- ")}`;
+                      selectedFollowUps = [];
+                      refineDraft = "";
+                      pendingApplyWarn = false;
+                      void runProposal(merged, true);
+                    }}
+                  >
+                    {isEn() ? `Update & merge (+${selectedFollowUps.length + (refineDraft.trim() ? 1 : 0)})` : `Обновить и объединить (+${selectedFollowUps.length + (refineDraft.trim() ? 1 : 0)})`}
+                  </button>
+                  <button type="button" class="btn-run sm" onclick={() => void applyDiff(true)}>
+                    {isEn() ? "Apply current only" : "Применить только текущий"}
+                  </button>
+                </div>
               </div>
             {/if}
 
@@ -1987,6 +2193,59 @@
       </div>
     {/if}
   </aside>
+
+  {#if shieldModalOpen}
+    <div class="shield-modal-backdrop" role="presentation" onclick={() => (shieldModalOpen = false)}>
+      <div class="shield-modal hairline-panel" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+        <h4>{isEn() ? "AI Shield (Protected contour)" : "Защищённый контур (AI Shield)"}</h4>
+        <p class="sm-desc">
+          {isEn()
+            ? "• Shield ON: tasks, lists, and tags marked with AI Shield are completely hidden from the AI context and blocked from any edits.\n• Shield OFF: the AI may read protected items for planning context, while mutations remain protected by server-side safety checks."
+            : "• Щит ВКЛ: задачи, списки и метки с отметкой AI Shield полностью скрыты от ИИ и защищены от правок.\n• Щит ВЫКЛ: ИИ может читать защищённые элементы для контекста, но изменения остаются ограничены проверками безопасности."}
+        </p>
+        {#if store.appPrefs.ai.exclude_protected && !shieldDisableConfirm}
+          <div class="sm-btns">
+            <button type="button" class="btn-tui" onclick={() => (shieldModalOpen = false)}>{isEn() ? "Keep ON" : "Оставить ВКЛ"}</button>
+            <button type="button" class="btn-tui danger" onclick={() => (shieldDisableConfirm = true)}>
+              {isEn() ? "Turn OFF..." : "Отключить..."}
+            </button>
+          </div>
+        {:else if store.appPrefs.ai.exclude_protected && shieldDisableConfirm}
+          <div class="sm-confirm">
+            {isEn() ? "Confirm disabling AI Shield? Protected items will become visible to the AI context." : "Подтвердите отключение AI Shield: помеченные задачи станут видны в контексте ИИ."}
+          </div>
+          <div class="sm-btns">
+            <button type="button" class="btn-tui" onclick={() => { shieldDisableConfirm = false; shieldModalOpen = false; }}>{isEn() ? "Cancel" : "Отмена"}</button>
+            <button
+              type="button"
+              class="btn-tui danger"
+              onclick={async () => {
+                await persistAiPatch({ exclude_protected: false });
+                shieldDisableConfirm = false;
+                shieldModalOpen = false;
+              }}
+            >
+              {isEn() ? "Confirm disable" : "Подтвердить отключение"}
+            </button>
+          </div>
+        {:else}
+          <div class="sm-btns">
+            <button type="button" class="btn-tui" onclick={() => (shieldModalOpen = false)}>{isEn() ? "Close" : "Закрыть"}</button>
+            <button
+              type="button"
+              class="btn-run sm"
+              onclick={async () => {
+                await persistAiPatch({ exclude_protected: true });
+                shieldModalOpen = false;
+              }}
+            >
+              {isEn() ? "Enable AI Shield" : "Включить AI Shield"}
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -2013,6 +2272,128 @@
     border: 1px solid var(--btn-primary-border);
     box-shadow: none;
     color: var(--btn-primary-fg);
+  }
+  .ai-mobile-dismiss-handle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 40px;
+    padding: 4px 0 0;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .ai-geo-hint {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--ink-secondary);
+    line-height: 1.35;
+  }
+  .applied-card {
+    padding: 10px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ok, #22c55e) 12%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--ok, #22c55e) 42%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .applied-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+  }
+  .applied-sub {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .applied-btns,
+  .refine-acts,
+  .sm-btns {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .adv-followups-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fu-title {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+  }
+  .fu-chip.checked {
+    background: color-mix(in srgb, var(--accent-solid, var(--accent)) 32%, transparent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .fu-chk {
+    font-size: 12px;
+    line-height: 1;
+  }
+  .refine-box,
+  .pending-refine-warn {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    font-size: 11.5px;
+  }
+  .pending-refine-warn {
+    border-color: var(--warn, #f59e0b);
+  }
+  .refine-sel-note {
+    font-size: 11px;
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .shield-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 140;
+    background: rgba(0, 0, 0, 0.65);
+    display: grid;
+    place-items: center;
+    padding: 16px;
+  }
+  .shield-modal {
+    width: min(380px, 100%);
+    background: var(--bg-elevated);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .shield-modal h4 {
+    margin: 0;
+    font-size: 15px;
+  }
+  .sm-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    white-space: pre-line;
+    color: var(--ink-secondary);
+  }
+  .sm-confirm {
+    font-size: 12px;
+    color: var(--danger, #f87171);
+    background: rgba(255, 77, 109, 0.12);
+    padding: 8px 10px;
+    border-radius: 8px;
+  }
+  .btn-tui.danger {
+    color: var(--danger, #f87171);
+    border-color: rgba(255, 77, 109, 0.45);
   }
   .ai-drawer {
     width: 376px;

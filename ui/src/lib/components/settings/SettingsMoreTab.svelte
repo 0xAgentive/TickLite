@@ -10,6 +10,7 @@
   import { platform } from "../../platform.svelte";
   import { popoverScope } from "../../popover.svelte";
   import { store } from "../../store.svelte";
+  import { triggerHaptic } from "../../haptics";
   import Icon from "../Icon.svelte";
 
   interface TickLiteAndroidBridge {
@@ -623,6 +624,57 @@
       {/each}
     </div>
   </div>
+  <div class="st-row">
+    <div>
+      <div class="st-row-lbl">{isEn() ? "Cascade parent date & completion to subtasks" : "Каскадное изменение даты и завершения подзадач"}</div>
+      <div class="st-note">
+        {isEn()
+          ? "When ON (default), changing/clearing a parent due date or completing it propagates to open child subtasks (synced across Desktop & Mobile). Turn OFF to keep subtasks independent."
+          : "Когда включено (по умолчанию), изменение/сброс даты и завершение родительской задачи автоматически применяются ко всем открытым подзадачам (синхронно ПК и телефон)."}
+      </div>
+    </div>
+    <input
+      type="checkbox"
+      checked={store.appPrefs.cascade_parent_changes !== false}
+      onchange={(e) => store.saveAppPrefs({ cascade_parent_changes: (e.currentTarget as HTMLInputElement).checked })}
+    />
+  </div>
+  {#if platform.caps.is_mobile}
+    <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Haptic feedback (vibration)" : "Тактильный отклик (вибрация)"}</div>
+        <div class="st-note">{isEn() ? "Tactile pulses on task completion, swipe actions, and long-press reorder." : "Мягкий отклик при завершении задач, свайпах и перетаскивании чек-листа."}</div>
+      </div>
+      <input
+        type="checkbox"
+        checked={store.appPrefs.haptic_enabled !== false}
+        onchange={(e) => {
+          const on = (e.currentTarget as HTMLInputElement).checked;
+          void store.saveAppPrefs({ haptic_enabled: on });
+          if (on) triggerHaptic("complete");
+        }}
+      />
+    </div>
+    {#if store.appPrefs.haptic_enabled !== false}
+      <div class="st-row">
+        <span class="st-row-lbl">{isEn() ? "Haptic intensity" : "Сила тактильного отклика"}</span>
+        <select
+          class="st-select"
+          value={store.appPrefs.haptic_intensity ?? "medium"}
+          onchange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value as "off" | "light" | "medium" | "strong";
+            void store.saveAppPrefs({ haptic_intensity: val, haptic_enabled: val !== "off" });
+            if (val !== "off") setTimeout(() => triggerHaptic("complete"), 40);
+          }}
+        >
+          <option value="off">{isEn() ? "Off" : "Выкл"}</option>
+          <option value="light">{isEn() ? "Light" : "Слабый"}</option>
+          <option value="medium">{isEn() ? "Medium" : "Средний"}</option>
+          <option value="strong">{isEn() ? "Strong" : "Сильный"}</option>
+        </select>
+      </div>
+    {/if}
+  {/if}
   <div class="st-row">
     <span class="st-row-lbl">{isEn() ? "When all checklist items are done" : "При выполнении всех пунктов чек-листа"}</span>
     <select

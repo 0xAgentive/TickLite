@@ -13,7 +13,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -24,6 +28,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -323,6 +328,105 @@ class MainActivity : TauriActivity() {
         }
       }
     }
+
+    @JavascriptInterface
+    fun haptic(kind: String, intensity: String) {
+      val mode = intensity.trim().lowercase()
+      if (mode == "off") return
+      val amp = when (mode) {
+        "light" -> 70
+        "strong" -> 255
+        else -> 150
+      }
+      val ms = when (kind.trim().lowercase()) {
+        "complete" -> if (mode == "light") 16L else if (mode == "strong") 34L else 24L
+        "drag" -> if (mode == "light") 18L else if (mode == "strong") 38L else 28L
+        "swipe" -> if (mode == "light") 10L else if (mode == "strong") 22L else 14L
+        "pomo" -> if (mode == "light") 20L else if (mode == "strong") 42L else 30L
+        else -> if (mode == "light") 8L else if (mode == "strong") 18L else 12L
+      }
+      handler.post {
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val vib: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+              (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+              @Suppress("DEPRECATION")
+              getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vib != null && vib.hasVibrator()) {
+              val effect = if (vib.hasAmplitudeControl()) {
+                VibrationEffect.createOneShot(ms, amp)
+              } else {
+                VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
+              }
+              vib.vibrate(effect)
+              return@post
+            }
+          }
+          val fb = when (kind.trim().lowercase()) {
+            "complete" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+              HapticFeedbackConstants.CONFIRM
+            } else {
+              HapticFeedbackConstants.LONG_PRESS
+            }
+            "drag" -> HapticFeedbackConstants.LONG_PRESS
+            else -> HapticFeedbackConstants.CLOCK_TICK
+          }
+          window.decorView.performHapticFeedback(fb)
+        } catch (e: Throwable) {
+          ReminderScheduler.logDiag(applicationContext, "warn", "haptic_err", e.message ?: "error")
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun installUpdateApk(apkPath: String): String {
+      return try {
+        val file = File(apkPath)
+        if (!file.exists() || file.length() < 1024) {
+          return "missing_file"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+          handler.post {
+            try {
+              val perm = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+              ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              startActivity(perm)
+            } catch (e: Throwable) {
+              ReminderScheduler.logDiag(applicationContext, "warn", "unknown_sources_err", e.message ?: "error")
+            }
+          }
+          return "permission_required"
+        }
+        val updatesCache = File(cacheDir, "updates")
+        if (!updatesCache.exists()) updatesCache.mkdirs()
+        val stagedFile = File(updatesCache, file.name)
+        if (file.canonicalPath != stagedFile.canonicalPath) {
+          file.copyTo(stagedFile, overwrite = true)
+        }
+        val uri = FileProvider.getUriForFile(applicationContext, "$packageName.fileprovider", stagedFile)
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(uri, "application/vnd.android.package-archive")
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        handler.post {
+          try {
+            startActivity(installIntent)
+          } catch (e: Throwable) {
+            ReminderScheduler.logDiag(applicationContext, "error", "apk_install_launch_err", e.message ?: "error")
+          }
+        }
+        "started"
+      } catch (e: Throwable) {
+        ReminderScheduler.logDiag(applicationContext, "error", "apk_install_err", e.message ?: "error")
+        "error:${e.message}"
+      }
+    }
   }
 
   private fun parseHexSafe(raw: String?, fallback: Int): Int {
@@ -521,6 +625,10 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    findWebView(window.decorView)?.evaluateJavascript(
+      "(function(){ if(typeof window.__tickliteOnPause==='function'){ window.__tickliteOnPause(); } })();",
+      null
+    )
     val appCtx = applicationContext
     NativeDbExecutor.submit(appCtx) {
       ReminderScheduler.scheduleNextAlarm(appCtx)

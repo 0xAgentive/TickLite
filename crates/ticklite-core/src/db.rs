@@ -991,7 +991,9 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_items_status_completed_at ON items(status, completed_at DESC, updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_items_status_deleted_at ON items(status, deleted_at DESC, updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_items_status_kind ON items(status, kind);
-             CREATE INDEX IF NOT EXISTS idx_checklist_item_completed ON checklist_items(item_uid, completed);",
+             CREATE INDEX IF NOT EXISTS idx_checklist_item_completed ON checklist_items(item_uid, completed);
+             CREATE INDEX IF NOT EXISTS idx_checklist_item_sort ON checklist_items(item_uid, sort_order);
+             CREATE INDEX IF NOT EXISTS idx_focus_sessions_started ON focus_sessions_log(started_at);",
         )?;
         // Backfill any rows where due_at is set but due_epoch_ms is NULL
         let pending_dates: Vec<(String, String)> = {
@@ -1056,7 +1058,93 @@ impl Database {
             )?;
             tx.commit()?;
         }
+        // BL-120: Normalize any legacy '+00:00' trigger_at / snoozed_until timestamps to canonical UTC 'Z'
+        let utc_z_v3: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'reminders_utc_z_v3'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if utc_z_v3.as_deref() != Some("1") {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE reminder_queue
+                 SET trigger_at = substr(trigger_at, 1, 19) || 'Z'
+                 WHERE status = 'pending' AND trigger_at LIKE '____-__-__T__:__:__+00:00'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE reminder_queue
+                 SET snoozed_until = substr(snoozed_until, 1, 19) || 'Z'
+                 WHERE status = 'pending' AND snoozed_until LIKE '____-__-__T__:__:__+00:00'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE reminder_queue
+                 SET trigger_at = substr(trigger_at, 1, 19) || 'Z'
+                 WHERE status = 'pending' AND trigger_at LIKE '____-__-__T__:__:__.%+00:00'",
+                [],
+            )?;
+            Self::rebuild_all_pending_reminders_tx(&tx)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value) VALUES ('reminders_utc_z_v3', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        #[cfg(not(target_os = "android"))]
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    fn collect_descendant_uids_tx(tx: &Connection, root_uid: &str, only_open: bool) -> Result<Vec<String>> {
+        let status_clause = if only_open { "AND c.status = 'open'" } else { "AND c.status != 'trashed'" };
+        let sql = format!(
+            "WITH RECURSIVE desc_tree(uid, depth) AS (
+                SELECT c.uid, 1 FROM items c WHERE c.parent_uid = ?1 {status_clause}
+                UNION ALL
+                SELECT c.uid, dt.depth + 1 FROM items c JOIN desc_tree dt ON c.parent_uid = dt.uid
+                WHERE dt.depth < 12 {status_clause}
+             )
+             SELECT uid FROM desc_tree"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt
+            .query_map([root_uid], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn propagate_list_to_descendants_tx(
+        tx: &Connection,
+        hlc: &HlcTimestamp,
+        root_uid: &str,
+        list_uid: &str,
+        list_name: Option<&str>,
+        now: &str,
+    ) -> Result<Vec<String>> {
+        let descendants = Self::collect_descendant_uids_tx(tx, root_uid, false)?;
+        for child_uid in &descendants {
+            tx.execute(
+                "UPDATE items SET list_uid = ?2, list_name = ?3, section_uid = NULL, updated_at = ?4 WHERE uid = ?1",
+                params![child_uid, list_uid, list_name, now],
+            )?;
+            Self::append_op_tx(
+                tx,
+                hlc,
+                "item",
+                child_uid,
+                OpKind::Patch,
+                &serde_json::json!({ "list_uid": list_uid, "updated_at": now }),
+            )?;
+        }
+        Ok(descendants)
     }
 
     /// Merges the synthetic default `inbox` list into any imported real TickTick Inbox (`inbox*`)
@@ -2380,7 +2468,7 @@ impl Database {
 
         let sub_sql = format!(
             "{ITEM_SUMMARY_SELECT} WHERE i.parent_uid = ?1 AND i.status != 'trashed'
-             ORDER BY CASE WHEN i.status = 'open' THEN 0 ELSE 1 END, COALESCE(i.sort_order, 0) ASC, i.created_at ASC"
+             ORDER BY CASE WHEN i.status = 'open' THEN 0 ELSE 1 END, i.pinned DESC, i.priority DESC, COALESCE(i.sort_order, 0) ASC, i.created_at ASC"
         );
         let mut sub_stmt = self.conn.prepare(&sub_sql)?;
         detail.subtasks = sub_stmt
@@ -2594,6 +2682,18 @@ impl Database {
 
         let hlc = self.next_hlc();
         let tx = self.conn.savepoint()?;
+        // BL-112: When parent_uid is set, always inherit parent's list_uid automatically.
+        let mut effective_list_uid = input.list_uid.clone();
+        if let Some(p_uid) = input.parent_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if p_uid != uid {
+                if let Some(parent_list) = tx
+                    .query_row("SELECT list_uid FROM items WHERE uid = ?1", [p_uid], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    effective_list_uid = parent_list;
+                }
+            }
+        }
         tx.execute(
             "INSERT INTO items(
                 uid, source, source_id, kind, status, title, desc_text, content, content_sha256,
@@ -2635,7 +2735,7 @@ impl Database {
                 input.desc,
                 input.content,
                 content_sha256,
-                input.list_uid,
+                effective_list_uid,
                 input.section_uid,
                 input.parent_uid,
                 prio_int,
@@ -2697,6 +2797,18 @@ impl Database {
             )
             .unwrap_or((None, None, None, None, None, 0, false));
         let reminders_vec: Vec<String> = serde_json::from_str(&rem_json).unwrap_or_default();
+        // BL-112: Keep any descendants aligned with effective_list_uid on reparent / list change
+        let eff_list_name_opt = tx
+            .query_row("SELECT name FROM lists WHERE uid = ?1", [&effective_list_uid], |r| r.get::<_, String>(0))
+            .optional()?;
+        let _ = Self::propagate_list_to_descendants_tx(
+            &tx,
+            &hlc,
+            &uid,
+            &effective_list_uid,
+            eff_list_name_opt.as_deref(),
+            &now,
+        )?;
         let op_payload = serde_json::json!({
             "uid": uid,
             "kind": kind,
@@ -2704,7 +2816,7 @@ impl Database {
             "title": input.title,
             "desc": input.desc,
             "content": input.content,
-            "list_uid": input.list_uid,
+            "list_uid": effective_list_uid,
             "list_name": list_name,
             "section_uid": input.section_uid,
             "section_name": section_name,
@@ -2736,6 +2848,15 @@ impl Database {
     }
 
     pub fn toggle_complete(&mut self, uid: &str) -> Result<Option<ItemDetailDto>> {
+        let (det, _) = self.toggle_complete_with_cascade(uid)?;
+        Ok(det)
+    }
+
+    pub fn toggle_complete_with_cascade(&mut self, uid: &str) -> Result<(Option<ItemDetailDto>, Vec<String>)> {
+        let cascade = self
+            .get_app_prefs()
+            .map(|p| p.cascade_parent_changes)
+            .unwrap_or(true);
         let row: Option<(String, Option<String>, Option<String>, Option<String>, bool, Option<String>, String)> = self
             .conn
             .query_row(
@@ -2756,12 +2877,13 @@ impl Database {
             .optional()?;
 
         let Some((status, repeat_rrule, start_at, due_at, all_day, timezone, _reminders_json)) = row else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
 
         let now = Utc::now().to_rfc3339();
         let hlc = self.next_hlc();
         let tx = self.conn.savepoint()?;
+        let mut cascaded_uids: Vec<String> = Vec::new();
 
         if status == "open" {
             // Check recurrence rollover
@@ -2809,7 +2931,7 @@ impl Database {
                             )?;
                             tx.commit()?;
                             self.persist_hlc()?;
-                            return self.get_item_detail(uid);
+                            return Ok((self.get_item_detail(uid)?, Vec::new()));
                         }
                     }
                 }
@@ -2828,6 +2950,26 @@ impl Database {
                 OpKind::Patch,
                 &serde_json::json!({"status": "completed", "completed_at": now, "updated_at": now}),
             )?;
+            if cascade {
+                let kids = Self::collect_descendant_uids_tx(&tx, uid, true)?;
+                for kid_uid in kids {
+                    tx.execute(
+                        "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
+                        params![kid_uid, now],
+                    )?;
+                    tx.execute("DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'", [&kid_uid])?;
+                    Self::record_activity_conn(&tx, &kid_uid, "completed", Some("cascade"))?;
+                    Self::append_op_tx(
+                        &tx,
+                        &hlc,
+                        "item",
+                        &kid_uid,
+                        OpKind::Patch,
+                        &serde_json::json!({"status": "completed", "completed_at": now, "updated_at": now}),
+                    )?;
+                    cascaded_uids.push(kid_uid);
+                }
+            }
         } else {
             tx.execute(
                 "UPDATE items SET status = 'open', completed_at = NULL, updated_at = ?2 WHERE uid = ?1",
@@ -2847,7 +2989,39 @@ impl Database {
 
         tx.commit()?;
         self.persist_hlc()?;
-        self.get_item_detail(uid)
+        Ok((self.get_item_detail(uid)?, cascaded_uids))
+    }
+
+    pub fn reopen_items_batch(&mut self, uids: &[String]) -> Result<usize> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let tx = self.conn.savepoint()?;
+        let mut count = 0usize;
+        for uid in uids {
+            let changed = tx.execute(
+                "UPDATE items SET status = 'open', completed_at = NULL, updated_at = ?2 WHERE uid = ?1 AND status = 'completed'",
+                params![uid, now],
+            )?;
+            if changed > 0 {
+                Self::rebuild_pending_reminders_for_item_tx(&tx, uid)?;
+                Self::record_activity_conn(&tx, uid, "reopened", Some("undo"))?;
+                Self::append_op_tx(
+                    &tx,
+                    &hlc,
+                    "item",
+                    uid,
+                    OpKind::Patch,
+                    &serde_json::json!({"status": "open", "completed_at": null, "updated_at": now}),
+                )?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(count)
     }
 
     pub fn set_checklist(&mut self, item_uid: &str, items: &[ChecklistItem]) -> Result<()> {
@@ -3674,6 +3848,10 @@ impl Database {
     ) -> Result<Option<ItemDetailDto>> {
         let now = Utc::now().to_rfc3339();
         let due_ms = due_at.and_then(parse_rfc3339_ms);
+        let cascade = self
+            .get_app_prefs()
+            .map(|p| p.cascade_parent_changes)
+            .unwrap_or(true);
         let hlc = self.next_hlc();
         let tx = self.conn.transaction()?;
         let cur_row: Option<(bool, Option<String>, Option<String>, Option<String>, String)> = tx
@@ -3732,6 +3910,30 @@ impl Database {
                     "updated_at": now,
                 }),
             )?;
+            if cascade {
+                let kids = Self::collect_descendant_uids_tx(&tx, uid, true)?;
+                for kid_uid in kids {
+                    tx.execute(
+                        "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, start_at = ?4, all_day = ?5, updated_at = ?6 WHERE uid = ?1",
+                        params![kid_uid, due_at, due_ms, next_start, if next_all_day { 1 } else { 0 }, now],
+                    )?;
+                    Self::rebuild_pending_reminders_for_item_tx(&tx, &kid_uid)?;
+                    Self::record_activity_conn(&tx, &kid_uid, "due_changed", due_at.or(Some("cascade_clear")))?;
+                    Self::append_op_tx(
+                        &tx,
+                        &hlc,
+                        "item",
+                        &kid_uid,
+                        OpKind::Patch,
+                        &serde_json::json!({
+                            "due_at": due_at,
+                            "start_at": next_start,
+                            "all_day": next_all_day,
+                            "updated_at": now,
+                        }),
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         self.persist_hlc()?;
@@ -3783,6 +3985,15 @@ impl Database {
             uid,
             OpKind::Patch,
             &serde_json::json!({ "list_uid": list_uid, "updated_at": now }),
+        )?;
+        // BL-112: Cascade list change to all descendants so subtasks always inherit parent's category.
+        let _ = Self::propagate_list_to_descendants_tx(
+            &tx,
+            &hlc,
+            uid,
+            list_uid,
+            list_name.as_deref(),
+            &now,
         )?;
         tx.commit()?;
         self.persist_hlc()?;
@@ -3878,18 +4089,53 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let hlc = self.next_hlc();
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE items SET parent_uid = ?2, updated_at = ?3 WHERE uid = ?1",
-            params![uid, parent_uid, now],
-        )?;
-        Self::append_op_tx(
-            &tx,
-            &hlc,
-            "item",
-            uid,
-            OpKind::Patch,
-            &serde_json::json!({ "parent_uid": parent_uid, "updated_at": now }),
-        )?;
+        let parent_list: Option<(String, Option<String>)> = match parent_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p_uid) => tx
+                .query_row(
+                    "SELECT i.list_uid, COALESCE(i.list_name, (SELECT l.name FROM lists l WHERE l.uid = i.list_uid))
+                     FROM items i WHERE i.uid = ?1",
+                    [p_uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
+            None => None,
+        };
+        if let Some((ref p_list_uid, ref p_list_name)) = parent_list {
+            tx.execute(
+                "UPDATE items SET parent_uid = ?2, list_uid = ?3, list_name = ?4, section_uid = NULL, updated_at = ?5 WHERE uid = ?1",
+                params![uid, parent_uid, p_list_uid, p_list_name, now],
+            )?;
+            Self::append_op_tx(
+                &tx,
+                &hlc,
+                "item",
+                uid,
+                OpKind::Patch,
+                &serde_json::json!({ "parent_uid": parent_uid, "list_uid": p_list_uid, "updated_at": now }),
+            )?;
+            // BL-112: Propagate inherited list recursively to child's descendants.
+            let _ = Self::propagate_list_to_descendants_tx(
+                &tx,
+                &hlc,
+                uid,
+                p_list_uid,
+                p_list_name.as_deref(),
+                &now,
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE items SET parent_uid = ?2, updated_at = ?3 WHERE uid = ?1",
+                params![uid, parent_uid, now],
+            )?;
+            Self::append_op_tx(
+                &tx,
+                &hlc,
+                "item",
+                uid,
+                OpKind::Patch,
+                &serde_json::json!({ "parent_uid": parent_uid, "updated_at": now }),
+            )?;
+        }
         tx.commit()?;
         self.persist_hlc()?;
         self.get_item_detail(uid)
@@ -7294,10 +7540,11 @@ impl Database {
         )?;
         if let Some(iso) = clean {
             if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
-                if dt.with_timezone(&Utc) > Utc::now() - Duration::minutes(5) {
+                let utc_dt = dt.with_timezone(&Utc);
+                if utc_dt > Utc::now() - Duration::minutes(5) {
                     tx.execute(
                         "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, ?2, ?3, 'pending')",
-                        params![item_uid, checklist_id, dt.with_timezone(&Utc).to_rfc3339()],
+                        params![item_uid, checklist_id, Self::fmt_utc_z(utc_dt)],
                     )?;
                 }
             }
@@ -10487,5 +10734,545 @@ mod tests {
         assert_eq!(loaded.custom_theme_profiles.len(), 1);
         assert_eq!(loaded.custom_theme_profiles[0].name, "Midnight Teal");
         assert_eq!(loaded.active_custom_profile_id.as_deref(), Some("prof-1"));
+    }
+
+    #[test]
+    fn test_app_prefs_v040_roundtrip() {
+        let mut db = Database::open_in_memory("prefs-v040-test").unwrap();
+        let mut prefs = db.get_app_prefs().unwrap();
+        assert!(!prefs.show_title_links);
+        assert_eq!(prefs.ui_font, "default");
+        assert!(prefs.cascade_parent_changes);
+        assert!(prefs.haptic_enabled);
+        assert_eq!(prefs.haptic_intensity, "medium");
+        assert!(prefs.auto_check_updates);
+
+        prefs.show_title_links = true;
+        prefs.ui_font = "inter".into();
+        prefs.cascade_parent_changes = false;
+        prefs.haptic_enabled = false;
+        prefs.haptic_intensity = "strong".into();
+        prefs.auto_check_updates = false;
+        prefs.ai.cli_proxy_url = Some("http://127.0.0.1:7890".into());
+        db.save_app_prefs(&prefs).unwrap();
+
+        let loaded = db.get_app_prefs().unwrap();
+        assert!(loaded.show_title_links);
+        assert_eq!(loaded.ui_font, "inter");
+        assert!(!loaded.cascade_parent_changes);
+        assert!(!loaded.haptic_enabled);
+        assert_eq!(loaded.haptic_intensity, "strong");
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.ai.cli_proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+    }
+
+    #[test]
+    fn test_subtask_recursive_list_inheritance_bl112() {
+        let mut db = Database::open_in_memory("bl112-test").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let work = db.create_list("Work", Some("#3b82f6"), Some("task")).unwrap();
+        let personal = db.create_list("Personal", Some("#22c55e"), Some("task")).unwrap();
+
+        let parent = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("p1".into()),
+                kind: Some("task".into()),
+                title: "Parent".into(),
+                desc: None,
+                content: None,
+                list_uid: work.uid.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        // Standalone child created in Inbox, then reparented under Work parent
+        let child = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("c1".into()),
+                kind: Some("task".into()),
+                title: "Child".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let grand = db.create_subtask(&child.uid, "Grandchild").unwrap();
+        assert_eq!(grand.list_uid, "inbox");
+
+        db.link_parent_item(&child.uid, Some(&parent.uid)).unwrap();
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().list_uid, work.uid);
+        assert_eq!(db.get_item_detail(&grand.uid).unwrap().unwrap().list_uid, work.uid);
+
+        // Moving parent moves entire subtree recursively
+        db.move_item_to_list(&parent.uid, &personal.uid).unwrap();
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().list_uid, personal.uid);
+        assert_eq!(db.get_item_detail(&grand.uid).unwrap().unwrap().list_uid, personal.uid);
+
+        // Creating subtask directly via upsert_item with mismatched list_uid inherits parent list
+        let sub2 = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("c2".into()),
+                kind: Some("task".into()),
+                title: "Child 2".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: Some(parent.uid.clone()),
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        assert_eq!(sub2.list_uid, personal.uid);
+    }
+
+    #[test]
+    fn test_cascade_parent_changes_bl125_enabled_and_disabled() {
+        let mut db = Database::open_in_memory("bl125-test").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let today = Utc::now().to_rfc3339();
+        let tomorrow = (Utc::now() + Duration::days(1)).to_rfc3339();
+
+        let parent = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("cp1".into()),
+                kind: Some("task".into()),
+                title: "Parent".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(today.clone()),
+                all_day: Some(false),
+                timezone: Some("UTC".into()),
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let child = db.create_subtask(&parent.uid, "Child").unwrap();
+        let grand = db.create_subtask(&child.uid, "Grandchild").unwrap();
+
+        // Default: cascade_parent_changes = true
+        db.set_item_due(&parent.uid, Some(&tomorrow), Some(false)).unwrap();
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().due_at.as_deref(), Some(tomorrow.as_str()));
+        assert_eq!(db.get_item_detail(&grand.uid).unwrap().unwrap().due_at.as_deref(), Some(tomorrow.as_str()));
+
+        // Clearing parent due clears open descendants
+        db.set_item_due(&parent.uid, None, Some(false)).unwrap();
+        assert!(db.get_item_detail(&child.uid).unwrap().unwrap().due_at.is_none());
+        assert!(db.get_item_detail(&grand.uid).unwrap().unwrap().due_at.is_none());
+
+        // Completing parent cascades and returns cascaded UIDs for Undo batch
+        let (_, cascaded) = db.toggle_complete_with_cascade(&parent.uid).unwrap();
+        assert_eq!(cascaded.len(), 2);
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().status, "completed");
+        assert_eq!(db.get_item_detail(&grand.uid).unwrap().unwrap().status, "completed");
+
+        // Undo batch reopens parent + descendants cleanly
+        let mut undo_batch = vec![parent.uid.clone()];
+        undo_batch.extend(cascaded);
+        let reopened = db.reopen_items_batch(&undo_batch).unwrap();
+        assert_eq!(reopened, 3);
+        assert_eq!(db.get_item_detail(&parent.uid).unwrap().unwrap().status, "open");
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().status, "open");
+
+        // Independent mode: cascade_parent_changes = false
+        let mut prefs = db.get_app_prefs().unwrap();
+        prefs.cascade_parent_changes = false;
+        db.save_app_prefs(&prefs).unwrap();
+
+        db.set_item_due(&parent.uid, Some(&today), Some(false)).unwrap();
+        assert!(db.get_item_detail(&child.uid).unwrap().unwrap().due_at.is_none());
+
+        let (_, cascaded_off) = db.toggle_complete_with_cascade(&parent.uid).unwrap();
+        assert!(cascaded_off.is_empty());
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().status, "open");
+    }
+
+    #[test]
+    fn test_checklist_reminder_writes_canonical_utc_z_bl120() {
+        let mut db = Database::open_in_memory("bl120-chk-z").unwrap();
+        db.ensure_default_inbox().unwrap();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("t-chk-z".into()),
+            kind: Some("task".into()),
+            title: "Checklist Reminder".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })
+        .unwrap();
+        let det = db.add_checklist_item("t-chk-z", "Call").unwrap().unwrap();
+        let cid = det.checklist[0].id.clone();
+        let future_plus_offset = (Utc::now() + Duration::hours(2)).to_rfc3339();
+        assert!(future_plus_offset.ends_with("+00:00"));
+        db.set_checklist_reminder("t-chk-z", &cid, Some(&future_plus_offset)).unwrap();
+        let trig: String = db
+            .conn
+            .query_row(
+                "SELECT trigger_at FROM reminder_queue WHERE item_uid = 't-chk-z' AND checklist_id = ?1 AND status = 'pending'",
+                [&cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(trig.ends_with('Z'), "trigger_at must end with canonical Z, got {trig}");
+    }
+
+    #[test]
+    fn test_seed_demo_database_isolated_bl109() {
+        let mut real_db = Database::open_in_memory("real").unwrap();
+        real_db.ensure_default_inbox().unwrap();
+        real_db.upsert_item(UpsertItemInput {
+            uid: Some("secret-1".into()),
+            kind: Some("task".into()),
+            title: "Private real task".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+
+        let mut demo_db = Database::open_in_memory("demo").unwrap();
+        demo_db.seed_demo_database().unwrap();
+
+        let demo_counts = demo_db.get_sidebar_counts(Some("Europe/Moscow")).unwrap();
+        assert!(demo_counts.lists.len() >= 4);
+        assert!(demo_counts.today >= 3);
+        let habits = demo_db.list_habits().unwrap();
+        assert!(habits.len() >= 3);
+        let (_, focus_mins, _, _) = demo_db.get_focus_totals().unwrap();
+        assert!(focus_mins >= 200);
+
+        // Real DB remains completely untouched
+        let real_det = real_db.get_item_detail("secret-1").unwrap();
+        assert!(real_det.is_some());
+        assert!(demo_db.get_item_detail("secret-1").unwrap().is_none());
+    }
+}
+
+impl Database {
+    /// Seeds a rich, zero-PII synthetic portfolio dataset for Demo Mode (`BL-109`).
+    /// Clears existing rows inside THIS database file only — caller must pass an isolated `ticklite-demo.db`.
+    pub fn seed_demo_database(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for tbl in [
+            "reminder_queue",
+            "item_activity",
+            "item_tags",
+            "checklist_items",
+            "attachments",
+            "items",
+            "sections",
+            "lists",
+            "tags",
+            "habit_journal",
+            "habit_checkins",
+            "habits",
+            "habit_sections",
+            "focus_sessions_log",
+            "custom_filters",
+            "task_templates",
+            "agent_run_snapshots",
+            "agent_runs",
+            "op_log",
+        ] {
+            tx.execute(&format!("DELETE FROM {tbl}"), [])?;
+        }
+        tx.execute("UPDATE focus_stats_baseline SET total_count = 0, total_minutes = 0 WHERE id = 1", [])?;
+        tx.commit()?;
+
+        let mut prefs = AppPrefsDto::default();
+        prefs.onboarding_completed = true;
+        prefs.theme = "obsidian-neon".into();
+        let raw_prefs = serde_json::to_string(&prefs)?;
+        self.set_setting("app_prefs_v1", &raw_prefs)?;
+
+        // Lists
+        self.conn.execute(
+            "INSERT INTO lists(uid, source, source_id, name, kind, color, view_mode, archived, sort_order, icon)
+             VALUES ('inbox', 'demo', 'inbox', 'Входящие (Inbox)', 'task', NULL, 'list', 0, -9000, '📥')",
+            [],
+        )?;
+        let l_launch = self.create_list("Product Launch", Some("#9a7ce0"), Some("task"))?;
+        let l_work = self.create_list("Engineering", Some("#3b82f6"), Some("task"))?;
+        let l_personal = self.create_list("Personal", Some("#22c55e"), Some("task"))?;
+        let l_notes = self.create_list("Knowledge Base", Some("#f59e0b"), Some("note"))?;
+
+        let now = Utc::now();
+        let tz = parse_tz(Some("Europe/Moscow"));
+        let today = now.with_timezone(&tz).date_naive();
+        let at_hour = |day_offset: i64, hour: u32, min: u32| -> String {
+            Self::fmt_utc_z(from_civil_in_tz(
+                today + Duration::days(day_offset),
+                NaiveTime::from_hms_opt(hour, min, 0).unwrap(),
+                tz,
+            ))
+        };
+
+        // Tasks for Today / Launch
+        let p_launch = self.upsert_item(UpsertItemInput {
+            uid: Some("demo_launch".into()),
+            kind: Some("task".into()),
+            title: "Ship v1.0 Public Release".into(),
+            desc: None,
+            content: Some("Checklist for launch day:\n- Finalize [Release Notes](https://example.com/release-notes)\n- Verify Windows & Android installers\n- Publish announcement post".into()),
+            list_uid: l_launch.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("high".into()),
+            pinned: Some(true),
+            tags: vec!["launch".into(), "focus".into()],
+            start_at: Some(at_hour(0, 10, 0)),
+            due_at: Some(at_hour(0, 12, 0)),
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: None,
+            reminders: Some(vec!["TRIGGER:-PT15M".into()]),
+        })?;
+        self.add_checklist_item(&p_launch.uid, "Run smoke tests on desktop build")?;
+        self.add_checklist_item(&p_launch.uid, "Verify Android widgets & notifications")?;
+        self.add_checklist_item(&p_launch.uid, "Publish SHA256SUMS.txt")?;
+        self.create_subtask(&p_launch.uid, "Draft English & Russian changelog")?;
+        let sub_social = self.create_subtask(&p_launch.uid, "Prepare demo screenshots & short video")?;
+        self.set_item_due(&sub_social.uid, Some(&at_hour(0, 15, 0)), Some(false))?;
+
+        let t_arch = self.upsert_item(UpsertItemInput {
+            uid: Some("demo_arch".into()),
+            kind: Some("task".into()),
+            title: "Optimize SQLite query plans for 50k items".into(),
+            desc: None,
+            content: Some("Review `EXPLAIN QUERY PLAN` for Today, Subtasks, and Statistics views.".into()),
+            list_uid: l_work.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("medium".into()),
+            pinned: Some(false),
+            tags: vec!["rust".into(), "perf".into()],
+            start_at: Some(at_hour(0, 14, 0)),
+            due_at: Some(at_hour(0, 16, 0)),
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+        self.add_checklist_item(&t_arch.uid, "Benchmark WAL checkpoint latency")?;
+        self.add_checklist_item(&t_arch.uid, "Verify index coverage on reminder_queue")?;
+
+        self.upsert_item(UpsertItemInput {
+            uid: Some("demo_review".into()),
+            kind: Some("task".into()),
+            title: "Weekly product triage & roadmap review".into(),
+            desc: None,
+            content: Some("Group backlog by impact/effort ratio and archive shipped specs.".into()),
+            list_uid: l_work.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("low".into()),
+            pinned: Some(false),
+            tags: vec!["planning".into()],
+            start_at: Some(at_hour(0, 17, 30)),
+            due_at: Some(at_hour(0, 18, 30)),
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=FR".into()),
+            reminders: None,
+        })?;
+
+        self.upsert_item(UpsertItemInput {
+            uid: Some("demo_gym".into()),
+            kind: Some("task".into()),
+            title: "Evening run — 5 km".into(),
+            desc: None,
+            content: None,
+            list_uid: l_personal.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags: vec!["health".into()],
+            start_at: Some(at_hour(0, 19, 30)),
+            due_at: Some(at_hour(0, 20, 30)),
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+
+        self.upsert_item(UpsertItemInput {
+            uid: Some("demo_tomorrow".into()),
+            kind: Some("task".into()),
+            title: "Design onboarding interactive checklist".into(),
+            desc: None,
+            content: Some("Walk new users through sync setup, themes, and quick add.".into()),
+            list_uid: l_launch.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("medium".into()),
+            pinned: Some(false),
+            tags: vec!["ux".into()],
+            start_at: Some(at_hour(1, 11, 0)),
+            due_at: Some(at_hour(1, 13, 0)),
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+
+        self.upsert_item(UpsertItemInput {
+            uid: Some("demo_note".into()),
+            kind: Some("note".into()),
+            title: "Local-First Architecture Principles".into(),
+            desc: None,
+            content: Some("# Local-First Architecture\n\n1. Instant reads from local SQLite WAL\n2. Deterministic HLC conflict resolution\n3. Optional self-hosted multi-account sync\n4. Zero cloud lock-in with Markdown export\n\nReference: https://example.com/architecture".into()),
+            list_uid: l_notes.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(true),
+            tags: vec!["architecture".into(), "notes".into()],
+            start_at: None,
+            due_at: None,
+            all_day: Some(false),
+            timezone: Some("Europe/Moscow".into()),
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+
+        // Historical completed tasks & 14 days of focus sessions for rich charts
+        for d in 1..=14 {
+            let done_uid = format!("demo_done_{d}");
+            let comp_ts = at_hour(-d, 11 + (d as u32 % 6), 15);
+            self.upsert_item(UpsertItemInput {
+                uid: Some(done_uid.clone()),
+                kind: Some("task".into()),
+                title: format!("Completed sprint milestone #{d}"),
+                desc: None,
+                content: None,
+                list_uid: if d % 2 == 0 { l_launch.uid.clone() } else { l_work.uid.clone() },
+                section_uid: None,
+                parent_uid: None,
+                priority: Some(if d % 3 == 0 { "high" } else { "medium" }.into()),
+                pinned: Some(false),
+                tags: vec!["sprint".into()],
+                start_at: None,
+                due_at: Some(comp_ts.clone()),
+                all_day: Some(false),
+                timezone: Some("Europe/Moscow".into()),
+                repeat_rrule: None,
+                reminders: None,
+            })?;
+            self.conn.execute(
+                "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
+                params![done_uid, comp_ts],
+            )?;
+            let st1 = at_hour(-d, 10, 0);
+            let en1 = at_hour(-d, 10, 25);
+            let _ = self.add_manual_focus_record(Some(&p_launch.uid), &st1, &en1, "pomo");
+            if d % 2 == 0 {
+                let st2 = at_hour(-d, 14, 0);
+                let en2 = at_hour(-d, 14, 50);
+                let _ = self.add_manual_focus_record(Some(&t_arch.uid), &st2, &en2, "pomo");
+            }
+        }
+        // Today focus blocks
+        let _ = self.add_manual_focus_record(Some(&p_launch.uid), &at_hour(0, 9, 0), &at_hour(0, 9, 25), "pomo");
+        let _ = self.add_manual_focus_record(Some(&t_arch.uid), &at_hour(0, 10, 0), &at_hour(0, 10, 35), "pomo");
+
+        // Habits with realistic streaks
+        for (name, icon, color, goal, unit) in [
+            ("Deep Work (90m)", "🧠", "#9a7ce0", 90.0, "min"),
+            ("Reading", "📚", "#3b82f6", 20.0, "pages"),
+            ("Morning Hydration", "💧", "#14b8a6", 1.0, "check"),
+        ] {
+            let h = self.save_habit_full(&HabitSaveInputDto {
+                uid: None,
+                name: name.into(),
+                icon: Some(icon.into()),
+                color: Some(color.into()),
+                section_name: None,
+                habit_type: Some("boolean".into()),
+                goal,
+                step: 1.0,
+                unit: Some(unit.into()),
+                repeat_rrule: Some("RRULE:FREQ=DAILY".into()),
+                start_date: None,
+                target_days: Some(30),
+                reminders: vec![],
+                encouragement: None,
+                auto_journal: false,
+            })?;
+            for d in 0..=6 {
+                let st = habit_date_stamp(today - Duration::days(d));
+                let _ = self.set_habit_checkin_value(&h.uid, st, goal);
+            }
+        }
+
+        // Sample AI Assistant history run
+        let _ = self.conn.execute(
+            "INSERT INTO agent_runs(id, provider, model_id, session_id, prompt, summary, status, ops_applied, ops_blocked, created_at, scope)
+             VALUES ('demo_ai_1', 'demo', 'demo-assistant', NULL,
+                     'Prioritize today and group launch tasks by impact',
+                     'Promoted v1.0 launch checklist to High priority and scheduled afternoon review block.',
+                     'applied', 2, 0, ?1, 'today')",
+            params![now.to_rfc3339()],
+        );
+
+        // Clear op_log so Demo Mode never queues anything for sync
+        self.conn.execute("DELETE FROM op_log", [])?;
+        let _ = self.conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", []);
+        Ok(())
     }
 }

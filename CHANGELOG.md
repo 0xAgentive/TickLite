@@ -3,6 +3,31 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- **Seamless In-App Auto-Updates (`BL-131`):** GitHub Releases update checker, dismissible update banner, `Settings → About` updater UI with changelog preview, progress bar, SHA-256 verification against `SHA256SUMS.txt`, SQLite WAL checkpoint & pre-update DB backup (`keep last 2`), silent NSIS `/S` or Portable ZIP swap on Windows, and native `FileProvider` + `REQUEST_INSTALL_PACKAGES` APK install on Android.
+- **1-Click Isolated Demo Mode (`BL-109`):** dedicated `ticklite-demo.db` portfolio showcase database with synthetic tasks/notes/habits/focus logs/analytics; VPS sync and Remote AI Relay are hard-disabled while active, with 1-click Exit & Reset Demo Data.
+- **Custom Theme-Styled `DateTimePicker` (`BL-124`) & 7 Pinned Quick Date Presets (`BL-123`):** unified calendar + time + manual `DD.MM.YYYY HH:MM` input replacing intermediate popovers and native OS `datetime-local` popups across ContextMenu, DetailPane, and QuickAdd; all 7 date presets (`Today`, `Evening`, `Tomorrow`, `+7d`, `Time/Date`, `Calendar`, `Clear`) can be pinned to row quick actions.
+- **10s Multi-Task Undo Snackbar (`BL-122`):** non-blocking bottom-center Undo stack with visual countdown progress bar, hover-pause on Desktop, and batch `Undo all` when completing tasks (including cascaded subtasks).
+- **Cascade Parent Changes (`BL-125`):** synced `cascade_parent_changes` toggle (ON by default) propagating parent due date edits/clears and completion to open child/descendant subtasks with `op_log` sync & batch Undo.
+- **Recursive Subtask List Inheritance (`BL-112`):** subtasks automatically inherit parent `list_uid` on creation, reparenting, and parent list moves.
+- **Back/Forward Task History (`BL-111`) & Link Copy Buttons (`BL-110`):** browser-style `[← | →]` header history (`Alt+←`/`Alt+→`, mouse `XButton1`/`XButton2`) and compact copy-to-clipboard button beside parsed URLs & local paths.
+- **UI Font Selector & Unified Dark Theme Preset Dropdown (`BL-115`):** `Default (Segoe UI) / System UI / Inter / Google Sans` picker and combined built-in + custom profiles `<optgroup>` dropdown in `Settings → Appearance`.
+- **Native Android Haptics (`BL-126`):** `VibrationEffect` / `CONFIRM` bridge triggered on completion, swipe threshold, and drag pickup, with `haptic_enabled` & `haptic_intensity` (`Off / Light / Medium / Strong`) + live preview tap in Settings.
+- **Analytics Overhaul (`BL-118`):** Y-axis scale & value badges on Day hourly chart (omitting flat zero-task lines), collapsible `All-day / Planned` strip, and tailored `Week` (plan/fact + 7-day habit grid), `Month` (W1–W5 rollups), and `Year` (12-month trend & milestones) views.
+- **AI Shield Confirmation Modal, Multi-Select `follow_ups` Refine & Post-Apply Summary Card (`BL-101`, `BL-104`):** secondary confirmation to disable AI Shield, checkbox multi-select follow-ups preserving selected ops, and `"Applied: N op(s)"` card with `Show changes` + row pulse highlight + `Rollback`.
+
+### Fixed
+- **Android Relative Reminders & Background Pull (`BL-120`):** canonical UTC `Z` formatting across writers (`reminders_utc_z_v3` migration), SQLite `REPLACE('+00:00','Z')` + `LIMIT 25` in `ReminderScheduler.kt`, `09:00` anchor for negative all-day offsets, `#[cfg(desktop)]` gating of Rust `poll_due_reminders`, and bounded background `pullPendingRemindersLight` in `BackgroundReminderWorker.kt`.
+- **Phantom `"Microsoft Edge: TickLite"` SMTC Media Session (`BL-108`):** pure Web Audio API playback in `pinkNoise.svelte.ts` and `sound.ts` (zero `HTMLAudioElement`) plus title/app-id self-filtering in `media_control.rs`.
+- **Stopwatch Reset Lockout (`BL-107`) & Idle Pomodoro Badge (`BL-121`):** dedicated `set_mode` transition on Pomodoro tab switch; hidden rail/bottom-nav badge when stopped at `0`.
+- **Pomodoro Stop Confirmation & Mid-Tick Task Switch Auto-Save (`BL-119`):** `"Save activity?"` modal (`Continue / Discard / Save & Stop`) and automatic segment logging when switching tasks mid-tick.
+- **Window Group Duplicate Rects & Mini-Dock UX (`BL-116`, `BL-117`, `BL-128`):** prevented duplicate HWND claiming and auto-cascaded colliding rects in `desktop.rs`; single-line collapsed Mini-Dock pill, bulk actions, full-button active/hidden fill, and RMB auto-dismiss on `blur`/`onFocusChanged(false)`.
+- **Compact `DetailPane`, Collapsible Sections, Attachments & Checkmarks (`BL-102`, `BL-103`, `BL-105`, `BL-113`, `BL-114`, `BL-127`, `BL-129`):** persisted collapse toggles for Subtasks & Checklist, compact priority/pin/meta subtasks, mobile tap-to-edit + long-press drag checklist reorder (removed tiny `↑ ↓ ✎`), `show_title_links` (OFF by default), 4 MB image previews & color-coded file-type cards, unified high-contrast `.tl-chk-svg` checkmarks, merged header Pomo pill (`N · Nm`), single-row metadata + schedule, and tooltip attachment hint.
+- **AI Geo-Error Hint & Optional CLI Proxy (`BL-100`) & Mobile AI Dismiss Handle (`BL-106`):** actionable RU/EN hint on `User location is not supported`, optional `cli_proxy_url` in `Settings → AI & MCP`, and large centered top chevron-down swipe handle on Mobile.
+- **Performance & Stability Hygiene (`BL-130`):** added `idx_checklist_item_sort` & `idx_focus_sessions_started` indexes, `checkpoint_wal()`, and Android `onPause()` WebView callback.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

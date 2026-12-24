@@ -102,9 +102,20 @@ mod win_smtc {
         }
     }
 
-    fn is_own_ticklite_session(app_id: &str) -> bool {
-        let low = app_id.to_ascii_lowercase();
-        low.contains("ticklite") || low == "app.ticklite.client"
+    fn is_own_ticklite_session(app_id: &str, title: &str) -> bool {
+        let low_id = app_id.to_ascii_lowercase();
+        let low_title = title.to_ascii_lowercase();
+        if low_id.contains("ticklite") || low_id == "app.ticklite.client" {
+            return true;
+        }
+        let is_webview_or_edge = low_id.contains("msedgewebview2")
+            || low_id.contains("msedge")
+            || low_id.contains("microsoftedge")
+            || low_id.contains("webview");
+        if is_webview_or_edge && low_title.contains("ticklite") {
+            return true;
+        }
+        low_title.contains("ticklite —") || low_title.contains("ticklite - задачи")
     }
 
     fn run_on_mta<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -157,7 +168,7 @@ mod win_smtc {
             .ok()
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
-        if is_own_ticklite_session(&app_id) {
+        if is_own_ticklite_session(&app_id, "") {
             return None;
         }
         let pb_info = sess.GetPlaybackInfo().ok();
@@ -201,6 +212,9 @@ mod win_smtc {
             ),
             None => (String::new(), String::new(), String::new(), None),
         };
+        if is_own_ticklite_session(&app_id, &title) {
+            return None;
+        }
         let thumb_key = format!("{app_id}|{title}|{artist}|{album}");
         let thumbnail_data_url = get_cached_thumbnail(&thumb_key, thumb_ref);
 
@@ -364,7 +378,17 @@ mod win_smtc {
                         .ok()
                         .map(|s| s.to_string_lossy())
                         .unwrap_or_default();
-                    if is_own_ticklite_session(&app_id) {
+                    if is_own_ticklite_session(&app_id, "") {
+                        continue;
+                    }
+                    let title = sess
+                        .TryGetMediaPropertiesAsync()
+                        .ok()
+                        .and_then(|op| op.get().ok())
+                        .and_then(|p| p.Title().ok())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
+                    if is_own_ticklite_session(&app_id, &title) {
                         continue;
                     }
                     let is_playing = sess

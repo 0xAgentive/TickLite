@@ -419,10 +419,18 @@ pub fn compute_reminder_fire_time(
     };
 
     if all_day {
-        // For all_day tasks, positive P0DT9H0M0S offsets from local midnight of the civil due date.
+        // For all_day tasks:
+        // - Positive offsets (e.g. P0DT9H0M0S) offset from local midnight (00:00 + 9h = 09:00).
+        // - Negative offsets (e.g. -PT15M, -PT1H) anchor at local 09:00 morning instead of
+        //   00:00 midnight so reminders never silently shift into the previous night (23:45/23:00).
         let civil = to_civil_date(due_at_utc, tz);
-        let midnight = from_civil_in_tz(civil, NaiveTime::from_hms_opt(0, 0, 0).unwrap(), tz);
-        Some(midnight + delta)
+        let anchor_time = if negative {
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap()
+        } else {
+            NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        };
+        let anchor = from_civil_in_tz(civil, anchor_time, tz);
+        Some(anchor + delta)
     } else {
         Some(due_at_utc + delta)
     }
@@ -529,5 +537,11 @@ mod tests {
             .with_timezone(&Utc);
         let fire2 = compute_reminder_fire_time("TRIGGER:-PT30M", due_timed, false, tz).unwrap();
         assert_eq!(fire2.to_rfc3339(), "2026-12-17T11:30:00+00:00");
+
+        // All-day negative offsets anchor at 09:00 local (MSK = UTC+3) instead of 00:00 previous night
+        let fire_m15 = compute_reminder_fire_time("TRIGGER:-PT15M", due_all_day, true, tz).unwrap();
+        assert_eq!(fire_m15.to_rfc3339(), "2022-09-24T05:45:00+00:00");
+        let fire_m1h = compute_reminder_fire_time("TRIGGER:-PT1H", due_all_day, true, tz).unwrap();
+        assert_eq!(fire_m1h.to_rfc3339(), "2022-09-24T05:00:00+00:00");
     }
 }

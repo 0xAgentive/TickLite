@@ -226,13 +226,26 @@ pub fn read_image_data_url_if_supported(path: &Path, file_name: &str) -> Result<
         return Ok(None);
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if !is_image_candidate(file_name, &bytes) || bytes.len() > 2 * 1024 * 1024 {
+    if !is_image_candidate(file_name, &bytes) || bytes.len() > 4 * 1024 * 1024 {
         return Ok(None);
     }
     // Validate image decodability only when small
     let _ = Cursor::new(&bytes);
     let mime = guess_mime_from_ext(file_name);
-    Ok(Some(encode_base64_data_url(mime, &bytes)))
+    let effective_mime = if mime == "application/octet-stream" {
+        if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+            "image/png"
+        } else if bytes.len() >= 3 && &bytes[0..3] == b"\xFF\xD8\xFF" {
+            "image/jpeg"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            mime
+        }
+    } else {
+        mime
+    };
+    Ok(Some(encode_base64_data_url(effective_mime, &bytes)))
 }
 
 #[cfg(test)]

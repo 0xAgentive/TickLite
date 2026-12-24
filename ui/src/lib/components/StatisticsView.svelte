@@ -42,6 +42,7 @@
   let dayChartMode = $state<"both" | "focus" | "tasks">("both");
   let dayTimelineFilter = $state<"all" | "sessions" | "completed" | "planned">("all");
   let hoveredDayHour = $state<number | null>(null);
+  let allDayPlannedOpen = $state(false);
 
   function shiftIsoDate(iso: string, deltaDays: number): string {
     const [y, m, d] = iso.split("-").map(Number);
@@ -557,39 +558,44 @@
             </div>
           </div>
           <div class="svg-wrap">
-            <svg viewBox="0 0 680 176" class="day-hourly-svg">
+            <svg viewBox="0 0 712 182" class="day-hourly-svg">
+              <text x="26" y="36" text-anchor="end" class="axis-txt tabular">{maxDayFocus}{isEn() ? "m" : "м"}</text>
+              <text x="26" y="92" text-anchor="end" class="axis-txt tabular">{Math.round(maxDayFocus / 2)}{isEn() ? "m" : "м"}</text>
+              <text x="26" y="152" text-anchor="end" class="axis-txt tabular">0</text>
+              <g transform="translate(32,0)">
               <line x1="0" y1="32" x2="680" y2="32" class="grid-ln" />
               <line x1="0" y1="72" x2="680" y2="72" class="grid-ln" />
               <line x1="0" y1="112" x2="680" y2="112" class="grid-ln" />
               <line x1="0" y1="148" x2="680" y2="148" class="grid-ln" />
               {#each dd.hourly as h, idx (h.hour)}
                 {@const cw = 680 / 24}
-                {@const bx = idx * cw + 4}
-                {@const bw = Math.max(8, cw - 8)}
+                {@const bx = idx * cw + 3}
+                {@const bw = Math.max(10, cw - 6)}
                 {@const isPeak = dd.peak_hour === h.hour && h.focus_minutes > 0}
-                {@const barH = h.focus_minutes > 0 ? Math.max(4, Math.round((h.focus_minutes / maxDayFocus) * 124)) : 0}
+                {@const barH = h.focus_minutes > 0 ? Math.max(6, Math.round((h.focus_minutes / maxDayFocus) * 118)) : 0}
                 {#if dayChartMode !== "tasks" && barH > 0}
                   <rect
                     x={bx}
                     y={148 - barH}
                     width={bw}
                     height={barH}
-                    rx="3"
+                    rx="4"
                     fill={isPeak ? "var(--accent-solid)" : "var(--chart-l3)"}
-                    opacity={hoveredDayHour === idx ? 1 : isPeak ? 0.96 : 0.78}
+                    opacity={hoveredDayHour === idx ? 1 : isPeak ? 0.98 : 0.84}
                   />
+                  <text x={bx + bw / 2} y={Math.max(16, 143 - barH)} text-anchor="middle" class="bar-val-txt tabular">{h.focus_minutes}</text>
                 {/if}
-                {#if idx % 3 === 0 || idx === 23}
+                {#if idx % 2 === 0 || idx === 23}
                   <text x={idx * cw + cw / 2} y="168" text-anchor="middle" class="axis-txt">{h.label}</text>
                 {/if}
               {/each}
-              {#if dayChartMode !== "focus" && taskLineCoords.length > 1}
-                <path d={`M ${taskLineCoords.join(" L ")}`} fill="none" stroke="var(--chart-cyan, #00d2ff)" stroke-width="2" stroke-opacity="0.9" />
+              {#if dayChartMode !== "focus" && dd.hourly.some((x) => x.tasks_completed > 0) && taskLineCoords.length > 1}
+                <path d={`M ${taskLineCoords.join(" L ")}`} fill="none" stroke="var(--chart-cyan, #00d2ff)" stroke-width="2" stroke-opacity="0.92" />
               {/if}
               {#each dd.hourly as h, idx (h.hour)}
                 {@const cw = 680 / 24}
                 {@const cx = (idx + 0.5) * cw}
-                {@const cy = 148 - (h.tasks_completed / maxDayTasks) * 124}
+                {@const cy = 148 - (h.tasks_completed / maxDayTasks) * 118}
                 {#if dayChartMode !== "focus" && h.tasks_completed > 0}
                   <circle cx={cx} cy={cy} r={hoveredDayHour === idx ? 5 : 3.5} fill="var(--chart-cyan, #00d2ff)" stroke="var(--bg-elevated)" stroke-width="1.5" />
                 {/if}
@@ -604,6 +610,7 @@
                   onmouseleave={() => (hoveredDayHour = null)}
                 />
               {/each}
+              </g>
             </svg>
             {#if hoveredDayHour !== null && dd.hourly[hoveredDayHour]}
               {@const hh = dd.hourly[hoveredDayHour]}
@@ -630,6 +637,31 @@
                 <button class:active={dayTimelineFilter === "planned"} onclick={() => (dayTimelineFilter = "planned")}>{isEn() ? `Left (${dd.planned_tasks.length})` : `План (${dd.planned_tasks.length})`}</button>
               </div>
             </div>
+            {#if dd.planned_tasks.length > 0 && (dayTimelineFilter === "all" || dayTimelineFilter === "planned")}
+              {@const untimedPlanned = dd.planned_tasks.filter((t) => !t.time_label || t.time_label === "00:00")}
+              {#if untimedPlanned.length > 0}
+                <div class="allday-strip">
+                  <button type="button" class="allday-toggle-btn" onclick={() => (allDayPlannedOpen = !allDayPlannedOpen)}>
+                    <Icon name={allDayPlannedOpen ? "chevron-down" : "chevron-right"} size={12} />
+                    <span>{isEn() ? `All-day / Planned (${untimedPlanned.length})` : `Весь день / В плане (${untimedPlanned.length})`}</span>
+                  </button>
+                  {#if allDayPlannedOpen}
+                    <div class="allday-list">
+                      {#each untimedPlanned as tk (tk.uid)}
+                        <button type="button" class="dtl-row planned clickable" onclick={() => openTaskFromStats(tk.uid)}>
+                          <span class="dtl-dot prio-{tk.priority}"></span>
+                          <span class="dtl-body">
+                            <span class="dtl-title truncate">{tk.title}</span>
+                            {#if tk.list_name}<span class="dtl-sub">{tk.list_name}</span>{/if}
+                          </span>
+                          <span class="dtl-tag">{isEn() ? "All day" : "Весь день"}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            {/if}
             <div class="day-tl-list">
               {#if (dayTimelineFilter === "all" || dayTimelineFilter === "sessions") && dd.focus_sessions.length > 0}
                 {#each dd.focus_sessions as fs (fs.id)}
@@ -661,13 +693,13 @@
                   </button>
                 {/each}
               {/if}
-              {#if (dayTimelineFilter === "all" || dayTimelineFilter === "planned") && dd.planned_tasks.length > 0}
-                {#each dd.planned_tasks as tk (tk.uid)}
+              {#if (dayTimelineFilter === "all" || dayTimelineFilter === "planned") && dd.planned_tasks.filter((t) => t.time_label && t.time_label !== "00:00").length > 0}
+                {#each dd.planned_tasks.filter((t) => t.time_label && t.time_label !== "00:00") as tk (tk.uid)}
                   <button type="button" class="dtl-row planned clickable" onclick={() => openTaskFromStats(tk.uid)}>
                     <span class="dtl-dot prio-{tk.priority}"></span>
                     <span class="dtl-body">
                       <span class="dtl-title truncate">{tk.title}</span>
-                      <span class="dtl-sub tabular">{tk.time_label || (isEn() ? "Planned" : "Запланировано")}{tk.list_name ? ` · ${tk.list_name}` : ""}</span>
+                      <span class="dtl-sub tabular">{tk.time_label}{tk.list_name ? ` · ${tk.list_name}` : ""}</span>
                     </span>
                     <span class="dtl-tag">{isEn() ? "Open" : "В плане"}</span>
                   </button>
@@ -839,6 +871,91 @@
           <div class="at-item"><span class="at-k">{t("allTimeFocus")}</span><strong class="tabular">{fmtHm(b.overview.total_focus_minutes_all_time)}</strong></div>
           <div class="at-item"><span class="at-k">{t("activeHabitsStat")}</span><strong class="tabular">{b.habits.active_count} ({b.habits.overall_rate_pct.toFixed(1)}%)</strong></div>
         </div>
+
+        {#if period === "week" && b.week_detail}
+          {@const wd = b.week_detail}
+          {@const maxWkFocus = Math.max(1, ...wd.days.map((d) => Math.max(d.focus_minutes, d.completed * 15)))}
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>{isEn() ? "Weekly Plan vs Fact (Mon–Sun)" : "Неделя: План / Факт (Пн–Вс)"}</h3>
+              <span class="kpi-hint tabular">
+                {isEn() ? "Best" : "Лучший"}: {wd.best_day_label ?? "—"} ({wd.best_day_completed})
+                · {isEn() ? "vs prev week" : "к пред. неделе"}: {deltaBadge(b.overview.period_completed, wd.prev_week_completed).text}
+              </span>
+            </div>
+            <div class="period-bars-grid">
+              {#each wd.days as d (d.date)}
+                {@const hPct = Math.max(d.completed > 0 || d.focus_minutes > 0 ? 12 : 4, Math.round((Math.max(d.focus_minutes, d.completed * 15) / maxWkFocus) * 100))}
+                <button type="button" class="pbar-col" onclick={() => { dayDate = d.date; period = "day"; }}>
+                  <div class="pbar-track"><div class="pbar-fill" style="height: {hPct}%;"></div></div>
+                  <span class="pbar-val tabular">{d.completed}/{d.planned + d.completed}</span>
+                  <span class="pbar-sub tabular">{fmtHm(d.focus_minutes)}</span>
+                  <span class="pbar-lbl">{d.label}</span>
+                </button>
+              {/each}
+            </div>
+            {#if wd.habits_grid.length > 0}
+              <div class="wk-habit-grid">
+                {#each wd.habits_grid as hg (hg.uid)}
+                  <div class="wh-row">
+                    <span class="wh-name truncate">{hg.icon || "✨"} {hg.name}</span>
+                    <div class="wh-dots">
+                      {#each hg.days as done}
+                        <span class="wh-dot" class:done style={done && hg.color ? `background:${hg.color}` : ""}></span>
+                      {/each}
+                    </div>
+                    <span class="wh-cnt tabular">{hg.done_count}/7</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {:else if period === "month" && b.month_detail}
+          {@const md = b.month_detail}
+          {@const maxMoComp = Math.max(1, ...md.weeks.map((w) => w.completed))}
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>{isEn() ? "Monthly Weekly Rollups (W1–W5)" : "Месяц по неделям (W1–W5)"}</h3>
+              <span class="kpi-hint tabular">
+                {isEn() ? "Active days" : "Активных дней"}: {md.active_days}/{md.total_days}
+                · {isEn() ? "vs prev month" : "к пред. мес."}: {deltaBadge(b.overview.period_completed, md.prev_month_completed).text}
+              </span>
+            </div>
+            <div class="period-bars-grid">
+              {#each md.weeks as wk (wk.label)}
+                {@const hPct = Math.max(wk.completed > 0 ? 12 : 4, Math.round((wk.completed / maxMoComp) * 100))}
+                <div class="pbar-col static">
+                  <div class="pbar-track"><div class="pbar-fill cyan" style="height: {hPct}%;"></div></div>
+                  <span class="pbar-val tabular">{wk.completed}</span>
+                  <span class="pbar-sub tabular">{fmtHm(wk.focus_minutes)}</span>
+                  <span class="pbar-lbl">{wk.label}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {:else if period === "year" && b.year_detail}
+          {@const yd = b.year_detail}
+          {@const maxYrComp = Math.max(1, ...yd.months.map((m) => m.completed))}
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>{isEn() ? "12-Month Trend & Milestones" : "Динамика по 12 месяцам и вехи года"}</h3>
+              <span class="kpi-hint tabular">
+                {isEn() ? "Best month" : "Лучший мес."}: {yd.best_month_label ?? "—"} ({yd.best_month_completed})
+                · {isEn() ? "Best streak" : "Серия"}: {yd.best_streak_days}{isEn() ? "d" : "д"}
+              </span>
+            </div>
+            <div class="period-bars-grid twelve">
+              {#each yd.months as mo (mo.month_key)}
+                {@const hPct = Math.max(mo.completed > 0 ? 10 : 3, Math.round((mo.completed / maxYrComp) * 100))}
+                <div class="pbar-col static" title={`${mo.label}: ${mo.completed} · ${fmtHm(mo.focus_minutes)}`}>
+                  <div class="pbar-track"><div class="pbar-fill" style="height: {hPct}%;"></div></div>
+                  <span class="pbar-val tabular">{mo.completed}</span>
+                  <span class="pbar-lbl">{mo.label}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
 
         {@const tl = trendLinePoints(b.overview.trends, 680, 170)}
         <div class="panel-card">
@@ -2219,4 +2336,106 @@
   :global(html.is-mobile-ui) .day-tl-list {
     max-height: 360px;
   }
+  .allday-strip {
+    margin-bottom: 8px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    padding: 4px 8px;
+  }
+  .allday-toggle-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    padding: 4px 0;
+  }
+  .allday-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .bar-val-txt {
+    font-size: 9.5px;
+    fill: var(--ink-secondary);
+    font-weight: 600;
+  }
+  .period-bars-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .period-bars-grid.twelve {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .pbar-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    background: transparent;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    padding: 4px 2px;
+    border-radius: 6px;
+  }
+  .pbar-col.static { cursor: default; }
+  .pbar-col:not(.static):hover { background: var(--bg-interactive); }
+  .pbar-track {
+    width: 100%;
+    max-width: 34px;
+    height: 76px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .pbar-fill {
+    width: 100%;
+    background: var(--accent-solid, var(--accent));
+    border-radius: 5px 5px 0 0;
+  }
+  .pbar-fill.cyan {
+    background: var(--chart-cyan, #00d2ff);
+  }
+  .pbar-val { font-size: 11px; font-weight: 600; }
+  .pbar-sub { font-size: 10px; color: var(--ink-muted); }
+  .pbar-lbl { font-size: 10.5px; color: var(--ink-secondary); }
+  .wk-habit-grid {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 8px;
+  }
+  .wh-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .wh-name { flex: 1; min-width: 0; }
+  .wh-dots { display: inline-flex; gap: 4px; }
+  .wh-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .wh-dot.done {
+    background: var(--ok, #22c55e);
+  }
+  .wh-cnt { min-width: 28px; text-align: right; color: var(--ink-muted); font-size: 11px; }
 </style>

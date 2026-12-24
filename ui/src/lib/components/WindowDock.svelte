@@ -103,17 +103,44 @@
     }
   }
 
+  function closeDockCtx() {
+    if (dockCtx) {
+      dockCtx = null;
+      void tick().then(() => syncWindowSize());
+    }
+  }
+
+  async function minimizeAllGroups() {
+    closeDockCtx();
+    try {
+      await api.minimizeAllWindowGroups();
+      await syncDockData();
+    } catch (err) {
+      void api.logClientEvent("error", "dock_minimize_all", String(err));
+    }
+  }
+
+  async function closeAllExceptMain() {
+    closeDockCtx();
+    try {
+      await api.closeAllWindowsExceptMain(false);
+      await syncDockData();
+    } catch (err) {
+      void api.logClientEvent("error", "dock_close_except_main", String(err));
+    }
+  }
+
   async function syncWindowSize() {
     if (!isTauriRuntime() || !barEl) return;
     const rect = barEl.getBoundingClientRect();
-    let w = Math.max(isVertical ? 110 : 150, Math.min(1240, Math.ceil(rect.width) + 4));
-    const barH = Math.max(32, Math.min(740, Math.ceil(rect.height) + 4));
+    let w = Math.max(collapsed ? 116 : isVertical ? 148 : 150, Math.min(1240, Math.ceil(rect.width) + 4));
+    const barH = Math.max(30, Math.min(740, Math.ceil(rect.height) + 4));
     let h = barH;
     if (dockCtx && menuEl) {
       const mRect = menuEl.getBoundingClientRect();
       const menuH = Math.ceil(mRect.height);
       const menuLeft = Math.max(4, Math.min(dockCtx.x, 120));
-      const menuTop = isVertical ? Math.min(48, Math.max(4, barH - 28)) : 34;
+      const menuTop = isVertical && !collapsed ? Math.min(48, Math.max(4, barH - 28)) : 34;
       h = Math.max(barH, Math.min(760, menuTop + menuH + 10));
       w = Math.max(w, Math.min(1240, menuLeft + Math.ceil(mRect.width) + 8));
     }
@@ -185,7 +212,11 @@
     let unlistenWg: (() => void) | null = null;
     let unlistenItems: (() => void) | null = null;
     let unlistenPicker: (() => void) | null = null;
+    let unlistenFocus: (() => void) | null = null;
     if (isTauriRuntime()) {
+      getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+        if (!focused) closeDockCtx();
+      }).then((fn) => (unlistenFocus = fn)).catch(() => {});
       listen("window_groups:changed", () => {
         void syncDockData();
       }).then((fn) => (unlistenWg = fn));
@@ -216,15 +247,16 @@
       unlistenWg?.();
       unlistenItems?.();
       unlistenPicker?.();
+      unlistenFocus?.();
     };
   });
 </script>
 
-<svelte:window onclick={() => (dockCtx = null)} onkeydown={(e) => e.key === "Escape" && (dockCtx = null)} />
+<svelte:window onclick={closeDockCtx} onblur={closeDockCtx} onkeydown={(e) => e.key === "Escape" && closeDockCtx()} />
 
-<div class="dock-root" class:vertical={isVertical}>
-  <div class="dock-bar" class:vertical={isVertical} class:is-picking={picking} bind:this={barEl}>
-    <div class="dock-head-row" class:vertical={isVertical}>
+<div class="dock-root" class:vertical={isVertical && !collapsed}>
+  <div class="dock-bar" class:vertical={isVertical && !collapsed} class:collapsed class:is-picking={picking} bind:this={barEl}>
+    <div class="dock-head-row" class:vertical={isVertical && !collapsed}>
     <button
       class="dock-grip"
       onmousedown={handleGripDragStart}
@@ -293,6 +325,22 @@
       {/if}
       <button
         class="dock-icon-btn"
+        onclick={minimizeAllGroups}
+        title={isEn() ? "Minimize all active groups" : "Свернуть все активные группы"}
+        aria-label={isEn() ? "Minimize all active groups" : "Свернуть все активные группы"}
+      >
+        <Icon name="layers" size={11} />
+      </button>
+      <button
+        class="dock-icon-btn"
+        onclick={closeAllExceptMain}
+        title={isEn() ? "Close all windows except main" : "Закрыть все окна кроме главного"}
+        aria-label={isEn() ? "Close all windows except main" : "Закрыть все окна кроме главного"}
+      >
+        <Icon name="x-circle" size={11} />
+      </button>
+      <button
+        class="dock-icon-btn"
         onclick={toggleCollapsed}
         title={isEn() ? "Collapse Mini-Dock into a compact pill" : "Свернуть Mini-Dock в компактную пилюлю"}
         aria-label={isEn() ? "Collapse Mini-Dock" : "Свернуть Mini-Dock"}
@@ -305,17 +353,17 @@
 
     {#if collapsed}
       <button
-        class="dock-chip active"
+        class="dock-chip collapsed-pill active"
         onclick={toggleCollapsed}
         title={isEn() ? "Expand floating window groups Mini-Dock" : "Развернуть плавающий Mini-Dock групп окон"}
       >
         <Icon name="window-group" size={11} />
         <span class="chip-name">{isEn() ? "Windows" : "Окна"}</span>
         <span class="chip-cnt tabular">{groups.length}</span>
+        <Icon name="chevron-down" size={10} />
       </button>
     {:else if groups.length === 0}
       <button class="dock-chip empty" onclick={quickCaptureNewGroup} title={isEn() ? "Save currently open windows to a group" : "Сохранить текущие открытые окна в группу"}>
-        <span class="st-dot empty"></span>
         <span>{isEn() ? "+ Window group" : "+ Группа окон"}</span>
       </button>
     {:else}
@@ -327,6 +375,7 @@
           class="dock-chip"
           class:active={st === "active"}
           class:hidden={st === "hidden"}
+          class:closed={st === "closed"}
           class:empty={st === "empty"}
           onclick={() => toggleGroup(grp.id)}
           oncontextmenu={(e) => {
@@ -337,7 +386,6 @@
             ? `${grp.name} (${grp.windows.length} win.)${pinned ? " · [On top]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — LMB: show/minimize, RMB: actions`
             : `${grp.name} (${grp.windows.length} ок.)${pinned ? " · [Поверх]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — ЛКМ: показать/свернуть, ПКМ: действия`}
         >
-          <span class="st-dot" class:active={st === "active"} class:hidden={st === "hidden"} class:empty={st === "empty"}></span>
           <span class="chip-name">{truncateName(grp.name)}</span>
           {#if pinned}
             <Icon name="pin" size={9} color="var(--accent-text)" />
@@ -361,17 +409,16 @@
   </div>
 
   {#if dockCtx}
-    <div class="dock-menu" class:vertical={isVertical} bind:this={menuEl} style="left: {Math.max(4, Math.min(dockCtx.x, isVertical ? 40 : 220))}px;" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && (dockCtx = null)}>
+    <div class="dock-menu" class:vertical={isVertical && !collapsed} bind:this={menuEl} style="left: {Math.max(4, Math.min(dockCtx.x, isVertical ? 40 : 220))}px;" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && closeDockCtx()}>
       <button onclick={() => toggleGroup(dockCtx!.group.id, "show")}>{isEn() ? "Show workspace" : "Показать группу"}</button>
       <button onclick={() => toggleGroup(dockCtx!.group.id, "hide")}>{isEn() ? "Minimize to taskbar" : "Свернуть в панель задач"}</button>
-      <button onclick={() => toggleGroup(dockCtx!.group.id, "close")}>{isEn() ? "Close group (keep positions)" : "Закрыть группу (сохранить позиции)"}</button>
+      <button onclick={() => toggleGroup(dockCtx!.group.id, "close")}>{isEn() ? "Close group" : "Закрыть группу"}</button>
       <button onclick={() => void togglePinGroup(dockCtx!.group)}>
         {isGroupPinned(dockCtx.group) ? (isEn() ? "Unpin group from top" : "Открепить группу от верха") : (isEn() ? "Pin entire group on top" : "Закрепить всю группу поверх")}
       </button>
-      <button onclick={() => { const gid = dockCtx!.group.id; dockCtx = null; void pickExternalWindow(gid); }}>{isEn() ? "Attach window by click…" : "Прикрепить окно кликом…"}</button>
-      <button onclick={() => { const gid = dockCtx!.group.id; dockCtx = null; void api.openWindowGroupEditor(gid); }}>{isEn() ? "Members & hotkey…" : "Настроить состав и хоткей…"}</button>
-      <button onclick={() => updateGroupLayout(dockCtx!.group.id)}>{isEn() ? "Save positions now" : "Сохранить позиции сейчас"}</button>
-      <button class="danger" onclick={() => { void api.deleteWindowGroup(dockCtx!.group.id).then(syncDockData); dockCtx = null; }}>{isEn() ? "Delete group" : "Удалить группу"}</button>
+      <button onclick={() => { const gid = dockCtx!.group.id; closeDockCtx(); void pickExternalWindow(gid); }}>{isEn() ? "Attach window by click…" : "Прикрепить окно кликом…"}</button>
+      <button onclick={() => { const gid = dockCtx!.group.id; closeDockCtx(); void api.openWindowGroupEditor(gid); }}>{isEn() ? "Members & hotkey…" : "Настроить состав и хоткей…"}</button>
+      <button class="danger" onclick={() => { void api.deleteWindowGroup(dockCtx!.group.id).then(syncDockData); closeDockCtx(); }}>{isEn() ? "Delete group" : "Удалить группу"}</button>
     </div>
   {/if}
 </div>
@@ -471,13 +518,32 @@
     border-color: var(--accent-border);
     background: var(--bg-interactive);
   }
+  .dock-bar.collapsed {
+    flex-direction: row !important;
+    align-items: center !important;
+    min-width: 0;
+    padding: 3px 6px;
+    gap: 5px;
+  }
   .dock-chip.active {
     border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 28%, var(--bg-canvas));
+    color: #fff;
   }
+  .dock-chip.hidden {
+    border-color: color-mix(in srgb, var(--warn) 48%, transparent);
+    background: color-mix(in srgb, var(--warn) 18%, var(--bg-canvas));
+    color: var(--ink-primary);
+  }
+  .dock-chip.closed,
   .dock-chip.empty {
     color: var(--ink-muted);
+    background: var(--bg-canvas);
+    border-color: var(--border-subtle);
+  }
+  .dock-chip.collapsed-pill {
+    padding: 0 7px;
+    gap: 5px;
   }
   .st-dot {
     width: 6px;

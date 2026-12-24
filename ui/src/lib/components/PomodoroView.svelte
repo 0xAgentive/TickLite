@@ -119,6 +119,7 @@
   }
   let fullscreen = $state(false);
   let modeTab = $state<"pomo" | "stopwatch">("pomo");
+  let stopConfirmOpen = $state(false);
 
   $effect(() => {
     const fm = store.focus?.mode;
@@ -181,9 +182,19 @@
   function switchMode(m: "pomo" | "stopwatch") {
     modeTab = m;
     if (m === "stopwatch" && store.focus?.mode !== "stopwatch") {
-      act("start_stopwatch", store.focus?.linked_item_uid ?? undefined, store.focus?.linked_item_title ?? undefined);
+      void act("set_mode", undefined, "stopwatch");
     } else if (m === "pomo" && store.focus?.mode === "stopwatch") {
-      act("reset");
+      void act("set_mode", undefined, "pomodoro");
+    }
+  }
+
+  function requestStopSeries() {
+    const f = store.focus;
+    if (!f) return;
+    if (f.elapsed_secs > 0) {
+      stopConfirmOpen = true;
+    } else {
+      void act("stop_discard");
     }
   }
 
@@ -462,7 +473,7 @@
               <button
                 type="button"
                 class="sec-icon-btn stop-series"
-                onclick={() => act("stop_series")}
+                onclick={requestStopSeries}
                 title={t("stopCycle")}
                 aria-label={t("stopCycle")}
               >
@@ -637,6 +648,49 @@
     {/if}
   {/if}
 </section>
+
+{#if stopConfirmOpen && store.focus}
+  {@const sf = store.focus}
+  <div class="backdrop" role="presentation" onclick={() => (stopConfirmOpen = false)}>
+    <div
+      class="add-modal hairline-panel"
+      role="dialog"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.key === "Escape" && (stopConfirmOpen = false)}
+    >
+      <h4>{isEn() ? "Save focus activity?" : "Сохранить активность?"}</h4>
+      <p style="margin: 0; font-size: 13px; color: var(--ink-secondary); line-height: 1.45;">
+        {sf.linked_item_title ? `${sf.linked_item_title} · ` : ""}<strong class="tabular">{formatClock(sf.elapsed_secs)}</strong>
+        {#if sf.elapsed_secs < 60}
+          <span style="display:block; margin-top:4px; font-size:11.5px; color:var(--ink-muted);">
+            {isEn() ? "Short session (< 1 min)" : "Короткая сессия (< 1 мин)"}
+          </span>
+        {/if}
+      </p>
+      <div class="modal-acts" style="flex-wrap: wrap;">
+        <button type="button" class="sec-pill" onclick={() => (stopConfirmOpen = false)}>
+          {isEn() ? "Continue" : "Продолжить"}
+        </button>
+        <button
+          type="button"
+          class="sec-pill"
+          style="color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent);"
+          onclick={() => { stopConfirmOpen = false; void act("stop_discard"); }}
+        >
+          {isEn() ? "Discard" : "Не сохранять"}
+        </button>
+        <button
+          type="button"
+          class="start-btn sm"
+          onclick={() => { stopConfirmOpen = false; void act("stop_save"); }}
+        >
+          {isEn() ? "Save & Stop" : "Сохранить и стоп"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if addModalOpen}
   <div class="backdrop" role="presentation" onclick={() => (addModalOpen = false)}>

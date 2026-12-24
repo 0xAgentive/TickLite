@@ -550,6 +550,95 @@ export interface StatsDayDetailDto {
   last_7_days: StatsTrendPoint[];
 }
 
+export interface StatsWeekDayDto {
+  date: string;
+  label: string;
+  weekday_idx: number;
+  completed: number;
+  planned: number;
+  focus_minutes: number;
+  pomo_count: number;
+  habits_done: number;
+  habits_total: number;
+}
+
+export interface StatsWeekHabitRowDto {
+  uid: string;
+  name: string;
+  icon: string | null;
+  color: string | null;
+  days: boolean[];
+  done_count: number;
+}
+
+export interface StatsWeekDetailDto {
+  days: StatsWeekDayDto[];
+  best_day_label: string | null;
+  best_day_completed: number;
+  worst_day_label: string | null;
+  worst_day_completed: number;
+  prev_week_completed: number;
+  prev_week_focus_minutes: number;
+  habits_grid: StatsWeekHabitRowDto[];
+}
+
+export interface StatsMonthWeekBucketDto {
+  label: string;
+  from_date: string;
+  to_date: string;
+  completed: number;
+  focus_minutes: number;
+  pomo_count: number;
+}
+
+export interface StatsMonthDetailDto {
+  weeks: StatsMonthWeekBucketDto[];
+  calendar_cells: StatsHeatmapCell[];
+  prev_month_completed: number;
+  prev_month_focus_minutes: number;
+  active_days: number;
+  total_days: number;
+}
+
+export interface StatsYearMonthBucketDto {
+  month_key: string;
+  label: string;
+  completed: number;
+  focus_minutes: number;
+  pomo_count: number;
+}
+
+export interface StatsYearDetailDto {
+  months: StatsYearMonthBucketDto[];
+  best_month_label: string | null;
+  best_month_completed: number;
+  best_streak_days: number;
+  active_days: number;
+  top_lists: StatsBreakdownRow[];
+}
+
+export interface AppUpdateInfoDto {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_name: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size_bytes: number;
+  expected_sha256: string | null;
+  platform_variant: string;
+  checked_at: string;
+  error: string | null;
+}
+
+export interface DemoModeStatusDto {
+  active: boolean;
+  db_path: string;
+}
+
 export interface StatisticsBundleDto {
   period: string;
   from_date: string;
@@ -560,6 +649,9 @@ export interface StatisticsBundleDto {
   focus: StatsFocusSectionDto;
   habits: StatsHabitSectionDto;
   day_detail?: StatsDayDetailDto | null;
+  week_detail?: StatsWeekDetailDto | null;
+  month_detail?: StatsMonthDetailDto | null;
+  year_detail?: StatsYearDetailDto | null;
 }
 
 export interface DueReminderDto {
@@ -827,6 +919,7 @@ export interface AiPrefsDto {
   api_key: string;
   custom_cli_path: string;
   custom_cli_args: string;
+  cli_proxy_url?: string | null;
   exclude_protected: boolean;
   auto_approve_low_risk: boolean;
   sandbox_mode: boolean;
@@ -1181,6 +1274,12 @@ export interface AppPrefsDto {
   active_custom_profile_id?: string | null;
   mobile_quick_ball_opacity?: number;
   calendar_hour_height?: number;
+  show_title_links?: boolean;
+  ui_font?: "default" | "system" | "inter" | "google-sans";
+  cascade_parent_changes?: boolean;
+  haptic_enabled?: boolean;
+  haptic_intensity?: "off" | "light" | "medium" | "strong";
+  auto_check_updates?: boolean;
 }
 
 export interface TaskTemplateDto {
@@ -1478,6 +1577,7 @@ export function defaultAppPrefs(): AppPrefsDto {
       api_key: "",
       custom_cli_path: "",
       custom_cli_args: "",
+      cli_proxy_url: null,
       exclude_protected: true,
       auto_approve_low_risk: false,
       sandbox_mode: true,
@@ -1564,6 +1664,12 @@ export function defaultAppPrefs(): AppPrefsDto {
     active_custom_profile_id: null,
     mobile_quick_ball_opacity: 85,
     calendar_hour_height: 56,
+    show_title_links: false,
+    ui_font: "default",
+    cascade_parent_changes: true,
+    haptic_enabled: true,
+    haptic_intensity: "medium",
+    auto_check_updates: true,
   };
 }
 
@@ -1940,6 +2046,51 @@ export const api = {
   async toggleComplete(uid: string): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return previewDetail;
     return invoke("toggle_complete", { uid });
+  },
+  async toggleCompleteWithCascade(uid: string): Promise<[ItemDetailDto | null, string[]]> {
+    if (!isTauriRuntime()) return [previewDetail, []];
+    return invoke("toggle_complete_with_cascade", { uid });
+  },
+  async reopenItemsBatch(uids: string[]): Promise<number> {
+    if (!isTauriRuntime()) return uids.length;
+    return invoke("reopen_items_batch", { uids });
+  },
+  async getDemoModeStatus(): Promise<DemoModeStatusDto> {
+    if (!isTauriRuntime()) return { active: false, db_path: "" };
+    return invoke("get_demo_mode_status");
+  },
+  async toggleDemoMode(enable: boolean): Promise<DemoModeStatusDto> {
+    if (!isTauriRuntime()) return { active: enable, db_path: enable ? "ticklite-demo.db" : "ticklite.db" };
+    return invoke("toggle_demo_mode", { enable });
+  },
+  async resetDemoMode(): Promise<boolean> {
+    if (!isTauriRuntime()) return true;
+    return invoke("reset_demo_mode");
+  },
+  async checkAppUpdate(): Promise<AppUpdateInfoDto> {
+    if (!isTauriRuntime()) {
+      return {
+        current_version: "0.4.0",
+        latest_version: "0.4.0",
+        update_available: false,
+        release_url: "https://github.com/0xAgentive/TickLite/releases",
+        release_name: "v0.4.0",
+        release_notes: "",
+        published_at: "",
+        asset_name: null,
+        asset_url: null,
+        asset_size_bytes: 0,
+        expected_sha256: null,
+        platform_variant: "windows-portable",
+        checked_at: new Date().toISOString(),
+        error: null,
+      };
+    }
+    return invoke("check_app_update");
+  },
+  async downloadAndInstallUpdate(info: AppUpdateInfoDto): Promise<string> {
+    if (!isTauriRuntime()) return "preview";
+    return invoke("download_and_install_update", { info });
   },
   async moveToTrash(uid: string): Promise<boolean> {
     if (!isTauriRuntime()) return true;

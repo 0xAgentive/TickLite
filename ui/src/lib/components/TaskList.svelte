@@ -12,12 +12,14 @@
   import { isEn, localeCode, t } from "../i18n.svelte";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
+  import { triggerHaptic } from "../haptics";
   import { QUICK_ACTION_MAP, runQuickAction } from "../quickActions";
   import ViewSortMenu from "./ViewSortMenu.svelte";
   import ViewOptionsMenu from "./ViewOptionsMenu.svelte";
   import KanbanBoard from "./KanbanBoard.svelte";
   import InlineMetaPicker from "./InlineMetaPicker.svelte";
   import RecurrencePicker from "./RecurrencePicker.svelte";
+  import DateTimePicker from "./DateTimePicker.svelte";
   import HabitQuickModals from "./HabitQuickModals.svelte";
   import Icon from "./Icon.svelte";
 
@@ -239,9 +241,9 @@
           swipeDeepArmed = false;
           markSuppressRowClick(curItem.uid);
           try {
-            navigator.vibrate?.(15);
-          } catch {
-            // ignore
+            triggerHaptic("drag");
+          } catch (err) {
+            console.debug("[TaskList] haptic drag ignored:", err);
           }
           store.contextMenu = { x: t0.clientX, y: t0.clientY, item: curItem };
         }
@@ -293,9 +295,9 @@
       const nextDeep = slots.length > 0 && absRaw >= deepThreshold;
       if (nextDeep && !swipeDeepArmed) {
         try {
-          navigator.vibrate?.(18);
-        } catch {
-          // ignore
+          triggerHaptic("swipe");
+        } catch (err) {
+          console.debug("[TaskList] haptic swipe ignored:", err);
         }
       }
       swipeDeepArmed = nextDeep;
@@ -308,9 +310,9 @@
           : Math.min(slots.length - 1, Math.floor((absVis - 42) / 48));
       if (nextStage !== swipeStageIdx && nextStage >= 0 && !nextDeep) {
         try {
-          navigator.vibrate?.(12);
-        } catch {
-          // ignore
+          triggerHaptic("swipe");
+        } catch (err) {
+          console.debug("[TaskList] haptic tick ignored:", err);
         }
       }
       swipeStageIdx = nextStage;
@@ -1573,31 +1575,20 @@
     {#if qaPicker}
       <div class="qa-popover hairline-panel">
         {#if qaPicker === "date"}
-          <div class="qa-pop-row">
-            <button type="button" onclick={() => applyQaDayOffset(0)}>{isEn() ? "Today" : "Сегодня"}</button>
-            <button type="button" onclick={() => applyQaDayOffset(0, 19)}>{isEn() ? "Evening 19:00" : "Вечер 19:00"}</button>
-            <button type="button" onclick={() => applyQaDayOffset(1)}>{isEn() ? "Tomorrow" : "Завтра"}</button>
-            <button type="button" onclick={() => applyQaDayOffset(7)}>{isEn() ? "+7 days" : "+7 дней"}</button>
-          </div>
-          <div class="qa-pop-custom">
-            <input type="datetime-local" bind:value={qaCustomDate} />
-            <button
-              type="button"
-              class="qa-pop-ok"
-              onclick={() => {
-                if (qaCustomDate) {
-                  const d = new Date(qaCustomDate);
-                  if (!Number.isNaN(d.getTime())) {
-                    qaDueAt = d.toISOString();
-                    qaAllDay = false;
-                  }
-                }
+          <div class="qa-pop-dtp">
+            <DateTimePicker
+              value={qaDueAt}
+              allDay={qaAllDay}
+              lang={store.appPrefs.language}
+              showTime={true}
+              showPresets={true}
+              onApply={(iso, isAllDay) => {
+                qaDueAt = iso;
+                qaAllDay = isAllDay;
                 qaPicker = null;
               }}
-            >
-              OK
-            </button>
-            <button type="button" onclick={() => { qaDueAt = null; qaPicker = null; }}>{isEn() ? "Reset" : "Сброс"}</button>
+              onCancel={() => (qaPicker = null)}
+            />
           </div>
         {:else if qaPicker === "prio"}
           <div class="qa-pop-list">
@@ -1808,6 +1799,7 @@
               <div
                 class="task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:ai-highlight={store.highlightedItemUid === item.uid}
                 class:multi-selected={isMultiSel}
                 class:completed={item.status === "completed"}
                 class:cancelled={item.status === "cancelled"}
@@ -1875,7 +1867,9 @@
                     title={isEn() ? "Complete (Ctrl+M)" : "Завершить (Ctrl+M)"}
                   >
                     {#if item.status === "completed"}
-                      <Icon name="check" size={11} strokeWidth={2.8} color="var(--accent-text)" />
+                      <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3.2 8.4L6.4 11.6L12.8 4.8" />
+                      </svg>
                     {:else if item.status === "cancelled"}
                       <Icon name="ban" size={11} />
                     {/if}
@@ -2338,31 +2332,20 @@
         <button type="button" class="mqa-tool" class:active={qaPicker === "repeat" || !!qaRepeatRrule} onclick={() => (qaPicker = qaPicker === "repeat" ? null : "repeat")} aria-label={t("repeat")}><Icon name="repeat" size={18} /></button>
       </div>
       {#if qaPicker === "date"}
-        <div class="mqa-sub mqa-date-sub">
-          <div class="mqa-date-row">
-            <input type="datetime-local" bind:value={qaCustomDate} />
-            <button
-              type="button"
-              class="qa-pop-ok"
-              onclick={() => {
-                if (qaCustomDate) {
-                  const d = new Date(qaCustomDate);
-                  if (!Number.isNaN(d.getTime())) {
-                    qaDueAt = d.toISOString();
-                    qaAllDay = false;
-                  }
-                }
-                qaPicker = null;
-              }}
-            >
-              OK
-            </button>
-          </div>
-          <div class="mqa-date-chips">
-            <button type="button" onclick={() => applyQaDayOffset(0)}>{t("today")}</button>
-            <button type="button" onclick={() => applyQaDayOffset(1)}>{t("tomorrow")}</button>
-            <button type="button" onclick={() => { qaDueAt = null; qaCustomDate = ""; qaPicker = null; }}>{isEn() ? "Clear" : "Сброс"}</button>
-          </div>
+        <div class="mqa-sub mqa-date-sub" style="display:flex;justify-content:center;">
+          <DateTimePicker
+            value={qaDueAt}
+            allDay={qaAllDay}
+            lang={store.appPrefs.language}
+            showTime={true}
+            showPresets={true}
+            onApply={(iso, isAllDay) => {
+              qaDueAt = iso;
+              qaAllDay = isAllDay;
+              qaPicker = null;
+            }}
+            onCancel={() => (qaPicker = null)}
+          />
         </div>
       {:else if qaPicker === "repeat"}
         <div class="mqa-sub mqa-rec-sub">
@@ -3151,6 +3134,18 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .task-row.ai-highlight {
+    animation: aiRowPulse 2.4s ease-out;
+  }
+  @keyframes aiRowPulse {
+    0% { background: color-mix(in srgb, var(--accent-solid, var(--accent)) 42%, transparent); }
+    40% { background: color-mix(in srgb, var(--accent-solid, var(--accent)) 28%, transparent); }
+    100% { background: transparent; }
+  }
+  .qa-pop-dtp {
+    display: flex;
+    justify-content: center;
   }
   .row-title {
     display: flex;

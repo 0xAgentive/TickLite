@@ -1075,6 +1075,14 @@ fn default_ai_history_limit() -> usize {
     20
 }
 
+fn default_ui_font() -> String {
+    "default".into()
+}
+
+fn default_haptic_intensity() -> String {
+    "medium".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiPrefsDto {
@@ -1088,6 +1096,8 @@ pub struct AiPrefsDto {
     pub api_key: String,
     pub custom_cli_path: String,
     pub custom_cli_args: String,
+    #[serde(default)]
+    pub cli_proxy_url: Option<String>,
     #[serde(default = "default_true")]
     pub exclude_protected: bool,
     pub auto_approve_low_risk: bool,
@@ -1114,6 +1124,7 @@ impl Default for AiPrefsDto {
             api_key: String::new(),
             custom_cli_path: String::new(),
             custom_cli_args: String::new(),
+            cli_proxy_url: None,
             exclude_protected: true,
             auto_approve_low_risk: false,
             sandbox_mode: true,
@@ -1227,6 +1238,18 @@ pub struct AppPrefsDto {
     pub mobile_quick_ball_opacity: u8,
     #[serde(default = "default_calendar_hour_height")]
     pub calendar_hour_height: u16,
+    #[serde(default)]
+    pub show_title_links: bool,
+    #[serde(default = "default_ui_font")]
+    pub ui_font: String, // "default" | "system" | "inter" | "google-sans"
+    #[serde(default = "default_true")]
+    pub cascade_parent_changes: bool,
+    #[serde(default = "default_true")]
+    pub haptic_enabled: bool,
+    #[serde(default = "default_haptic_intensity")]
+    pub haptic_intensity: String, // "off" | "light" | "medium" | "strong"
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppPrefsDto {
@@ -1298,6 +1321,12 @@ impl Default for AppPrefsDto {
             active_custom_profile_id: None,
             mobile_quick_ball_opacity: default_mobile_quick_ball_opacity(),
             calendar_hour_height: default_calendar_hour_height(),
+            show_title_links: false,
+            ui_font: default_ui_font(),
+            cascade_parent_changes: true,
+            haptic_enabled: true,
+            haptic_intensity: default_haptic_intensity(),
+            auto_check_updates: true,
         }
     }
 }
@@ -2135,6 +2164,87 @@ pub struct StatsDayDetailDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct StatsWeekDayDto {
+    pub date: String,
+    pub label: String,
+    pub weekday_idx: u32,
+    pub completed: i64,
+    pub planned: i64,
+    pub focus_minutes: i64,
+    pub pomo_count: i64,
+    pub habits_done: i64,
+    pub habits_total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsWeekHabitRowDto {
+    pub uid: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub days: Vec<bool>,
+    pub done_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsWeekDetailDto {
+    pub days: Vec<StatsWeekDayDto>,
+    pub best_day_label: Option<String>,
+    pub best_day_completed: i64,
+    pub worst_day_label: Option<String>,
+    pub worst_day_completed: i64,
+    pub prev_week_completed: i64,
+    pub prev_week_focus_minutes: i64,
+    pub habits_grid: Vec<StatsWeekHabitRowDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsMonthWeekBucketDto {
+    pub label: String,
+    pub from_date: String,
+    pub to_date: String,
+    pub completed: i64,
+    pub focus_minutes: i64,
+    pub pomo_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsMonthDetailDto {
+    pub weeks: Vec<StatsMonthWeekBucketDto>,
+    pub calendar_cells: Vec<StatsHeatmapCell>,
+    pub prev_month_completed: i64,
+    pub prev_month_focus_minutes: i64,
+    pub active_days: i64,
+    pub total_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsYearMonthBucketDto {
+    pub month_key: String,
+    pub label: String,
+    pub completed: i64,
+    pub focus_minutes: i64,
+    pub pomo_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatsYearDetailDto {
+    pub months: Vec<StatsYearMonthBucketDto>,
+    pub best_month_label: Option<String>,
+    pub best_month_completed: i64,
+    pub best_streak_days: i64,
+    pub active_days: i64,
+    pub top_lists: Vec<StatsBreakdownRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct StatisticsBundleDto {
     pub period: String,
     pub from_date: String,
@@ -2146,4 +2256,36 @@ pub struct StatisticsBundleDto {
     pub habits: StatsHabitSectionDto,
     #[serde(default)]
     pub day_detail: Option<StatsDayDetailDto>,
+    #[serde(default)]
+    pub week_detail: Option<StatsWeekDetailDto>,
+    #[serde(default)]
+    pub month_detail: Option<StatsMonthDetailDto>,
+    #[serde(default)]
+    pub year_detail: Option<StatsYearDetailDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppUpdateInfoDto {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size_bytes: u64,
+    pub expected_sha256: Option<String>,
+    pub platform_variant: String, // "windows-nsis" | "windows-portable" | "android-apk" | "other"
+    pub checked_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DemoModeStatusDto {
+    pub active: bool,
+    pub db_path: String,
 }

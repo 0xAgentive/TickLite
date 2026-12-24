@@ -237,7 +237,28 @@ pub fn sort_ai_models(models: &mut [AiModelDto]) {
 }
 
 #[cfg(desktop)]
-fn attach_local_proxy_if_needed(cmd: &mut Command) {
+fn attach_local_proxy_if_needed(cmd: &mut Command, explicit_proxy: Option<&str>) {
+    // Explicit proxy configured in Settings → AI takes precedence (never logged with credentials)
+    if let Some(raw) = explicit_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        let valid_scheme = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks5h://");
+        let proxy_url = if valid_scheme {
+            raw.to_string()
+        } else {
+            format!("http://{raw}")
+        };
+        cmd.env("HTTP_PROXY", &proxy_url);
+        cmd.env("HTTPS_PROXY", &proxy_url);
+        cmd.env("ALL_PROXY", &proxy_url);
+        if std::env::var_os("NO_PROXY").is_none() {
+            cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+        }
+        return;
+    }
+
     let has_http = std::env::var_os("HTTP_PROXY")
         .or_else(|| std::env::var_os("http_proxy"))
         .is_some();
@@ -274,6 +295,18 @@ fn attach_local_proxy_if_needed(cmd: &mut Command) {
                 cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
             }
         }
+    }
+}
+
+#[cfg(desktop)]
+fn annotate_geo_error(msg: String) -> String {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("user location is not supported") {
+        format!(
+            "{msg}\n\n[GEO_HINT] Маршрутизация AI CLI на ПК не прошла через поддерживаемый регион. Проверьте локальный прокси для agy.exe (Settings → AI → HTTP/SOCKS прокси для AI CLI) или системный маршрутизатор прокси на ПК. VPN на телефоне не требуется."
+        )
+    } else {
+        msg
     }
 }
 
@@ -326,7 +359,7 @@ pub async fn discover_models(
                 let bin_clone = bin.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let mut cmd = spawn_hidden_cmd(&bin_clone);
-                    attach_local_proxy_if_needed(&mut cmd);
+                    attach_local_proxy_if_needed(&mut cmd, None);
                     cmd.arg("models");
                     cmd.output()
                 })
@@ -749,7 +782,7 @@ fn run_agy_cli_attempt(
     let _ = std::fs::create_dir_all(&ai_cwd);
     let mut cmd = spawn_hidden_cmd(bin);
     cmd.current_dir(&ai_cwd);
-    attach_local_proxy_if_needed(&mut cmd);
+    attach_local_proxy_if_needed(&mut cmd, prefs_cl.cli_proxy_url.as_deref());
     #[cfg(target_os = "windows")]
     if isolate_home {
         // Isolate USERPROFILE to an empty directory so user MCP servers (e.g. OAuth-gated context7)
@@ -987,7 +1020,7 @@ fn run_agy_cli_attempt(
                 || lower.contains("unauthenticated")
                 || lower.contains("login required")
                 || lower.contains("sign in");
-            return Err((auth_err, format!("agy CLI ошибка: {err_msg}")));
+            return Err((auth_err, annotate_geo_error(format!("agy CLI ошибка: {err_msg}"))));
         }
     }
 
@@ -1003,7 +1036,7 @@ fn run_agy_cli_attempt(
             || lower.contains("unauthenticated")
             || lower.contains("login required")
             || lower.contains("sign in");
-        return Err((auth_err, format!("agy CLI ошибка: {stderr_str}")));
+        return Err((auth_err, annotate_geo_error(format!("agy CLI ошибка: {stderr_str}"))));
     }
 
     let cs = extract_changeset_from_text(&full_raw)
@@ -1095,7 +1128,7 @@ async fn run_claude_code_cli(
         let _ = std::fs::create_dir_all(&ai_cwd);
         let mut cmd = spawn_hidden_cmd(&bin);
         cmd.current_dir(&ai_cwd);
-        attach_local_proxy_if_needed(&mut cmd);
+        attach_local_proxy_if_needed(&mut cmd, prefs_cl.cli_proxy_url.as_deref());
         let bounded_prompt: String = prompt_cl.chars().take(32_000).collect();
         cmd.args(["-p", "--output-format", "json"]);
         if !prefs_cl.model_id.trim().is_empty() {
@@ -1407,7 +1440,7 @@ pub fn launch_tui_session(
         wt_check.arg("wt.exe").creation_flags(CREATE_NO_WINDOW);
         if wt_check.output().map(|o| o.status.success()).unwrap_or(false) {
             let mut cmd = Command::new("wt.exe");
-            attach_local_proxy_if_needed(&mut cmd);
+            attach_local_proxy_if_needed(&mut cmd, prefs.cli_proxy_url.as_deref());
             cmd.args(["new-tab", "--title", "TickLite AI TUI"]);
             if let Some(ref dir) = resolved_dir {
                 cmd.args(["-d", &dir.display().to_string()]);
@@ -1417,7 +1450,7 @@ pub fn launch_tui_session(
             cmd.spawn().map_err(|e| format!("Не удалось открыть Windows Terminal: {e}"))?;
         } else {
             let mut cmd = Command::new("cmd.exe");
-            attach_local_proxy_if_needed(&mut cmd);
+            attach_local_proxy_if_needed(&mut cmd, prefs.cli_proxy_url.as_deref());
             if let Some(ref dir) = resolved_dir {
                 cmd.current_dir(dir);
             }

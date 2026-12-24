@@ -78,6 +78,8 @@
   --btn-primary-fg: #ffffff;
   --chk-done-bg: rgba(161, 161, 170, 0.16);
   --chk-done-border: rgba(161, 161, 170, 0.42);
+  --chk-done-solid: #8b5cf6;
+  --chk-done-stroke: #ffffff;
 
   --specular-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.55);
   --panel-glow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
@@ -179,6 +181,8 @@
   --btn-primary-fg: #ffffff;
   --chk-done-bg: rgba(161, 160, 172, 0.16);
   --chk-done-border: rgba(161, 160, 172, 0.40);
+  --chk-done-solid: #9b7ed9;
+  --chk-done-stroke: #141218;
 
   --danger: #e05263;
   --warn: #e5a93c;
@@ -337,4 +341,31 @@ select {
   select:not(.dur-select):not(.tz-select) {
     font-size: 16px !important;
   }
+}
+
+/* BL-127: Unified crisp, optically centered, high-contrast checkbox */
+.tl-chk-svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.chk.checked,
+.hdr-chk.checked,
+.chk-mini.checked {
+  background: var(--chk-done-solid, var(--accent)) !important;
+  border-color: var(--chk-done-solid, var(--accent)) !important;
+  color: var(--chk-done-stroke, #ffffff) !important;
+}
+.chk.checked svg,
+.hdr-chk.checked svg,
+.chk-mini.checked svg {
+  stroke: var(--chk-done-stroke, #ffffff) !important;
+  stroke-width: 2.5 !important;
+  display: block;
 }

@@ -170,7 +170,7 @@
           const doItems = pendingItems;
           pendingPrefs = false;
           pendingItems = false;
-          if (e.payload !== "sync" && store.isRecentLocalMutation()) return;
+          if (e.payload !== "sync" && e.payload !== "ai_apply" && e.payload !== "ai_rollback" && store.isRecentLocalMutation()) return;
           if (doPrefs) {
             await store.refreshAppPrefs();
           }

@@ -33,10 +33,10 @@ Prebuilt binaries are published on the [**GitHub Releases**](https://github.com/
 
 | Platform | Artifact | Contents & Notes |
 |---|---|---|
-| **Windows x64 (Installer)** | `TickLite-0.2.1-windows-x64-setup.exe` | NSIS desktop installer (WebView2, tray, global hotkeys, Window Groups) |
-| **Windows x64 (Portable)** | `TickLite-0.2.1-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` & migration CLI) + `LICENSE` |
-| **Android (ARM64)** | `TickLite-0.2.1-android-arm64.apk` | Signed v2+v3 APK (`app.ticklite.client`, Android 9+, native widgets & alarms) |
-| **Linux x86_64 (VPS Sync)** | `TickLite-0.2.1-linux-x86_64-vps-sync.tar.gz` | Static `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
+| **Windows x64 (Installer)** | `TickLite-0.4.0-windows-x64-setup.exe` | NSIS desktop installer (WebView2, tray, global hotkeys, Window Groups) |
+| **Windows x64 (Portable)** | `TickLite-0.4.0-windows-x64-portable.zip` | `ticklite.exe` + `ticklite-cli.exe` (MCP `stdio` & migration CLI) + `LICENSE` |
+| **Android (ARM64)** | `TickLite-0.4.0-android-arm64.apk` | Signed v2+v3 APK (`app.ticklite.client`, Android 9+, native widgets & alarms) |
+| **Linux x86_64 (VPS Sync)** | `TickLite-0.4.0-linux-x86_64-vps-sync.tar.gz` | Static `musl` `ticklite-sync-server` + `systemd` unit + `Caddyfile.snippet` + provisioner |
 | **Checksums** | `SHA256SUMS.txt` | SHA-256 verification hashes for every release asset |
 
 > **100% Local-First:** the Desktop and Android apps work completely offline out of the box. The VPS Sync Server is optional and only needed for multi-device sync, isolated multi-account pairs (`1..10`), and phone-to-PC AI CLI relay.
