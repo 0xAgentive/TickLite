@@ -305,6 +305,11 @@ fn open_and_init_tenant_db(spec: &TenantSpec) -> Result<Connection> {
             revoked INTEGER NOT NULL DEFAULT 0
          );",
     )?;
+    // Backwards-compatible migration for existing server_shared_items tables
+    let _ = conn.execute(
+        "ALTER TABLE server_shared_items ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
     Ok(conn)
 }
 
@@ -663,6 +668,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/share/items", post(create_share_handler).get(list_shares_handler))
         .route("/v1/share/items/{token}", delete(revoke_share_handler))
         .route("/s/{token_or_md}", get(get_public_share_handler))
+        .route("/s/{token}/attachments/{att_id}", get(get_public_share_attachment_handler))
         .route("/v1/ai/worker/heartbeat", post(ai_worker_heartbeat_handler))
         .route("/v1/ai/worker/status", get(ai_worker_status_handler))
         .route("/v1/ai/jobs", post(create_ai_job_handler))
@@ -1148,6 +1154,17 @@ async fn delete_blob_handler(
     })))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedAttachmentMeta {
+    id: String,
+    sha256: String,
+    file_name: String,
+    #[serde(default)]
+    file_type: String,
+    #[serde(default)]
+    size_bytes: u64,
+}
+
 #[derive(Deserialize)]
 struct CreateShareReq {
     item_uid: String,
@@ -1156,6 +1173,8 @@ struct CreateShareReq {
     ttl_days: Option<i64>,
     #[serde(default = "default_true_bool")]
     reuse_existing: bool,
+    #[serde(default)]
+    attachments: Vec<SharedAttachmentMeta>,
 }
 
 fn default_true_bool() -> bool {
@@ -1210,10 +1229,11 @@ async fn create_share_handler(
         None
     };
 
+    let att_json = serde_json::to_string(&req.attachments).unwrap_or_else(|_| "[]".into());
     let (token, created_at) = if let Some((tok, cr)) = existing_token {
         conn.execute(
-            "UPDATE server_shared_items SET title = ?2, markdown = ?3, updated_at = ?4, expires_at = ?5 WHERE token = ?1",
-            params![tok, req.title.trim(), req.markdown, now_iso, expires_at],
+            "UPDATE server_shared_items SET title = ?2, markdown = ?3, updated_at = ?4, expires_at = ?5, attachments_json = ?6 WHERE token = ?1",
+            params![tok, req.title.trim(), req.markdown, now_iso, expires_at, att_json],
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (tok, cr)
@@ -1224,15 +1244,16 @@ async fn create_share_handler(
             format!("{}_{}", tenant.spec.id, Uuid::new_v4().simple())
         };
         conn.execute(
-            "INSERT INTO server_shared_items(token, item_uid, title, markdown, created_at, updated_at, expires_at, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, 0)",
+            "INSERT INTO server_shared_items(token, item_uid, title, markdown, created_at, updated_at, expires_at, revoked, attachments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, 0, ?7)",
             params![
                 tok,
                 req.item_uid.trim(),
                 req.title.trim(),
                 req.markdown,
                 now_iso,
-                expires_at
+                expires_at,
+                att_json
             ],
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1342,20 +1363,20 @@ async fn get_public_share_handler(
     };
 
     let now_iso = Utc::now().to_rfc3339();
-    let row: Option<(String, String, String, Option<String>)> = {
+    let row: Option<(String, String, String, Option<String>, String)> = {
         let Ok(conn) = conn_arc.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         conn.query_row(
-            "SELECT title, markdown, updated_at, expires_at FROM server_shared_items
+            "SELECT title, markdown, updated_at, expires_at, COALESCE(attachments_json, '[]') FROM server_shared_items
              WHERE token = ?1 AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?2)",
             params![token, now_iso],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .unwrap_or(None)
     };
-    let Some((title, markdown, updated_at, _expires_at)) = row else {
+    let Some((title, markdown, updated_at, _expires_at, attachments_json)) = row else {
         return (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -1375,7 +1396,8 @@ async fn get_public_share_handler(
             .into_response();
     }
 
-    let html = render_public_share_html(token, &title, &markdown, &updated_at);
+    let atts: Vec<SharedAttachmentMeta> = serde_json::from_str(&attachments_json).unwrap_or_default();
+    let html = render_public_share_html(token, &title, &markdown, &updated_at, &atts);
     (
         StatusCode::OK,
         [
@@ -1383,6 +1405,119 @@ async fn get_public_share_handler(
             (header::CACHE_CONTROL, "no-store"),
         ],
         html,
+    )
+        .into_response()
+}
+
+fn guess_public_mime(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "md" | "txt" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_public_image(name: &str, file_type: &str) -> bool {
+    if file_type.to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+    )
+}
+
+async fn get_public_share_attachment_handler(
+    State(state): State<AppState>,
+    AxumPath((token, att_id)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_share_token_valid(&token) || att_id.trim().is_empty() || att_id.len() > 128 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let target_tenant_id = if let Some((prefix, rest)) = token.split_once('_') {
+        if is_valid_tenant_id(prefix) && !rest.is_empty() {
+            prefix.to_string()
+        } else {
+            "default".to_string()
+        }
+    } else {
+        "default".to_string()
+    };
+    let (spec, conn_arc) = {
+        let Ok(mut guard) = state.inner.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match AppState::get_or_open_conn(&mut guard, state.max_open_dbs, &target_tenant_id) {
+            Ok(pair) => pair,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    let now_iso = Utc::now().to_rfc3339();
+    let att_json: Option<String> = {
+        let Ok(conn) = conn_arc.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        conn.query_row(
+            "SELECT COALESCE(attachments_json, '[]') FROM server_shared_items
+             WHERE token = ?1 AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![token, now_iso],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+    };
+    let Some(att_json) = att_json else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let atts: Vec<SharedAttachmentMeta> = serde_json::from_str(&att_json).unwrap_or_default();
+    let Some(meta) = atts.into_iter().find(|a| a.id == att_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_valid_sha256_hex(&meta.sha256) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let blob_path = spec.blob_dir.join(meta.sha256.to_ascii_lowercase());
+    let Ok(bytes) = std::fs::read(&blob_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let safe_name: String = meta
+        .file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(96)
+        .collect();
+    let disp_name = if safe_name.is_empty() { "attachment.bin" } else { safe_name.as_str() };
+    let mime = guess_public_mime(&meta.file_name);
+    let disp = if is_public_image(&meta.file_name, &meta.file_type) {
+        format!("inline; filename=\"{disp_name}\"")
+    } else {
+        format!("attachment; filename=\"{disp_name}\"")
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
     )
         .into_response()
 }
@@ -1402,7 +1537,89 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn render_public_share_html(token: &str, title: &str, markdown: &str, updated_at: &str) -> String {
+fn render_inline_md(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Inline `code`
+        if chars[i] == '`' {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let code_str: String = chars[i + 1..i + 1 + rel].iter().collect();
+                out.push_str(&format!("<code>{}</code>", escape_html(&code_str)));
+                i += rel + 2;
+                continue;
+            }
+        }
+        // Bold **text**
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(rel) = (i + 2..chars.len().saturating_sub(1))
+                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+            {
+                let inner: String = chars[i + 2..rel].iter().collect();
+                out.push_str(&format!("<strong>{}</strong>", escape_html(&inner)));
+                i = rel + 2;
+                continue;
+            }
+        }
+        // Markdown link [label](https://...)
+        if chars[i] == '[' {
+            if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let after_br = i + 1 + close_br + 1;
+                if after_br < chars.len() && chars[after_br] == '(' {
+                    if let Some(close_par) = chars[after_br + 1..].iter().position(|&c| c == ')') {
+                        let label: String = chars[i + 1..i + 1 + close_br].iter().collect();
+                        let url: String = chars[after_br + 1..after_br + 1 + close_par].iter().collect();
+                        let trimmed_url = url.trim();
+                        if trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://") {
+                            let su = escape_html(trimmed_url);
+                            let sl = escape_html(&label);
+                            out.push_str(&format!("<a href=\"{su}\" target=\"_blank\" rel=\"noopener noreferrer\">{sl}</a>"));
+                            i = after_br + 1 + close_par + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Bare URL
+        let rest: String = chars[i..].iter().collect();
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')'))
+                .unwrap_or(rest.len());
+            let url = &rest[..end];
+            let su = escape_html(url);
+            out.push_str(&format!("<a href=\"{su}\" target=\"_blank\" rel=\"noopener noreferrer\">{su}</a>"));
+            i += url.chars().count();
+            continue;
+        }
+        match chars[i] {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn format_human_date(iso: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(iso.trim())
+        .map(|dt| dt.format("%d.%m.%Y %H:%M UTC").to_string())
+        .unwrap_or_else(|_| iso.trim().to_string())
+}
+
+fn render_public_share_html(
+    token: &str,
+    title: &str,
+    markdown: &str,
+    updated_at: &str,
+    attachments: &[SharedAttachmentMeta],
+) -> String {
     let norm = markdown.replace("\r\n", "\n");
     let body_slice = if let Some(after) = norm.strip_prefix("---\n") {
         if let Some(end) = after.find("\n---\n") {
@@ -1414,6 +1631,8 @@ fn render_public_share_html(token: &str, title: &str, markdown: &str, updated_at
         norm.as_str()
     };
 
+    // Extract clean metadata pills from lines like "**Список:** foo"
+    let mut meta_pills: Vec<String> = Vec::new();
     let mut body_html = String::new();
     let mut in_code = false;
     for line in body_slice.lines() {
@@ -1436,31 +1655,83 @@ fn render_public_share_html(token: &str, title: &str, markdown: &str, updated_at
         let t = tr.trim();
         if t.is_empty() {
             body_html.push_str("<div class=\"sp\"></div>");
-        } else if let Some(h) = t.strip_prefix("# ") {
-            body_html.push_str(&format!("<h1>{}</h1>", escape_html(h)));
+            continue;
+        }
+        if let Some(kv) = t
+            .strip_prefix("**")
+            .and_then(|s| s.split_once(":** "))
+        {
+            let k = kv.0.trim();
+            let v_raw = kv.1.trim();
+            let v_fmt = if v_raw.contains('T') && (v_raw.ends_with('Z') || v_raw.contains('+')) {
+                format_human_date(v_raw)
+            } else {
+                v_raw.to_string()
+            };
+            meta_pills.push(format!(
+                "<span class=\"mpill\"><span class=\"mk\">{}</span> {}</span>",
+                escape_html(k),
+                escape_html(&v_fmt)
+            ));
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("# ") {
+            body_html.push_str(&format!("<h1>{}</h1>", render_inline_md(h)));
         } else if let Some(h) = t.strip_prefix("## ") {
-            body_html.push_str(&format!("<h2>{}</h2>", escape_html(h)));
+            body_html.push_str(&format!("<h2>{}</h2>", render_inline_md(h)));
         } else if let Some(h) = t.strip_prefix("### ") {
-            body_html.push_str(&format!("<h3>{}</h3>", escape_html(h)));
+            body_html.push_str(&format!("<h3>{}</h3>", render_inline_md(h)));
         } else if let Some(c) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")) {
-            body_html.push_str(&format!("<div class=\"chk done\"><span>☑</span><span>{}</span></div>", escape_html(c)));
+            body_html.push_str(&format!(
+                "<div class=\"chk done\"><span class=\"cbox on\">✓</span><span>{}</span></div>",
+                render_inline_md(c)
+            ));
         } else if let Some(c) = t.strip_prefix("- [ ] ") {
-            body_html.push_str(&format!("<div class=\"chk\"><span>☐</span><span>{}</span></div>", escape_html(c)));
+            body_html.push_str(&format!(
+                "<div class=\"chk\"><span class=\"cbox\"></span><span>{}</span></div>",
+                render_inline_md(c)
+            ));
         } else if let Some(li) = t.strip_prefix("- ") {
-            body_html.push_str(&format!("<div class=\"li\">• {}</div>", escape_html(li)));
+            body_html.push_str(&format!("<div class=\"li\">• {}</div>", render_inline_md(li)));
         } else if let Some(qt) = t.strip_prefix("> ") {
-            body_html.push_str(&format!("<blockquote>{}</blockquote>", escape_html(qt)));
+            body_html.push_str(&format!("<blockquote>{}</blockquote>", render_inline_md(qt)));
         } else {
-            body_html.push_str(&format!("<p>{}</p>", escape_html(tr)));
+            body_html.push_str(&format!("<p>{}</p>", render_inline_md(tr)));
         }
     }
     if in_code {
         body_html.push_str("</code></pre>");
     }
 
-    let safe_title = escape_html(title);
-    let safe_updated = escape_html(updated_at);
     let safe_token = escape_html(token);
+    let att_html = if attachments.is_empty() {
+        String::new()
+    } else {
+        let mut cards = String::new();
+        for att in attachments {
+            let url = format!("/s/{}/attachments/{}", safe_token, escape_html(&att.id));
+            let sname = escape_html(&att.file_name);
+            let kb = (att.size_bytes as f64 / 1024.0).max(0.1);
+            if is_public_image(&att.file_name, &att.file_type) {
+                cards.push_str(&format!(
+                    "<div class=\"acard\"><a class=\"aimg-link\" href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img class=\"aimg\" src=\"{url}\" alt=\"{sname}\" loading=\"lazy\" /></a><div class=\"ameta\"><div class=\"aname\" title=\"{sname}\">{sname}</div><div class=\"asize\">{kb:.1} KB</div></div><a class=\"btn sm\" href=\"{url}\" download=\"{sname}\">Скачать</a></div>"
+                ));
+            } else {
+                cards.push_str(&format!(
+                    "<div class=\"acard\"><div class=\"abadge\">FILE</div><div class=\"ameta\"><div class=\"aname\" title=\"{sname}\">{sname}</div><div class=\"asize\">{kb:.1} KB</div></div><a class=\"btn sm\" href=\"{url}\" download=\"{sname}\">Скачать</a></div>"
+                ));
+            }
+        }
+        format!("<section class=\"atts\"><h2>Вложения ({})</h2><div class=\"agrid\">{cards}</div></section>", attachments.len())
+    };
+
+    let meta_html = if meta_pills.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"mpills\">{}</div>", meta_pills.join(""))
+    };
+    let safe_title = escape_html(title);
+    let safe_updated = escape_html(&format_human_date(updated_at));
     let raw_json = serde_json::to_string(markdown)
         .unwrap_or_else(|_| "\"\"".into())
         .replace("</", "\\u003c/");
@@ -1471,41 +1742,63 @@ fn render_public_share_html(token: &str, title: &str, markdown: &str, updated_at
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{safe_title} — TickLite Note</title>
+<title>{safe_title} — TickLite</title>
 <style>
   :root {{ color-scheme: dark; }}
-  body {{ margin:0; background:#070708; color:#FFFFFF; font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif; line-height:1.55; padding:28px 16px; }}
-  .wrap {{ max-width:780px; margin:0 auto; background:#111115; border:1px solid #262632; border-radius:14px; padding:24px 28px; box-shadow:0 16px 48px rgba(0,0,0,0.65); }}
-  .top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; border-bottom:1px solid #23232f; padding-bottom:14px; margin-bottom:18px; }}
-  .badge {{ font-size:12px; color:#d896ff; background:rgba(138,4,237,0.16); border:1px solid rgba(138,4,237,0.45); padding:4px 10px; border-radius:99px; font-weight:600; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; background:#070708; color:#fff; font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif; line-height:1.58; padding:28px 14px; }}
+  .wrap {{ max-width:820px; margin:0 auto; background:#121116; border:1px solid rgba(255,255,255,.10); border-radius:16px; padding:26px 28px; box-shadow:0 20px 54px rgba(0,0,0,.55); }}
+  .top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; border-bottom:1px solid rgba(255,255,255,.08); padding-bottom:14px; margin-bottom:16px; }}
+  .brand {{ display:inline-flex; align-items:center; gap:8px; font-weight:700; font-size:13.5px; color:#e0c2ff; }}
+  .bdot {{ width:24px; height:24px; border-radius:7px; background:linear-gradient(135deg,#8a04ed,#412566); display:grid; place-items:center; color:#fff; font-size:13px; }}
   .acts {{ display:flex; gap:8px; }}
-  .btn {{ background:#1b1b24; color:#fff; border:1px solid #303042; border-radius:8px; padding:6px 12px; font-size:12.5px; text-decoration:none; cursor:pointer; }}
-  .btn:hover {{ border-color:#8A04ED; background:rgba(138,4,237,0.2); }}
-  h1 {{ font-size:22px; margin:8px 0 12px; color:#FFFFFF; }}
-  h2 {{ font-size:16px; margin:18px 0 8px; color:#e5b8ff; border-bottom:1px solid #22222e; padding-bottom:4px; }}
+  .btn {{ background:#1a1922; color:#fff; border:1px solid rgba(255,255,255,.14); border-radius:8px; padding:6px 12px; font-size:12.5px; text-decoration:none; cursor:pointer; white-space:nowrap; }}
+  .btn.sm {{ padding:5px 10px; font-size:12px; }}
+  .btn:hover {{ border-color:rgba(199,139,255,.55); background:rgba(138,4,237,.2); }}
+  .mpills {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:16px; }}
+  .mpill {{ font-size:12px; background:#0b0b0f; border:1px solid rgba(255,255,255,.10); border-radius:99px; padding:3px 10px; color:#e5e5ea; }}
+  .mk {{ color:#a1a1aa; margin-right:4px; }}
+  h1 {{ font-size:24px; margin:8px 0 12px; color:#fff; }}
+  h2 {{ font-size:16px; margin:20px 0 10px; color:#e0c2ff; border-bottom:1px solid rgba(255,255,255,.07); padding-bottom:5px; }}
   h3 {{ font-size:14.5px; margin:14px 0 6px; color:#d4d4df; }}
-  p {{ margin:6px 0; color:#e7e7ee; white-space:pre-wrap; }}
+  p {{ margin:6px 0; color:#e7e7ee; white-space:pre-wrap; word-break:break-word; }}
+  a {{ color:#7dd3fc; text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
+  code {{ background:#0b0b0f; border:1px solid rgba(255,255,255,.08); padding:1px 5px; border-radius:5px; font-family:"JetBrains Mono",Consolas,monospace; font-size:12.5px; color:#e0c2ff; }}
   .sp {{ height:8px; }}
-  .chk {{ display:flex; align-items:flex-start; gap:8px; padding:4px 0; color:#e7e7ee; }}
+  .chk {{ display:flex; align-items:flex-start; gap:9px; padding:5px 0; color:#e7e7ee; }}
   .chk.done {{ color:#8b8b9d; text-decoration:line-through; }}
-  .chk span:first-child {{ color:#8A04ED; font-weight:700; }}
+  .cbox {{ width:16px; height:16px; border-radius:4px; border:1.5px solid rgba(255,255,255,.32); display:inline-grid; place-items:center; font-size:11px; flex-shrink:0; margin-top:3px; }}
+  .cbox.on {{ background:#8b5cf6; border-color:#8b5cf6; color:#fff; }}
   .li {{ padding:2px 0 2px 10px; color:#dddde8; }}
-  blockquote {{ margin:8px 0; padding:8px 12px; border-left:3px solid #8A04ED; background:#17171f; color:#c8c8d8; border-radius:0 8px 8px 0; }}
-  pre {{ background:#0b0b0e; border:1px solid #252531; border-radius:10px; padding:12px 14px; overflow-x:auto; font-family:JetBrains Mono,Consolas,monospace; font-size:12.5px; }}
-  .foot {{ margin-top:22px; padding-top:12px; border-top:1px solid #22222d; font-size:11.5px; color:#8b8b9d; }}
+  blockquote {{ margin:10px 0; padding:8px 12px; border-left:3px solid #8a04ed; background:#0d0d12; color:#c8c8d8; border-radius:0 8px 8px 0; }}
+  pre {{ background:#0b0b0f; border:1px solid rgba(255,255,255,.08); border-radius:10px; padding:12px 14px; overflow-x:auto; }}
+  pre code {{ border:none; background:transparent; padding:0; color:#e5e5ea; }}
+  .atts {{ margin-top:22px; }}
+  .agrid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px; }}
+  .acard {{ display:flex; align-items:center; gap:10px; padding:8px; border-radius:10px; background:#0d0d12; border:1px solid rgba(255,255,255,.09); overflow:hidden; }}
+  .aimg-link {{ flex-shrink:0; }}
+  .aimg {{ width:64px; height:48px; object-fit:cover; border-radius:7px; border:1px solid rgba(255,255,255,.10); display:block; }}
+  .abadge {{ width:44px; height:44px; border-radius:8px; background:rgba(138,4,237,.18); color:#e0c2ff; display:grid; place-items:center; font-size:11px; font-weight:700; flex-shrink:0; }}
+  .ameta {{ flex:1; min-width:0; overflow:hidden; }}
+  .aname {{ font-size:12.5px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .asize {{ font-size:11px; color:#8b8b9d; }}
+  .foot {{ margin-top:24px; padding-top:12px; border-top:1px solid rgba(255,255,255,.07); font-size:11.5px; color:#8b8b9d; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }}
 </style>
 </head>
 <body>
   <div class="wrap">
     <div class="top">
-      <span class="badge">TickLite Shared Markdown</span>
+      <div class="brand"><span class="bdot">✓</span><span>TickLite</span></div>
       <div class="acts">
         <button class="btn" id="copyMdBtn" type="button">Копировать Markdown</button>
         <a class="btn" href="/s/{safe_token}.md" download="note.md">Скачать .md</a>
       </div>
     </div>
+    {meta_html}
     {body_html}
-    <div class="foot">Обновлено: {safe_updated}</div>
+    {att_html}
+    <div class="foot"><span>Обновлено: {safe_updated}</span><span>Local-First · MIT</span></div>
   </div>
   <script type="application/json" id="raw-md">{raw_json}</script>
   <script>
@@ -2591,6 +2884,104 @@ mod tests {
             .unwrap();
         let bob_runs = ticklite_core::ai::list_agent_runs(&bob_pc, 20).unwrap();
         assert!(bob_runs.is_empty(), "Bob must never receive Alice agent_runs");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_public_share_renders_markdown_and_scoped_attachments() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_share_att_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let state = AppState::open(
+            tmp.join("sync.db"),
+            tmp.join("blobs"),
+            Some(sha256_hex(b"share-tok")),
+        )
+        .unwrap();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let allowed_bytes = b"hello-shared-pdf-bytes".to_vec();
+        let allowed_sha = sha256_hex(&allowed_bytes);
+        let put_ok = client
+            .put(format!("{base}/v1/blobs/{allowed_sha}"))
+            .bearer_auth("share-tok")
+            .body(allowed_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_ok.status(), reqwest::StatusCode::CREATED);
+
+        let secret_bytes = b"secret-other-note-bytes".to_vec();
+        let secret_sha = sha256_hex(&secret_bytes);
+        let put_sec = client
+            .put(format!("{base}/v1/blobs/{secret_sha}"))
+            .bearer_auth("share-tok")
+            .body(secret_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_sec.status(), reqwest::StatusCode::CREATED);
+
+        let share: ShareItemResp = client
+            .post(format!("{base}/v1/share/items"))
+            .bearer_auth("share-tok")
+            .json(&serde_json::json!({
+                "item_uid": "note-1",
+                "title": "Demo Share",
+                "markdown": "# Demo\n**List:** Product\nVisit [Docs](https://example.org/docs) and <script>alert(1)</script>",
+                "attachments": [{
+                    "id": "att-1",
+                    "sha256": allowed_sha,
+                    "file_name": "report.pdf",
+                    "file_type": "application/pdf",
+                    "size_bytes": allowed_bytes.len()
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let html = client
+            .get(format!("{base}{}", share.url_path))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("mpill"), "metadata pill rendered");
+        assert!(html.contains("href=\"https://example.org/docs\""), "link rendered");
+        assert!(!html.contains("<script>alert(1)</script>"), "XSS escaped");
+        assert!(html.contains("report.pdf"), "attachment card rendered");
+
+        // Scoped attachment allowed
+        let dl = client
+            .get(format!("{base}/s/{}/attachments/att-1", share.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), reqwest::StatusCode::OK);
+        assert_eq!(dl.bytes().await.unwrap().as_ref(), allowed_bytes.as_slice());
+
+        // Non-shared attachment denied (404)
+        let denied = client
+            .get(format!("{base}/s/{}/attachments/att-other", share.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

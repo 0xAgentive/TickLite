@@ -38,7 +38,9 @@ function applyRichInline(raw: string): string {
       if (seg.kind !== "text") {
         const cls = seg.kind === "url" ? "md-ext-link" : "md-path-link";
         const icon = seg.kind === "url" ? "↗ " : "📁 ";
-        return `<a href="#" class="${cls}" data-link-kind="${seg.kind}" data-link-target="${escapeHtml(seg.target)}" title="${escapeHtml(seg.target)}">${icon}${escapeHtml(seg.label)}</a>`;
+        const safeTarget = escapeHtml(seg.target);
+        const copySvg = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+        return `<span class="md-link-with-copy"><a href="#" class="${cls}" data-link-kind="${seg.kind}" data-link-target="${safeTarget}" title="${safeTarget}">${icon}${escapeHtml(seg.label)}</a><button type="button" class="md-copy-link" data-copy-target="${safeTarget}" title="${safeTarget}" aria-label="Copy link">${copySvg}</button></span>`;
       }
       let h = escapeHtml(seg.text);
       h = h.replace(/==([^=\n]+)==/g, '<mark class="md-mark">$1</mark>');

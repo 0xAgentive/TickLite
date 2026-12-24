@@ -534,6 +534,33 @@ fn move_item_to_list(
 }
 
 #[tauri::command]
+fn reorder_item(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    sort_order: i64,
+    list_uid: Option<String>,
+    parent_uid: Option<String>,
+    update_parent: Option<bool>,
+) -> Result<bool, String> {
+    let p_opt = if update_parent.unwrap_or(false) {
+        Some(parent_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    } else {
+        None
+    };
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let ok = db
+        .reorder_item(&uid, sort_order, list_uid.as_deref(), p_opt)
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    if ok {
+        trigger_obsidian_item_push_if_enabled(&state, uid.clone());
+        emit_items_changed(&app, &uid);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
 fn set_item_tags(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -754,11 +781,15 @@ async fn get_attachment_preview(
     let local_path = att.vault_rel_path.as_ref().map(|rel| data_dir.join(rel));
     if let Some(ref lp) = local_path {
         if lp.is_file() {
-            return tokio::task::spawn_blocking(move || {
-                attachments::read_image_data_url_if_supported(&data_dir.join(att.vault_rel_path.unwrap_or_default()), &fname)
+            let lp_cl = lp.clone();
+            let fname_cl = fname.clone();
+            if let Ok(Ok(Some(url))) = tokio::task::spawn_blocking(move || {
+                attachments::read_image_data_url_if_supported(&lp_cl, &fname_cl)
             })
             .await
-            .map_err(|e| e.to_string())?;
+            {
+                return Ok(Some(url));
+            }
         }
     }
     if !endpoint.is_empty() {
@@ -775,7 +806,20 @@ async fn get_attachment_preview(
                 }
                 if attachments::is_image_candidate(&fname, &bytes) && bytes.len() <= 4 * 1024 * 1024 {
                     let mime = attachments::guess_mime_from_ext(&fname);
-                    return Ok(Some(attachments::encode_base64_data_url(mime, &bytes)));
+                    let eff_mime = if mime == "application/octet-stream" {
+                        if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                            "image/png"
+                        } else if bytes.len() >= 3 && &bytes[0..3] == b"\xFF\xD8\xFF" {
+                            "image/jpeg"
+                        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                            "image/webp"
+                        } else {
+                            mime
+                        }
+                    } else {
+                        mime
+                    };
+                    return Ok(Some(attachments::encode_base64_data_url(eff_mime, &bytes)));
                 }
             }
         }
@@ -1341,7 +1385,7 @@ async fn share_item_markdown_cloud(
     state: State<'_, SharedState>,
     uid: String,
 ) -> Result<CloudShareDto, String> {
-    let (endpoint, token, title, markdown) = {
+    let (endpoint, token, title, markdown, att_meta) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let endpoint = db.get_setting("sync_endpoint").ok().flatten().unwrap_or_default();
         let token = db.get_setting("sync_token").ok().flatten().unwrap_or_default();
@@ -1350,14 +1394,30 @@ async fn share_item_markdown_cloud(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Задача не найдена".to_string())?;
         let md = db.format_item_markdown(&uid).map_err(|e| e.to_string())?;
-        (endpoint, token, det.title, md)
+        let atts: Vec<serde_json::Value> = det
+            .attachments
+            .iter()
+            .filter_map(|a| {
+                let sha = a.sha256.as_deref().filter(|s| s.len() == 64)?;
+                Some(serde_json::json!({
+                    "id": a.id,
+                    "sha256": sha,
+                    "file_name": a.file_name.as_deref().unwrap_or("attachment.bin"),
+                    "file_type": a.file_type,
+                    "size_bytes": a.size_bytes.unwrap_or(0)
+                }))
+            })
+            .collect();
+        (endpoint, token, det.title, md, atts)
     };
     if endpoint.trim().is_empty() {
         return Err("Для создания облачной ссылки настройте сервер синхронизации VPS в Настройках".into());
     }
-    create_cloud_share(&endpoint, &token, &uid, &title, &markdown)
-        .await
-        .map_err(|e| e.to_string())
+    ticklite_core::sync_client::create_cloud_share_with_attachments(
+        &endpoint, &token, &uid, &title, &markdown, &att_meta,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4714,6 +4774,7 @@ pub fn run() {
             set_item_due,
             toggle_item_pin,
             move_item_to_list,
+            reorder_item,
             set_item_tags,
             convert_item_kind,
             list_subtasks_tree,

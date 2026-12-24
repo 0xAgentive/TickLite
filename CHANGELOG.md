@@ -3,6 +3,23 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Unified Full Drag-and-Drop (`BL-138`):** real `sort_order` persistence via `reorder_item` command (with cycle guard, `op_log` sync, and recursive `list_uid` inheritance), Desktop HTML5 drag-and-drop reordering and cross-group/subtask nesting (`before` / `after` / `inside`), plus Mobile long-press drag reorder/group-drag with haptic pickup and tap-to-context-menu preserved.
+- **Any-File Drag-and-Drop Attachments (`BL-139`):** drop `PDF`, `DOCX`, `ZIP`, `JSON`, `TXT`, `MD`, or image files directly from the OS onto `DetailPane` with a flicker-free `dragDepth` overlay banner and 10 MB pre-encode guard.
+- **Inline Copy Buttons Beside Links & Paths (`BL-136`):** compact copy-to-clipboard button beside every parsed URL and local path in Notes Read mode, subtask rows, and metadata link chips.
+- **Clickable Metadata Navigation (`BL-140`):** split List and Tag pills in `DetailPane` so primary click navigates directly to the List or Tag view (including popout → main routing via `nav:open_view`), while `▾` / `×` preserve move/remove actions.
+- **Redesigned Public Share Page & Scoped Attachments (`BL-143`):** Obsidian Neon `/s/{token}` public shares with inline Markdown rendering (`**bold**`, `` `code` ``, `[label](url)`, bare URLs), metadata pills, human dates, XSS escaping, schema migration (`attachments_json`), and token-scoped previewable/downloadable attachments (`GET /s/{token}/attachments/{att_id}`).
+
+### Fixed
+- **Subtask Tree Anchoring (`BL-132`):** ancestor-aware tree fallback walks past hidden/completed intermediate parents so nested subtasks never appear detached standalone, adding a subtle `↳ parent` context badge.
+- **Checkmark Clipping & AI Checkbox Consistency (`BL-133`):** fixed `.chk-mini` padding clipping, centered bold `.tl-chk-svg` checkmarks across lists, subtasks, checklists, and replaced native AI checkboxes with styled `.ai-chk-box` (`>= 44px` hit target on mobile).
+- **Attachment Image Previews & Long Filenames (`BL-134`):** auto-fetches image previews in `DetailPane` with magic-byte MIME sniffing on VPS fallback, enlarges thumbnails (`80×56`), and truncates long filenames cleanly with zero overflow.
+- **False Closed Group Highlighting in `WindowDock` (`BL-135`):** tightened `compute_window_groups_status` so closed/partial single-window groups no longer falsely light up as `"hidden"`, replacing loud amber styling with muted neutral chrome and `open/total` tooltips.
+- **Clean Focus & Menu Shadows (`BL-137`):** removed rectangular browser focus outlines on `div[tabindex="-1"]`, `.ctx-menu`, `.dock-menu`, and `.hairline-panel`, and softened `--specular-shadow`.
+- **Smooth AI Thinking & Inline Actionable Plan (`BL-141`, `BL-142`):** replaced flickering 2-char token bursts with localized stage label + 140ms buffered collapsible reasoning; localized RU/EN diff action labels, filtered no-op diffs, and placed interactive `.ai-chk-box` action chips immediately beneath matching `advisory_markdown` items with `"Other actions (N)"` below.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

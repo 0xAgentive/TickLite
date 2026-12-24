@@ -2231,8 +2231,8 @@
     font-weight: 600;
   }
   .nav-item.wg-row.wg-hidden {
-    background: color-mix(in srgb, var(--ink-muted) 14%, transparent);
-    border-color: color-mix(in srgb, var(--ink-muted) 32%, transparent);
+    background: color-mix(in srgb, var(--ink-secondary) 10%, transparent);
+    border-color: rgba(255, 255, 255, 0.14);
     color: var(--ink-secondary);
   }
   .nav-item.wg-row:not(.active):not(.wg-hidden) {

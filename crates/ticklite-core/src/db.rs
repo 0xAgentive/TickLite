@@ -4000,6 +4000,129 @@ impl Database {
         self.get_item_detail(uid)
     }
 
+    pub fn reorder_item(
+        &mut self,
+        uid: &str,
+        sort_order: i64,
+        list_uid: Option<&str>,
+        parent_uid: Option<Option<&str>>,
+    ) -> Result<bool> {
+        if let Some(Some(p_uid)) = parent_uid {
+            if p_uid.trim() == uid {
+                anyhow::bail!("cannot set item as its own parent");
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        let cur: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT list_uid, parent_uid FROM items WHERE uid = ?1",
+                [uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_list_uid, cur_parent_uid)) = cur else {
+            return Ok(false);
+        };
+
+        let next_parent_opt: Option<Option<String>> = match parent_uid {
+            Some(Some(p)) => {
+                let p_clean = p.trim();
+                if p_clean.is_empty() {
+                    Some(None)
+                } else {
+                    let descendants = Self::collect_descendant_uids_tx(&tx, uid, false)?;
+                    if descendants.iter().any(|d| d == p_clean) {
+                        anyhow::bail!("cannot move item inside its own descendant");
+                    }
+                    Some(Some(p_clean.to_string()))
+                }
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        let mut target_list_uid = cur_list_uid.clone();
+        let mut target_list_name: Option<String> = None;
+        let mut list_changed = false;
+
+        if let Some(lu) = list_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            if lu != cur_list_uid {
+                target_list_uid = lu.to_string();
+                target_list_name = tx
+                    .query_row("SELECT name FROM lists WHERE uid = ?1", [lu], |r| r.get(0))
+                    .optional()?;
+                list_changed = true;
+            }
+        } else if let Some(Some(ref p_uid)) = next_parent_opt {
+            if let Some((pl_uid, pl_name)) = tx
+                .query_row(
+                    "SELECT i.list_uid, COALESCE(i.list_name, (SELECT l.name FROM lists l WHERE l.uid = i.list_uid))
+                     FROM items i WHERE i.uid = ?1",
+                    [p_uid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            {
+                if pl_uid != cur_list_uid {
+                    target_list_uid = pl_uid;
+                    target_list_name = pl_name;
+                    list_changed = true;
+                }
+            }
+        }
+
+        let effective_parent = match next_parent_opt {
+            Some(ref p) => p.as_deref(),
+            None => cur_parent_uid.as_deref(),
+        };
+        let parent_changed = next_parent_opt.is_some() && next_parent_opt.as_ref() != Some(&cur_parent_uid);
+
+        let mut patch = serde_json::json!({
+            "sort_order": sort_order,
+            "updated_at": now,
+        });
+        let changed = if list_changed {
+            patch["list_uid"] = serde_json::json!(target_list_uid);
+            if parent_changed {
+                patch["parent_uid"] = serde_json::json!(effective_parent);
+            }
+            tx.execute(
+                "UPDATE items SET sort_order = ?2, list_uid = ?3, list_name = ?4, section_uid = NULL, parent_uid = ?5, updated_at = ?6 WHERE uid = ?1",
+                params![uid, sort_order, target_list_uid, target_list_name, effective_parent, now],
+            )?
+        } else if parent_changed {
+            patch["parent_uid"] = serde_json::json!(effective_parent);
+            tx.execute(
+                "UPDATE items SET sort_order = ?2, parent_uid = ?3, updated_at = ?4 WHERE uid = ?1",
+                params![uid, sort_order, effective_parent, now],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE items SET sort_order = ?2, updated_at = ?3 WHERE uid = ?1",
+                params![uid, sort_order, now],
+            )?
+        };
+
+        if changed > 0 {
+            Self::append_op_tx(&tx, &hlc, "item", uid, OpKind::Patch, &patch)?;
+            if list_changed {
+                let _ = Self::propagate_list_to_descendants_tx(
+                    &tx,
+                    &hlc,
+                    uid,
+                    &target_list_uid,
+                    target_list_name.as_deref(),
+                    &now,
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(changed > 0)
+    }
+
     pub fn set_item_tags(&mut self, uid: &str, tags: Vec<String>) -> Result<Option<ItemDetailDto>> {
         let now = Utc::now().to_rfc3339();
         let tags_json = serde_json::to_string(&tags)?;
@@ -11000,6 +11123,74 @@ mod tests {
         let real_det = real_db.get_item_detail("secret-1").unwrap();
         assert!(real_det.is_some());
         assert!(demo_db.get_item_detail("secret-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_reorder_item_persists_sort_order_and_reparents_bl138() {
+        let mut db = Database::open_in_memory("bl138-reorder").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let l2 = db.create_list("Project X", Some("#3b82f6"), Some("task")).unwrap();
+        let t1 = db.upsert_item(UpsertItemInput {
+            uid: Some("t1".into()),
+            kind: Some("task".into()),
+            title: "First".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        let t2 = db.upsert_item(UpsertItemInput {
+            uid: Some("t2".into()),
+            kind: Some("task".into()),
+            title: "Second".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        let child = db.create_subtask(&t2.uid, "Child of t2").unwrap();
+
+        let ok = db.reorder_item(&t1.uid, 4242, None, None).unwrap();
+        assert!(ok);
+        assert_eq!(db.get_item_detail(&t1.uid).unwrap().unwrap().sort_order.as_deref(), Some("4242"));
+
+        // Cycle prevention: cannot move t2 under its own descendant
+        assert!(db.reorder_item(&t2.uid, 5000, None, Some(Some(&child.uid))).is_err());
+
+        // Cross-list reorder propagates list_uid to descendants
+        let ok2 = db.reorder_item(&t2.uid, 100, Some(&l2.uid), Some(None)).unwrap();
+        assert!(ok2);
+        assert_eq!(db.get_item_detail(&t2.uid).unwrap().unwrap().list_uid, l2.uid);
+        assert_eq!(db.get_item_detail(&child.uid).unwrap().unwrap().list_uid, l2.uid);
+        assert_eq!(db.get_item_detail(&t2.uid).unwrap().unwrap().sort_order.as_deref(), Some("100"));
+
+        // op_log recorded sort_order patch
+        let op_count: i64 = db.conn.query_row(
+            "SELECT COUNT(*) FROM op_log WHERE entity_type = 'item' AND entity_uid = 't1' AND payload_json LIKE '%4242%'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(op_count >= 1);
     }
 }
 

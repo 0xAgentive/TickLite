@@ -332,6 +332,17 @@ pub async fn create_cloud_share(
     title: &str,
     markdown: &str,
 ) -> Result<CloudShareDto> {
+    create_cloud_share_with_attachments(endpoint_url, bearer_token, item_uid, title, markdown, &[]).await
+}
+
+pub async fn create_cloud_share_with_attachments(
+    endpoint_url: &str,
+    bearer_token: &str,
+    item_uid: &str,
+    title: &str,
+    markdown: &str,
+    attachments: &[serde_json::Value],
+) -> Result<CloudShareDto> {
     let base = endpoint_url.trim_end_matches('/');
     let client = build_http_client()?;
     let resp = client
@@ -341,7 +352,8 @@ pub async fn create_cloud_share(
             "item_uid": item_uid,
             "title": title,
             "markdown": markdown,
-            "reuse_existing": true
+            "reuse_existing": true,
+            "attachments": attachments
         }))
         .send()
         .await

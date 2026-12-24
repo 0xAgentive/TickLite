@@ -205,6 +205,10 @@
     let baseOffset = 0;
     let rawOffset = 0;
     let moved = false;
+    let touchDragArmed = false;
+    let touchDragging = false;
+    let lastClientX = 0;
+    let lastClientY = 0;
     let axisLock: "none" | "x" | "y" = "none";
 
     const getRevealW = (side: "left" | "right") => {
@@ -222,6 +226,8 @@
       const t0 = e.touches[0];
       startX = t0.clientX;
       startY = t0.clientY;
+      lastClientX = t0.clientX;
+      lastClientY = t0.clientY;
       baseOffset =
         revealedSwipeUid === curItem.uid
           ? revealedSwipeSide === "right"
@@ -230,32 +236,68 @@
           : 0;
       rawOffset = baseOffset;
       moved = false;
+      touchDragArmed = false;
+      touchDragging = false;
       axisLock = "none";
       swipeDeepArmed = false;
       swipeStageIdx = -1;
       clearTimeout(longPressTimer);
       longPressTimer = setTimeout(() => {
         if (!moved && axisLock === "none") {
+          touchDragArmed = true;
           swipeDx = 0;
           swipeUid = null;
           swipeDeepArmed = false;
-          markSuppressRowClick(curItem.uid);
           try {
             triggerHaptic("drag");
           } catch (err) {
             console.debug("[TaskList] haptic drag ignored:", err);
           }
-          store.contextMenu = { x: t0.clientX, y: t0.clientY, item: curItem };
         }
-      }, 480);
+      }, 380);
     };
 
     const onMove = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
       const t0 = e.touches[0];
+      lastClientX = t0.clientX;
+      lastClientY = t0.clientY;
       const dx = t0.clientX - startX;
       const dy = t0.clientY - startY;
       const dist = Math.hypot(dx, dy);
+
+      if (touchDragArmed) {
+        if (!touchDragging && dist >= 12) {
+          touchDragging = true;
+          dragItemUid = curItem.uid;
+          swipeUid = null;
+          swipeDx = 0;
+        }
+        if (touchDragging) {
+          e.preventDefault();
+          const el = document.elementFromPoint(t0.clientX, t0.clientY) as HTMLElement | null;
+          const rowEl = el?.closest("[data-item-uid]") as HTMLElement | null;
+          const grpEl = el?.closest("[data-group-key]") as HTMLElement | null;
+          if (rowEl && rowEl.dataset.itemUid && rowEl.dataset.itemUid !== curItem.uid) {
+            const r = rowEl.getBoundingClientRect();
+            const relY = (t0.clientY - r.top) / Math.max(1, r.height);
+            dragOverItemUid = rowEl.dataset.itemUid;
+            dragDropMode = relY < 0.28 ? "before" : relY > 0.72 ? "after" : "inside";
+            dragOverGroupKey = null;
+          } else if (grpEl && grpEl.dataset.groupKey) {
+            dragOverGroupKey = grpEl.dataset.groupKey;
+            dragOverItemUid = null;
+            dragDropMode = null;
+          } else {
+            dragOverItemUid = null;
+            dragDropMode = null;
+            dragOverGroupKey = null;
+          }
+          return;
+        }
+        return;
+      }
+
       if (dist >= 8) {
         moved = true;
         clearTimeout(longPressTimer);
@@ -320,6 +362,40 @@
 
     const onEnd = () => {
       clearTimeout(longPressTimer);
+      if (touchDragging) {
+        const dropUid = dragItemUid || curItem.uid;
+        const dropRowUid = dragOverItemUid;
+        const dropMode = dragDropMode;
+        const dropGrpKey = dragOverGroupKey;
+        touchDragArmed = false;
+        touchDragging = false;
+        dragItemUid = null;
+        dragOverItemUid = null;
+        dragDropMode = null;
+        dragOverGroupKey = null;
+        markSuppressRowClick(curItem.uid);
+        if (dropRowUid && dropMode && dropRowUid !== dropUid) {
+          const targetItem =
+            mergedItems.find((x) => x.uid === dropRowUid) ??
+            Object.values(subtaskTreeMap).flat().find((x) => x.uid === dropRowUid);
+          if (targetItem) {
+            void applyDropOnRow(dropUid, targetItem, dropMode);
+          }
+        } else if (dropGrpKey) {
+          const grpRow = flatRows.rows.find((r) => r.kind === "group" && r.key === dropGrpKey);
+          if (grpRow && grpRow.kind === "group" && grpRow.groupMeta) {
+            void applyDropOnGroupMeta(dropUid, grpRow.groupMeta);
+          }
+        }
+        return;
+      }
+      if (touchDragArmed && !moved) {
+        touchDragArmed = false;
+        markSuppressRowClick(curItem.uid);
+        store.contextMenu = { x: lastClientX, y: lastClientY, item: curItem };
+        return;
+      }
+      touchDragArmed = false;
       if (axisLock === "x" && swipeUid === curItem.uid) {
         const absRaw = Math.abs(rawOffset);
         if (absRaw > 10 || Math.abs(swipeDx) > 10) {
@@ -399,12 +475,131 @@
   let sortMenuOpen = $state(false);
   let optsMenuOpen = $state(false);
   let subtaskTreeMap = $state.raw<Record<string, ItemSummaryDto[]>>({});
+  let subtaskFallbackAncestors = $state.raw<Record<string, string>>({});
   let collapsedParents = $state<Record<string, boolean>>({});
   let subtaskFetchSeq = 0;
 
   function toggleParentCollapse(uid: string, e: MouseEvent) {
     e.stopPropagation();
     collapsedParents = { ...collapsedParents, [uid]: !collapsedParents[uid] };
+  }
+
+  let dragItemUid = $state<string | null>(null);
+  let dragOverItemUid = $state<string | null>(null);
+  let dragDropMode = $state<"before" | "after" | "inside" | null>(null);
+  let dragOverGroupKey = $state<string | null>(null);
+
+  async function applyDropOnGroupMeta(uid: string, groupMeta: GroupAddMeta | undefined) {
+    if (!uid || !groupMeta) return;
+    const item = mergedItems.find((x) => x.uid === uid) ?? Object.values(subtaskTreeMap).flat().find((x) => x.uid === uid);
+    if (!item) return;
+    try {
+      const gb = store.viewPrefs.group_by;
+      if (gb === "list" && groupMeta.listUid && groupMeta.listUid !== item.list_uid) {
+        await api.moveItemToList(uid, groupMeta.listUid);
+        await store.refreshAfterMutation(uid);
+        store.showToast(isEn() ? `Moved to "${groupMeta.label}"` : `Перенесено в «${groupMeta.label}»`);
+      } else if (gb === "priority" && groupMeta.priority && groupMeta.priority !== item.priority) {
+        const det = await api.getItemDetail(uid);
+        if (det) {
+          await api.upsertItem({ ...det, priority: groupMeta.priority });
+          await store.refreshAfterMutation(uid);
+        }
+      } else if (gb === "date") {
+        await api.setItemDue(uid, groupMeta.dueAt ?? null, groupMeta.allDay ?? false);
+        await store.refreshAfterMutation(uid);
+      } else if (gb === "tag" && groupMeta.tag) {
+        const nextTags = item.tags.includes(groupMeta.tag) ? item.tags : [...item.tags, groupMeta.tag];
+        await api.setItemTags(uid, nextTags);
+        await store.refreshAfterMutation(uid);
+      } else if (gb === "section" && groupMeta.listUid) {
+        const det = await api.getItemDetail(uid);
+        if (det) {
+          await api.upsertItem({ ...det, list_uid: groupMeta.listUid, section_uid: groupMeta.sectionUid ?? null });
+          await store.refreshAfterMutation(uid);
+        }
+      }
+      triggerHaptic("complete");
+    } catch (err) {
+      store.showToast(isEn() ? `Move failed: ${err}` : `Ошибка переноса: ${err}`);
+    }
+  }
+
+  async function applyDropOnRow(uid: string, target: ItemSummaryDto, mode: "before" | "after" | "inside" | null) {
+    if (!uid || uid === target.uid) return;
+    if (mode === "inside") {
+      try {
+        await api.linkParentItem(uid, target.uid);
+        await store.refreshAfterMutation(target.uid);
+        triggerHaptic("complete");
+        store.showToast(isEn() ? `Moved under "${target.title}"` : `Сделано подзадачей «${target.title}»`);
+      } catch (err) {
+        store.showToast(isEn() ? `Reparent failed: ${err}` : `Ошибка вложения: ${err}`);
+      }
+      return;
+    }
+    const src = mergedItems.find((x) => x.uid === uid) ?? Object.values(subtaskTreeMap).flat().find((x) => x.uid === uid);
+    if (!src) return;
+
+    const siblings = (target.parent_uid
+      ? subtaskTreeMap[target.parent_uid] ?? Object.values(subtaskTreeMap).flat().filter((x) => x.parent_uid === target.parent_uid)
+      : sortedItems.filter((x) => !x.parent_uid && x.list_uid === target.list_uid)
+    ).filter((x) => x.uid !== uid);
+    const tIdx = siblings.findIndex((x) => x.uid === target.uid);
+    const targetSort = Number(target.sort_order ?? 0);
+    const parseSo = (it: ItemSummaryDto | undefined): number | null => {
+      if (!it || it.sort_order === null || it.sort_order === undefined || it.sort_order === "") return null;
+      const n = Number(it.sort_order);
+      return Number.isFinite(n) ? n : null;
+    };
+    let newOrder: number;
+    if (mode === "before") {
+      const prevSo = tIdx > 0 ? parseSo(siblings[tIdx - 1]) : null;
+      if (prevSo !== null && Number.isFinite(targetSort) && prevSo !== targetSort) {
+        newOrder = Math.trunc((prevSo + targetSort) / 2);
+      } else {
+        newOrder = (Number.isFinite(targetSort) ? targetSort : Date.now()) - 1024;
+      }
+    } else {
+      const nextSo = tIdx >= 0 && tIdx + 1 < siblings.length ? parseSo(siblings[tIdx + 1]) : null;
+      if (nextSo !== null && Number.isFinite(targetSort) && nextSo !== targetSort) {
+        newOrder = Math.trunc((targetSort + nextSo) / 2);
+      } else {
+        newOrder = (Number.isFinite(targetSort) ? targetSort : Date.now()) + 1024;
+      }
+    }
+    try {
+      await api.reorderItem(uid, newOrder, target.list_uid, target.parent_uid ?? null, true);
+      if (src.section_uid !== target.section_uid && target.section_uid) {
+        const det = await api.getItemDetail(uid);
+        if (det) await api.upsertItem({ ...det, section_uid: target.section_uid });
+      }
+      await store.refreshAfterMutation(uid);
+      triggerHaptic("complete");
+    } catch (err) {
+      store.showToast(isEn() ? `Reorder failed: ${err}` : `Ошибка сортировки: ${err}`);
+    }
+  }
+
+  async function handleTaskDropOnGroup(groupMeta: GroupAddMeta | undefined, e: DragEvent) {
+    e.preventDefault();
+    const uid = dragItemUid || e.dataTransfer?.getData("text/x-ticklite-uid") || "";
+    dragItemUid = null;
+    dragOverItemUid = null;
+    dragDropMode = null;
+    dragOverGroupKey = null;
+    await applyDropOnGroupMeta(uid, groupMeta);
+  }
+
+  async function handleTaskDropOnRow(target: ItemSummaryDto, e: DragEvent) {
+    e.preventDefault();
+    const uid = dragItemUid || e.dataTransfer?.getData("text/x-ticklite-uid") || "";
+    const mode = dragDropMode;
+    dragItemUid = null;
+    dragOverItemUid = null;
+    dragDropMode = null;
+    dragOverGroupKey = null;
+    await applyDropOnRow(uid, target, mode);
   }
 
   function localDateKey(d: Date): string {
@@ -441,20 +636,59 @@
     const parentIds = mergedItems.filter((x) => x.subtask_total > 0).map((x) => x.uid);
     if (!showSubs || parentIds.length === 0) {
       subtaskTreeMap = {};
+      subtaskFallbackAncestors = {};
       return;
     }
     const seq = ++subtaskFetchSeq;
     void api.listSubtasksTree(parentIds).then((subs) => {
       if (seq !== subtaskFetchSeq) return;
+      const rootSet = new Set(mergedItems.filter((x) => !x.parent_uid).map((x) => x.uid));
+      const byUid = new Map<string, ItemSummaryDto>();
+      for (const it of mergedItems) byUid.set(it.uid, it);
+      for (const s of subs) byUid.set(s.uid, s);
+
+      const isHidden = (it: ItemSummaryDto): boolean => {
+        if (!store.viewPrefs.show_completed && (it.status === "completed" || it.status === "cancelled")) return true;
+        return !isSubtaskVisibleInDateView(it);
+      };
+
+      const findVisibleAncestor = (s: ItemSummaryDto): string | null => {
+        let cur = s.parent_uid;
+        const seen = new Set<string>([s.uid]);
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          const anc = byUid.get(cur);
+          if (!anc) {
+            return rootSet.has(cur) ? cur : null;
+          }
+          if (!isHidden(anc) || (!anc.parent_uid && rootSet.has(anc.uid))) {
+            return anc.uid;
+          }
+          cur = anc.parent_uid;
+        }
+        return null;
+      };
+
       const map: Record<string, ItemSummaryDto[]> = {};
+      const viaMap: Record<string, string> = {};
+      const seenChild = new Set<string>();
       for (const s of subs) {
-        if (!s.parent_uid) continue;
-        if (!store.viewPrefs.show_completed && (s.status === "completed" || s.status === "cancelled")) continue;
-        if (!isSubtaskVisibleInDateView(s)) continue;
-        if (!map[s.parent_uid]) map[s.parent_uid] = [];
-        map[s.parent_uid].push(s);
+        if (!s.parent_uid || seenChild.has(s.uid)) continue;
+        if (isHidden(s)) continue;
+        const anchorUid = findVisibleAncestor(s);
+        if (!anchorUid || anchorUid === s.uid) continue;
+        seenChild.add(s.uid);
+        if (anchorUid !== s.parent_uid) {
+          const midParent = byUid.get(s.parent_uid);
+          if (midParent?.title) {
+            viaMap[s.uid] = midParent.title;
+          }
+        }
+        if (!map[anchorUid]) map[anchorUid] = [];
+        map[anchorUid].push(s);
       }
       subtaskTreeMap = map;
+      subtaskFallbackAncestors = viaMap;
     });
   });
   let collapsedGroups = $state<Record<string, boolean>>({});
@@ -704,12 +938,16 @@
 
   let sortedItems = $derived.by(() => {
     const visibleIds = new Set(mergedItems.map((x) => x.uid));
+    const attachedChildIds = new Set<string>();
+    for (const arr of Object.values(subtaskTreeMap)) {
+      for (const child of arr) attachedChildIds.add(child.uid);
+    }
     let base = [...mergedItems];
     if (!store.viewPrefs.show_subtasks) {
       base = base.filter((x) => !x.parent_uid);
     } else {
-      // Deduplicate subtasks whose parent is already a root row in this view
-      base = base.filter((x) => !x.parent_uid || !visibleIds.has(x.parent_uid));
+      // Deduplicate subtasks attached to ANY visible ancestor (including grandchildren whose mid-parent is completed/filtered)
+      base = base.filter((x) => !attachedChildIds.has(x.uid) && (!x.parent_uid || !visibleIds.has(x.parent_uid)));
     }
     const { sort_by, sort_dir } = store.viewPrefs;
     if (sort_by === "default") {
@@ -1700,9 +1938,21 @@
               {@const gState = groupCheckState(row.itemUids)}
               <div
                 class="group-row"
+                class:drag-over-group={dragOverGroupKey === row.key}
+                data-group-key={row.key}
                 role="button"
                 tabindex="0"
                 style={useFlowLayout ? undefined : `top: ${row.offsetTop}px; height: ${row.height}px;`}
+                ondragover={(e) => {
+                  if (dragItemUid && row.groupMeta) {
+                    e.preventDefault();
+                    dragOverGroupKey = row.key;
+                  }
+                }}
+                ondragleave={() => {
+                  if (dragOverGroupKey === row.key) dragOverGroupKey = null;
+                }}
+                ondrop={(e) => void handleTaskDropOnGroup(row.groupMeta, e)}
                 onmousedown={(e) => {
                   if (e.shiftKey) e.preventDefault();
                 }}
@@ -1806,6 +2056,38 @@
                 class:is-subtask={row.depth > 0}
                 class:is-overdue={due.overdue && item.status === "open"}
                 class:swiping-active={swipeUid === item.uid}
+                class:touch-drag-source={dragItemUid === item.uid}
+                class:drag-over-before={dragOverItemUid === item.uid && dragDropMode === "before"}
+                class:drag-over-after={dragOverItemUid === item.uid && dragDropMode === "after"}
+                class:drag-over-inside={dragOverItemUid === item.uid && dragDropMode === "inside"}
+                data-item-uid={item.uid}
+                draggable={!platform.caps.is_mobile}
+                ondragstart={(e) => {
+                  dragItemUid = item.uid;
+                  e.dataTransfer?.setData("text/x-ticklite-uid", item.uid);
+                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                }}
+                ondragover={(e) => {
+                  if (!dragItemUid || dragItemUid === item.uid) return;
+                  e.preventDefault();
+                  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                  const relY = (e.clientY - r.top) / Math.max(1, r.height);
+                  dragOverItemUid = item.uid;
+                  dragDropMode = relY < 0.28 ? "before" : relY > 0.72 ? "after" : "inside";
+                }}
+                ondragleave={() => {
+                  if (dragOverItemUid === item.uid) {
+                    dragOverItemUid = null;
+                    dragDropMode = null;
+                  }
+                }}
+                ondrop={(e) => void handleTaskDropOnRow(item, e)}
+                ondragend={() => {
+                  dragItemUid = null;
+                  dragOverItemUid = null;
+                  dragDropMode = null;
+                  dragOverGroupKey = null;
+                }}
                 style="{useFlowLayout ? '' : `height: ${row.height}px;`} padding-left: {10 + row.depth * 22}px;{effectiveDx ? ` transform: translateX(${effectiveDx}px);` : ''}"
                 role="button"
                 tabindex="0"
@@ -1913,6 +2195,11 @@
                       {/if}
                       {#if item.subtask_total > 0}
                         <span class="meta-chk"><Icon name="subtask" size={11} /> {item.subtask_done}/{item.subtask_total}</span>
+                      {/if}
+                      {#if subtaskFallbackAncestors[item.uid]}
+                        <span class="meta-via" title={isEn() ? `Subtask via: ${subtaskFallbackAncestors[item.uid]}` : `Подзадача внутри: ${subtaskFallbackAncestors[item.uid]}`}>
+                          ↳ {subtaskFallbackAncestors[item.uid]}
+                        </span>
                       {/if}
                       {#if item.checklist_total > 0}
                         <span class="meta-chk"><Icon name="check-square" size={11} /> {item.checklist_done}/{item.checklist_total}</span>
@@ -3134,6 +3421,33 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .task-row.drag-over-before {
+    box-shadow: inset 0 2px 0 0 var(--accent);
+  }
+  .task-row.drag-over-after {
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+  }
+  .task-row.drag-over-inside {
+    background: var(--accent-soft) !important;
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+  }
+  .task-row.touch-drag-source {
+    opacity: 0.55;
+    transform: scale(0.99);
+  }
+  .group-row.drag-over-group {
+    background: var(--accent-soft);
+    outline: 1px dashed var(--accent-border);
+    outline-offset: -1px;
+  }
+  .meta-via {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .task-row.ai-highlight {
     animation: aiRowPulse 2.4s ease-out;

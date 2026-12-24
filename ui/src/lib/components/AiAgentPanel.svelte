@@ -182,9 +182,205 @@
     return baseSchemaPrompt + itemCount * 24 + 120;
   });
 
+  // BL-141: Buffered smooth thinking text (throttled ~140ms, zero flickering 2-char token bursts)
+  let rawReasoningBuf = "";
+  let bufferedReasoningText = $state("");
+  let reasoningFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  let thinkingStage = $derived.by(() => {
+    const en = isEn();
+    if (elapsedSec < 4) return en ? "Analyzing context…" : "Анализирую контекст…";
+    if (elapsedSec < 12) return en ? "Planning steps…" : "Продумываю план…";
+    if (elapsedSec < 25) return en ? "Preparing structured diff…" : "Готовлю правки…";
+    return en ? "Refining recommendations…" : "Уточняю рекомендации…";
+  });
+
+  function pushReasoningChunk(line: string) {
+    if (!line) return;
+    const isShortFragment = line.length <= 6 && !line.includes("\n");
+    if (isShortFragment && rawReasoningBuf.length > 0 && !rawReasoningBuf.endsWith("\n")) {
+      rawReasoningBuf += line;
+    } else {
+      rawReasoningBuf = rawReasoningBuf ? `${rawReasoningBuf}\n${line}` : line;
+    }
+    if (rawReasoningBuf.length > 8000) {
+      rawReasoningBuf = rawReasoningBuf.slice(-8000);
+    }
+    if (!reasoningFlushTimer) {
+      reasoningFlushTimer = setTimeout(() => {
+        reasoningFlushTimer = undefined;
+        bufferedReasoningText = rawReasoningBuf;
+      }, 140);
+    }
+  }
+
+  // BL-142: Human-readable localized action labels & no-op filtering (zero raw English snake_case codes in RU UI)
+  function formatOpLabel(op: { op: string; after?: string; changed_fields?: string[] }): string {
+    const en = isEn();
+    const k = (op.op || "").toLowerCase();
+    const mapRu: Record<string, string> = {
+      create_task: "Создать задачу",
+      create_subtask: "Добавить подзадачу",
+      update_task: "Обновить задачу",
+      move_task: "Перенести в список",
+      set_priority: "Приоритет",
+      pin_task: "Закрепить задачу",
+      set_schedule: "Расписание",
+      batch_reschedule: "Перенести задачи",
+      add_tag: "Добавить метку",
+      remove_tag: "Убрать метку",
+      split_checklist: "Разбить чек-лист",
+      set_checklist: "Обновить чек-лист",
+      complete_task: "Завершить",
+      reopen_task: "Вернуть в работу",
+      cancel_task: "Отменить (не буду)",
+      create_list: "Создать список",
+      create_section: "Создать секцию",
+      create_tag: "Создать метку",
+      pin_tag: "Закрепить метку",
+      create_habit: "Создать привычку",
+      update_habit: "Обновить привычку",
+      checkin_habit: "Отметить привычку",
+      update_focus_config: "Настройки фокуса",
+      create_filter: "Создать фильтр",
+      create_template: "Создать шаблон",
+    };
+    const mapEn: Record<string, string> = {
+      create_task: "Create task",
+      create_subtask: "Add subtask",
+      update_task: "Update task",
+      move_task: "Move to list",
+      set_priority: "Priority",
+      pin_task: "Pin task",
+      set_schedule: "Schedule",
+      batch_reschedule: "Reschedule",
+      add_tag: "Add tag",
+      remove_tag: "Remove tag",
+      split_checklist: "Split checklist",
+      set_checklist: "Update checklist",
+      complete_task: "Complete",
+      reopen_task: "Reopen",
+      cancel_task: "Won't do",
+      create_list: "Create list",
+      create_section: "Create section",
+      create_tag: "Create tag",
+      pin_tag: "Pin tag",
+      create_habit: "Create habit",
+      update_habit: "Update habit",
+      checkin_habit: "Check in habit",
+      update_focus_config: "Focus config",
+      create_filter: "Create filter",
+      create_template: "Create template",
+    };
+    return (en ? mapEn : mapRu)[k] ?? op.op.replace(/_/g, " ");
+  }
+
+  function formatOpChipText(op: { op: string; before: string; after: string }): string {
+    const lbl = formatOpLabel(op);
+    const k = (op.op || "").toLowerCase();
+    const afterClean = (op.after || "").trim();
+    if (k === "pin_task") {
+      return afterClean.toLowerCase().includes("false")
+        ? (isEn() ? "Unpin" : "Открепить")
+        : (isEn() ? "Pin" : "Закрепить");
+    }
+    if (k === "set_priority") {
+      const m = afterClean.match(/(high|medium|low|none)/i);
+      const pv = m ? m[1].toLowerCase() : "";
+      if (isEn()) return pv ? `Priority: ${pv}` : lbl;
+      const pru: Record<string, string> = { high: "Высокий", medium: "Средний", low: "Низкий", none: "Нет" };
+      return pv ? `Приоритет: ${pru[pv] ?? pv}` : lbl;
+    }
+    if (!afterClean || afterClean === k) return lbl;
+    return `${lbl}: ${afterClean.replace(/^Приоритет:\s*/i, "").replace(/^Закреп:\s*/i, "")}`;
+  }
+
+  function isNoOpDiff(op: { allowed: boolean; op: string; before: string; after: string }): boolean {
+    if (!op.allowed) return false;
+    const b = (op.before || "").trim().toLowerCase();
+    const a = (op.after || "").trim().toLowerCase();
+    if (b && a && b === a) return true;
+    if (b === "без изменений" && (a === op.op.trim().toLowerCase() || a === "без изменений" || !a)) return true;
+    return false;
+  }
+
+  let effectiveDiffOps = $derived.by(() => {
+    if (!proposal) return [];
+    return proposal.diff.ops.filter((op) => !isNoOpDiff(op));
+  });
+
+  // BL-142: Parse advisory_markdown into logical blocks & attach matching actionable op checkboxes inline
+  function parseAdvisoryBlocks(md: string): string[] {
+    const lines = md.replace(/\r\n/g, "\n").split("\n");
+    const blocks: string[] = [];
+    let cur: string[] = [];
+    const flush = () => {
+      const text = cur.join("\n").trim();
+      if (text) blocks.push(text);
+      cur = [];
+    };
+    const isListStart = (l: string) => /^(\s*\d+[.)]\s+|\s*[-*•]\s+)/.test(l);
+    const isHeading = (l: string) => /^#{1,4}\s+/.test(l);
+    for (const line of lines) {
+      if (!line.trim()) {
+        flush();
+      } else if (isHeading(line)) {
+        flush();
+        blocks.push(line.trim());
+      } else if (isListStart(line) && !/^\s{2,}/.test(line)) {
+        flush();
+        cur.push(line);
+      } else {
+        cur.push(line);
+      }
+    }
+    flush();
+    return blocks;
+  }
+
+  let inlineAdvisoryData = $derived.by(() => {
+    const md = (proposal?.diff.advisory_markdown ?? "").trim();
+    const allOps = effectiveDiffOps;
+    if (!md || allOps.length === 0) {
+      return { blocks: [] as Array<{ html: string; ops: typeof allOps }>, unmatchedOps: allOps, hasMatches: false };
+    }
+    const rawBlocks = parseAdvisoryBlocks(md);
+    const norm = (s: string) => s.toLowerCase().replace(/[`*_#\[\]()«»"']/g, "").replace(/\s+/g, " ").trim();
+    const assigned = new Set<number>();
+    const blocks = rawBlocks.map((bText) => {
+      const nb = norm(bText);
+      const matched: typeof allOps = [];
+      for (const op of allOps) {
+        if (!op.allowed || assigned.has(op.index)) continue;
+        const uid = (op.target_uid || "").trim().toLowerCase();
+        const nt = norm(op.target_title || "");
+        const hitUid = uid.length >= 6 && nb.includes(uid);
+        const hitTitle = nt.length >= 6 && nb.includes(nt);
+        const hitPrefix = nt.length >= 8 && nb.includes(nt.slice(0, 18));
+        if (hitUid || hitTitle || hitPrefix) {
+          assigned.add(op.index);
+          matched.push(op);
+        }
+      }
+      return { html: renderMarkdownReadHtml(bText), ops: matched };
+    });
+    const unmatchedOps = allOps.filter((op) => !assigned.has(op.index));
+    return { blocks, unmatchedOps, hasMatches: assigned.size > 0 };
+  });
+  let remainingOps = $derived(
+    inlineAdvisoryData.hasMatches ? inlineAdvisoryData.unmatchedOps : effectiveDiffOps,
+  );
+
+  // Reset reasoning buffer when a new run starts
+  $effect(() => {
+    if (running && elapsedSec === 0) {
+      rawReasoningBuf = "";
+      bufferedReasoningText = "";
+    }
+  });
+
   let selectedAllowedCount = $derived.by(() => {
     if (!proposal) return 0;
-    return proposal.diff.ops.filter((op) => op.allowed && selectedOps[op.index] !== false).length;
+    return effectiveDiffOps.filter((op) => op.allowed && selectedOps[op.index] !== false).length;
   });
 
   let quickActions = $derived.by(() => {
@@ -1116,6 +1312,7 @@
     void listen<{ run_id: string; line: string; kind: string }>("ai:progress", (e) => {
       if (!activeRunId || e.payload.run_id === activeRunId) {
         progressLog = [...progressLog.slice(-40), e.payload.line];
+        pushReasoningChunk(e.payload.line);
       }
     }).then((fn) => (unlisten = fn));
     void listen<{ run_id?: string }>("ai:proposal_ready", () => {
@@ -1712,11 +1909,7 @@
         {#if running}
           <div class="ai-live-bar">
             <span class="ai-live-dot"></span>
-            <span class="ai-live-txt truncate">
-              {progressLog.length > 0
-                ? progressLog[progressLog.length - 1]
-                : (isEn() ? "Thinking..." : "Выполнение...")}
-            </span>
+            <span class="ai-live-txt truncate">{thinkingStage}</span>
             <span class="ai-live-tm tabular">{elapsedSec}{isEn() ? "s" : "с"}</span>
             <button
               type="button"
@@ -1728,11 +1921,9 @@
                 : (isEn() ? "Show steps" : "Показать ход")}
             </button>
           </div>
-          {#if progressLog.length > 0 && showReasoning}
+          {#if (bufferedReasoningText || progressLog.length > 0) && showReasoning}
             <div class="ai-progress">
-              {#each progressLog as ln}
-                <div class="prog-line">{ln}</div>
-              {/each}
+              <div class="prog-line">{bufferedReasoningText || progressLog.join("\n")}</div>
             </div>
           {/if}
         {/if}
@@ -1776,7 +1967,42 @@
                     {/each}
                   </ul>
                 {/if}
-                {#if advisoryHtml}
+                {#if inlineAdvisoryData.hasMatches}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="adv-md-blocks selectable" onclick={handleAdvisoryClick}>
+                    {#each inlineAdvisoryData.blocks as blk, bi (bi)}
+                      <div class="adv-block">
+                        <div class="adv-md">{@html blk.html}</div>
+                        {#if blk.ops.length > 0}
+                          <div class="inline-op-chips">
+                            {#each blk.ops as op (op.index)}
+                              {@const opChecked = selectedOps[op.index] !== false}
+                              <button
+                                type="button"
+                                class="inline-op-chip"
+                                class:checked={opChecked}
+                                role="checkbox"
+                                aria-checked={opChecked}
+                                onclick={() => {
+                                  selectedOps = { ...selectedOps, [op.index]: !opChecked };
+                                }}
+                                title={op.target_title}
+                              >
+                                <span class="ai-chk-box" class:checked={opChecked} aria-hidden="true">
+                                  {#if opChecked}
+                                    <svg class="tl-chk-svg" viewBox="0 0 16 16"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" /></svg>
+                                  {/if}
+                                </span>
+                                <span class="inline-op-txt">{formatOpChipText(op)}</span>
+                              </button>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {:else if advisoryHtml}
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
                   <div class="adv-md selectable" onclick={handleAdvisoryClick}>{@html advisoryHtml}</div>
@@ -1796,7 +2022,11 @@
                       {#each proposal.diff.follow_ups as fu}
                         {@const checked = selectedFollowUps.includes(fu)}
                         <button type="button" class="fu-chip" class:checked onclick={() => toggleFollowUp(fu)}>
-                          <span class="fu-chk">{checked ? "☑" : "☐"}</span>
+                          <span class="ai-chk-box" class:checked aria-hidden="true">
+                            {#if checked}
+                              <svg class="tl-chk-svg" viewBox="0 0 16 16"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" /></svg>
+                            {/if}
+                          </span>
                           <span>{fu}</span>
                         </button>
                       {/each}
@@ -1806,31 +2036,41 @@
               </div>
             {/if}
 
-            {#if proposal.diff.ops.length > 0}
+            {#if remainingOps.length > 0}
+              {#if inlineAdvisoryData.hasMatches}
+                <div class="other-ops-head">
+                  {isEn() ? `Other actions (${remainingOps.length})` : `Прочие действия (${remainingOps.length})`}
+                </div>
+              {/if}
               <div class="diff-ops">
-                {#each proposal.diff.ops as op (op.index)}
+                {#each remainingOps as op (op.index)}
+                  {@const opChecked = selectedOps[op.index] !== false}
                   <div class="diff-op" class:blocked={!op.allowed}>
                     <div class="op-top">
                       {#if op.allowed}
-                        <input
-                          type="checkbox"
-                          class="op-chk"
-                          checked={selectedOps[op.index] !== false}
-                          onchange={(e) => {
-                            selectedOps = { ...selectedOps, [op.index]: (e.currentTarget as HTMLInputElement).checked };
+                        <button
+                          type="button"
+                          class="ai-chk-box op-chk-btn"
+                          class:checked={opChecked}
+                          role="checkbox"
+                          aria-checked={opChecked}
+                          onclick={() => {
+                            selectedOps = { ...selectedOps, [op.index]: !opChecked };
                           }}
                           title={isEn() ? "Include operation" : "Включить операцию в применение"}
-                        />
+                        >
+                          {#if opChecked}
+                            <svg class="tl-chk-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" /></svg>
+                          {/if}
+                        </button>
                       {/if}
-                      <span class="op-badge">{op.op}</span>
-                      <span class="op-title truncate">{op.target_title}</span>
-                      <span class="op-risk" class:danger={!op.allowed}>{op.allowed ? op.risk : "BLOCKED"}</span>
+                      <span class="op-badge">{formatOpLabel(op)}</span>
+                      <span class="op-title op-title-wrap">{op.target_title}</span>
+                      <span class="op-risk" class:danger={!op.allowed}>{op.allowed ? "" : "BLOCKED"}</span>
                     </div>
                     {#if op.allowed}
                       <div class="op-delta">
-                        <span class="delta-before">{op.before}</span>
-                        <span class="delta-arrow">→</span>
-                        <span class="delta-after">{op.after}</span>
+                        <span class="delta-after">{formatOpChipText(op)}</span>
                       </div>
                       {#if (op.detail_lines?.length ?? 0) > 0}
                         <button
@@ -2335,6 +2575,89 @@
   .fu-chk {
     font-size: 12px;
     line-height: 1;
+  }
+  .ai-chk-box {
+    width: 17px;
+    height: 17px;
+    min-width: 17px;
+    min-height: 17px;
+    border-radius: 5px;
+    border: 1.5px solid var(--border-strong);
+    background: var(--bg-void);
+    color: var(--chk-done-stroke, #ffffff);
+  }
+  .fu-chip {
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+  }
+  :global(html.is-mobile-ui) .fu-chip {
+    min-height: 44px;
+  }
+  .op-title-wrap {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.3;
+  }
+  .adv-md-blocks {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .adv-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .inline-op-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-left: 6px;
+  }
+  .inline-op-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    min-height: 30px;
+    border-radius: 7px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    font-size: 11px;
+    text-align: left;
+  }
+  .inline-op-chip.checked {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  :global(html.is-mobile-ui) .inline-op-chip {
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+  .inline-op-txt {
+    line-height: 1.25;
+  }
+  .other-ops-head {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    margin-top: 2px;
+  }
+  .prog-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.45;
   }
   .refine-box,
   .pending-refine-warn {

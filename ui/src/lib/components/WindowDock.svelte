@@ -383,8 +383,8 @@
             dockCtx = dockCtx?.group.id === grp.id ? null : { x: e.clientX, group: grp };
           }}
           title={isEn()
-            ? `${grp.name} (${grp.windows.length} win.)${pinned ? " · [On top]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — LMB: show/minimize, RMB: actions`
-            : `${grp.name} (${grp.windows.length} ок.)${pinned ? " · [Поверх]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — ЛКМ: показать/свернуть, ПКМ: действия`}
+            ? `${grp.name} (${statuses[grp.id]?.open_count ?? 0}/${grp.windows.length} open · ${st})${pinned ? " · [On top]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — LMB: show/minimize, RMB: actions`
+            : `${grp.name} (${statuses[grp.id]?.open_count ?? 0}/${grp.windows.length} откр. · ${st === "active" ? "активна" : st === "hidden" ? "свёрнута" : "закрыта"})${pinned ? " · [Поверх]" : ""}${grp.hotkey ? ` · [${grp.hotkey}]` : ""} — ЛКМ: показать/свернуть, ПКМ: действия`}
         >
           <span class="chip-name">{truncateName(grp.name)}</span>
           {#if pinned}
@@ -527,13 +527,13 @@
   }
   .dock-chip.active {
     border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 28%, var(--bg-canvas));
+    background: color-mix(in srgb, var(--accent) 32%, var(--bg-canvas));
     color: #fff;
   }
   .dock-chip.hidden {
-    border-color: color-mix(in srgb, var(--warn) 48%, transparent);
-    background: color-mix(in srgb, var(--warn) 18%, var(--bg-canvas));
-    color: var(--ink-primary);
+    border-color: rgba(255, 255, 255, 0.16);
+    background: color-mix(in srgb, var(--ink-secondary) 12%, var(--bg-canvas));
+    color: var(--ink-secondary);
   }
   .dock-chip.closed,
   .dock-chip.empty {

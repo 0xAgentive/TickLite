@@ -1949,7 +1949,7 @@ const previewDiagLogs: string[] = [
     event: "startup",
     message: "TickLite desktop backend starting",
     pid: 4812,
-    detail: { version: "0.4.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
+    detail: { version: "0.5.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
   }),
   JSON.stringify({
     ts: `${todayIso}T10:00:02Z`,
@@ -2070,11 +2070,11 @@ export const api = {
   async checkAppUpdate(): Promise<AppUpdateInfoDto> {
     if (!isTauriRuntime()) {
       return {
-        current_version: "0.4.0",
-        latest_version: "0.4.0",
+        current_version: "0.5.0",
+        latest_version: "0.5.0",
         update_available: false,
         release_url: "https://github.com/0xAgentive/TickLite/releases",
-        release_name: "v0.4.0",
+        release_name: "v0.5.0",
         release_notes: "",
         published_at: "",
         asset_name: null,
@@ -2111,6 +2111,22 @@ export const api = {
   async moveItemToList(uid: string, listUid: string): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return { ...previewDetail, list_uid: listUid };
     return invoke("move_item_to_list", { uid, listUid });
+  },
+  async reorderItem(
+    uid: string,
+    sortOrder: number,
+    listUid?: string | null,
+    parentUid?: string | null,
+    updateParent = false,
+  ): Promise<boolean> {
+    if (!isTauriRuntime()) return true;
+    return invoke("reorder_item", {
+      uid,
+      sortOrder: Math.round(sortOrder),
+      listUid: listUid ?? null,
+      parentUid: parentUid ?? null,
+      updateParent,
+    });
   },
   async setItemTags(uid: string, tags: string[]): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return { ...previewDetail, tags };

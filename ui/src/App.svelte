@@ -664,6 +664,13 @@
         }).then((fn) => {
           unlistenOpenPanel = fn;
         });
+        listen<{ kind: string; uid: string }>("nav:open_view", (e) => {
+          const p = e.payload;
+          if (!p?.kind || !p?.uid) return;
+          store.activeTab = "tasks";
+          if (p.kind === "list") void store.loadView({ kind: "list", uid: p.uid });
+          else if (p.kind === "tag") void store.loadView({ kind: "tag", uid: p.uid });
+        }).catch(() => {});
         listen<{ run_id?: string; summary?: string }>("ai:proposal_ready", () => {
           if (!store.aiPanelOpen) {
             store.showToast(

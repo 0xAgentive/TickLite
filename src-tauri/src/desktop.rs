@@ -2516,12 +2516,30 @@ pub fn compute_window_groups_status(app: &AppHandle, groups: &[WindowGroupDto]) 
                 let group_includes_main = g.windows.iter().any(|m| {
                     m.kind == "ticklite" && m.target_kind.as_deref().unwrap_or("main") == "main"
                 });
+                let total_members = g.windows.len();
                 let state = if live.is_empty() {
                     "closed"
                 } else if is_group_fully_on_top(app, &live, !group_includes_main) {
+                    // Only report "active" when at least one non-main member (or all members for a main-only group) is visible.
                     "active"
                 } else {
-                    "hidden"
+                    // BL-135: A closed group should not look "open/minimized" just because one incidental
+                    // background browser/Explorer/main window happens to match. Require either:
+                    // - at least 2 live members, OR
+                    // - a dedicated TickLite popout window live, OR
+                    // - all members live (single-window group).
+                    let has_dedicated_popout = g.windows.iter().any(|m| {
+                        m.kind == "ticklite"
+                            && m.target_kind.as_deref().unwrap_or("main") != "main"
+                            && resolve_ticklite_window_for_member(app, m)
+                                .map(|w| w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
+                                .unwrap_or(false)
+                    });
+                    if live.len() >= 2 || has_dedicated_popout || live.len() == total_members {
+                        "hidden"
+                    } else {
+                        "closed"
+                    }
                 };
                 WindowGroupStatusDto {
                     id: g.id.clone(),

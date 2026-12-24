@@ -81,7 +81,7 @@
   --chk-done-solid: #8b5cf6;
   --chk-done-stroke: #ffffff;
 
-  --specular-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.55);
+  --specular-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.36);
   --panel-glow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
 
   /* Semantic Status & Priority (P5 exact hex spec) */
@@ -271,6 +271,14 @@ textarea:focus-visible {
   box-shadow: var(--focus-ring);
 }
 
+/* BL-137: Suppress native rectangular focus outlines on programmatic menu/dialog containers */
+[tabindex="-1"]:focus,
+.ctx-menu:focus,
+.dock-menu:focus,
+.hairline-panel:focus {
+  outline: none;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums slashed-zero;
 }
@@ -343,29 +351,44 @@ select {
   }
 }
 
-/* BL-127: Unified crisp, optically centered, high-contrast checkbox */
+/* BL-127 / BL-133: Unified crisp, optically centered, high-contrast checkbox */
+.chk,
+.hdr-chk,
+.chk-mini,
+.ai-chk-box {
+  padding: 0 !important;
+  line-height: 0;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
 .tl-chk-svg {
-  width: 12px;
-  height: 12px;
+  width: 78%;
+  height: 78%;
+  max-width: 14px;
+  max-height: 14px;
   display: block;
   flex-shrink: 0;
   stroke: currentColor;
   fill: none;
-  stroke-width: 2.5;
+  stroke-width: 2.6;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .chk.checked,
 .hdr-chk.checked,
-.chk-mini.checked {
+.chk-mini.checked,
+.ai-chk-box.checked {
   background: var(--chk-done-solid, var(--accent)) !important;
   border-color: var(--chk-done-solid, var(--accent)) !important;
   color: var(--chk-done-stroke, #ffffff) !important;
 }
 .chk.checked svg,
 .hdr-chk.checked svg,
-.chk-mini.checked svg {
+.chk-mini.checked svg,
+.ai-chk-box.checked svg {
   stroke: var(--chk-done-stroke, #ffffff) !important;
-  stroke-width: 2.5 !important;
+  stroke-width: 2.6 !important;
   display: block;
 }

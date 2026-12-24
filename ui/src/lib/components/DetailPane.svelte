@@ -256,6 +256,7 @@
   let previewUrls = $state<Record<string, string>>({});
   const previewLoaded = new Map<string, string>(); // key -> attId (insertion order = LRU)
   let dragOverAtt = $state(false);
+  let dragDepth = 0;
   let uploadingAtt = $state(false);
   type DirtyField =
     | "title"
@@ -304,6 +305,47 @@
     const s = secs % 60;
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   });
+
+  function navigateToListFromDetail(listUid: string) {
+    if (!listUid) return;
+    if (standalone && isTauriRuntime()) {
+      void import("@tauri-apps/api/event").then(({ emit }) =>
+        emit("nav:open_view", { kind: "list", uid: listUid }),
+      );
+      void api.windowControlAction("main", "focus");
+    } else {
+      store.activeTab = "tasks";
+      if (platform.caps.is_mobile) store.mobileDetailOpen = false;
+      void store.loadView({ kind: "list", uid: listUid });
+    }
+  }
+
+  function navigateToTagFromDetail(tagLabel: string) {
+    const clean = tagLabel.replace(/^#/, "").trim();
+    if (!clean) return;
+    const found = store.sidebar?.tags.find(
+      (x) => x.label.toLowerCase() === clean.toLowerCase() || x.uid.toLowerCase() === clean.toLowerCase(),
+    );
+    const uid = found?.uid ?? clean.toLowerCase();
+    if (standalone && isTauriRuntime()) {
+      void import("@tauri-apps/api/event").then(({ emit }) =>
+        emit("nav:open_view", { kind: "tag", uid }),
+      );
+      void api.windowControlAction("main", "focus");
+    } else {
+      store.activeTab = "tasks";
+      if (platform.caps.is_mobile) store.mobileDetailOpen = false;
+      void store.loadView({ kind: "tag", uid });
+    }
+  }
+
+  async function removeTagFromDetail(tagLabel: string) {
+    const det = store.selectedDetail;
+    if (!det) return;
+    const nextTags = (det.tags ?? []).filter((x) => x.toLowerCase() !== tagLabel.toLowerCase());
+    await api.setItemTags(det.uid, nextTags);
+    await store.refreshAfterMutation(det.uid);
+  }
 
   function openPomodoroWindowOrTab() {
     if (platform.caps.is_desktop && isTauriRuntime()) {
@@ -565,25 +607,44 @@
   }
 
   async function handleDetailDrop(e: DragEvent) {
+    dragDepth = 0;
     dragOverAtt = false;
     const det = store.selectedDetail;
     if (!det) return;
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     e.preventDefault();
-    let handled = false;
+    const MAX_DROP_BYTES = 10 * 1024 * 1024;
+    let attached = 0;
     for (const f of files) {
-      if (f.type.startsWith("image/") || isImageAttachment(f.type, f.name)) {
-        await uploadImageFile(f);
-        handled = true;
+      if (f.size > MAX_DROP_BYTES) {
+        store.showToast(
+          isEn()
+            ? `File "${f.name}" exceeds the 10 MB limit`
+            : `Файл «${f.name}» превышает лимит 10 МБ`,
+        );
+        continue;
+      }
+      try {
+        uploadingAtt = true;
+        const b64 = await fileToBase64(f);
+        const fallbackName = isImageAttachment(f.type, f.name)
+          ? `screenshot_${Date.now()}.png`
+          : `file_${Date.now()}.bin`;
+        const updated = await api.attachClipboardImage(det.uid, f.name || fallbackName, b64);
+        if (updated) {
+          store.selectedDetail = updated;
+          attached += 1;
+        }
+      } catch (err) {
+        store.showToast(isEn() ? `Attachment error (${f.name}): ${err}` : `Ошибка прикрепления (${f.name}): ${err}`);
+      } finally {
+        uploadingAtt = false;
       }
     }
-    if (!handled) {
-      store.showToast(
-        isEn()
-          ? 'For non-image files, click "Attach" in Attachments or the ⋯ menu'
-          : "Для не-графических файлов нажмите «Прикрепить» в разделе вложений или меню ⋯",
-      );
+    if (attached > 0) {
+      await store.refreshAfterMutation(det.uid);
+      store.showToast(isEn() ? `Attached files: ${attached}` : `Прикреплено файлов: ${attached}`);
     }
   }
 
@@ -1107,6 +1168,14 @@
   function handleReadViewClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    const copyBtn = target.closest("button.md-copy-link[data-copy-target]") as HTMLButtonElement | null;
+    if (copyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const val = copyBtn.getAttribute("data-copy-target") ?? "";
+      if (val) void copyLinkTarget(val, e);
+      return;
+    }
     const chk = target.closest("input.md-task-chk[data-md-line]") as HTMLInputElement | null;
     if (chk) {
       const idx = Number(chk.getAttribute("data-md-line"));
@@ -1224,9 +1293,12 @@
       if (activityOpen) {
         api.listItemActivity(det.uid, 30).then((a) => (activityList = a)).catch(() => {});
       }
+      // BL-134: Always auto-fetch image attachment previews if not yet loaded (including VPS-synced blobs)
       for (const att of det.attachments ?? []) {
         const key = `${det.uid}:${att.id}`;
-        if (!previewLoaded.has(key) && isImageAttachment(att.file_type, att.file_name)) {
+        if (!isImageAttachment(att.file_type, att.file_name)) continue;
+        if (previewLoaded.has(key) && previewUrls[att.id]) continue;
+        if (!previewLoaded.has(key)) {
           previewLoaded.set(key, att.id);
           while (previewLoaded.size > PREVIEW_CACHE_MAX) {
             const oldest = previewLoaded.entries().next().value as [string, string] | undefined;
@@ -1239,7 +1311,11 @@
             }
           }
           void api.getAttachmentPreview(det.uid, att.id).then((url) => {
-            if (url && previewLoaded.has(key)) previewUrls = { ...previewUrls, [att.id]: url };
+            if (url) {
+              previewUrls = { ...previewUrls, [att.id]: url };
+            } else {
+              previewLoaded.delete(key);
+            }
           }).catch(() => {
             previewLoaded.delete(key);
           });
@@ -1744,15 +1820,33 @@
   class:drag-att={dragOverAtt}
   style={compactOverlay && dialogMode && sheetDragOffset > 0 ? `transform: translateY(${sheetDragOffset}px);` : undefined}
   onpaste={(e) => void handleDetailPaste(e)}
+  ondragenter={(e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      dragDepth += 1;
+      dragOverAtt = true;
+    }
+  }}
   ondragover={(e) => {
     if (e.dataTransfer?.types?.includes("Files")) {
       e.preventDefault();
       dragOverAtt = true;
     }
   }}
-  ondragleave={() => (dragOverAtt = false)}
+  ondragleave={() => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dragOverAtt = false;
+  }}
   ondrop={(e) => void handleDetailDrop(e)}
 >
+  {#if dragOverAtt && store.selectedDetail}
+    <div class="detail-drop-overlay" aria-hidden="true">
+      <div class="detail-drop-banner">
+        <Icon name="paperclip" size={20} color="var(--accent-text)" />
+        <span>{isEn() ? "Drop files to attach to this task" : "Отпустите файлы, чтобы прикрепить к задаче"}</span>
+      </div>
+    </div>
+  {/if}
   {#if store.selectedDetail}
     {@const det = store.selectedDetail}
     {@const due = overdueBadge(det.due_at, det.all_day, det.status)}
@@ -2422,14 +2516,25 @@
 
     <div class="meta-schedule-unified">
       <div class="meta-strip">
-        <button
-          type="button"
-          class="meta-list-btn icon-inline"
-          onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
-          title={isEn() ? "Move to another list" : "Переместить в другой список"}
-        >
-          <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
-        </button>
+        <div class="meta-list-split">
+          <button
+            type="button"
+            class="meta-list-btn icon-inline"
+            onclick={() => navigateToListFromDetail(det.list_uid)}
+            title={isEn() ? `Open list "${det.list_name ?? det.list_uid}"` : `Открыть список «${det.list_name ?? det.list_uid}»`}
+          >
+            <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
+          </button>
+          <button
+            type="button"
+            class="meta-list-chev"
+            onclick={(e) => (metaPicker = { mode: "list", x: e.clientX, y: e.clientY })}
+            title={isEn() ? "Move to another list" : "Переместить в другой список"}
+            aria-label={isEn() ? "Move to another list" : "Переместить в другой список"}
+          >
+            <Icon name="chevron-down" size={11} />
+          </button>
+        </div>
         <div
           class="rec-wrap"
           use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
@@ -2463,14 +2568,28 @@
           {/if}
         </div>
         {#each det.tags as tg}
-          <button
-            type="button"
-            class="tag-pill clickable"
-            onclick={(e) => (metaPicker = { mode: "tag", x: e.clientX, y: e.clientY })}
-            title={isEn() ? "Edit tags" : "Изменить метки"}
-          >
-            #{tg}
-          </button>
+          <span class="tag-pill-split">
+            <button
+              type="button"
+              class="tag-pill clickable"
+              onclick={() => navigateToTagFromDetail(tg)}
+              title={isEn() ? `Open tag #${tg}` : `Открыть метку #${tg}`}
+            >
+              #{tg}
+            </button>
+            <button
+              type="button"
+              class="tag-pill-x"
+              onclick={(e) => {
+                e.stopPropagation();
+                void removeTagFromDetail(tg);
+              }}
+              title={isEn() ? `Remove #${tg}` : `Убрать метку #${tg}`}
+              aria-label={isEn() ? `Remove #${tg}` : `Убрать метку #${tg}`}
+            >
+              ×
+            </button>
+          </span>
         {/each}
         <button
           type="button"
@@ -2743,7 +2862,24 @@
                   <Icon name="pin" size={11} color="var(--accent-text)" />
                 {/if}
                 <button class="sub-link truncate" class:done={sub.status === "completed"} onclick={() => navigateToItem(sub.uid)}>
-                  {sub.title}
+                  {#each splitTextWithLinks(sub.title) as part}
+                    {#if part.kind === "text"}
+                      {part.text}
+                    {:else}
+                      <span class="inline-link-with-copy">
+                        <span class="sub-inline-link" title={part.target}>{part.label}</span>
+                        <button
+                          type="button"
+                          class="link-copy-mini"
+                          onclick={(e) => void copyLinkTarget(part.target, e)}
+                          title={isEn() ? `Copy: ${part.target}` : `Копировать: ${part.target}`}
+                          aria-label={isEn() ? "Copy link" : "Копировать ссылку"}
+                        >
+                          <Icon name="copy" size={10} />
+                        </button>
+                      </span>
+                    {/if}
+                  {/each}
                 </button>
                 {#if subDue}
                   <span class="sub-meta-due tabular" class:overdue={subDue.overdue}>{subDue.text}</span>
@@ -4448,6 +4584,30 @@
   .detail-pane.drag-att {
     outline: 2px dashed var(--accent);
     outline-offset: -4px;
+    position: relative;
+  }
+  .detail-drop-overlay {
+    position: absolute;
+    inset: 8px;
+    z-index: 60;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+    backdrop-filter: blur(4px);
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+  .detail-drop-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 20px;
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
+    font-size: 13.5px;
+    font-weight: 600;
   }
   .att-item {
     display: flex;
@@ -5171,6 +5331,7 @@
     border-radius: 10px;
     padding: 6px;
     min-width: 0;
+    overflow: hidden;
   }
   .att-card-main {
     display: flex;
@@ -5178,12 +5339,13 @@
     gap: 8px;
     min-width: 0;
     flex: 1;
+    overflow: hidden;
     text-align: left;
     color: var(--ink-primary);
   }
   .att-card-img {
-    width: 64px;
-    height: 48px;
+    width: 80px;
+    height: 56px;
     border-radius: 7px;
     object-fit: cover;
     border: 1px solid var(--border-subtle);
@@ -5203,8 +5365,17 @@
   .att-card-meta {
     display: flex;
     flex-direction: column;
+    flex: 1;
     min-width: 0;
+    overflow: hidden;
     gap: 2px;
+  }
+  .att-name {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .att-card-acts {
     display: flex;
@@ -5254,6 +5425,82 @@
   }
   .dtp-pill:hover {
     border-color: var(--accent-border);
+  }
+  .meta-list-split {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .meta-list-split .meta-list-btn {
+    border: none;
+    background: transparent;
+    border-radius: 0;
+    padding-right: 4px;
+  }
+  .meta-list-chev {
+    display: inline-grid;
+    place-items: center;
+    padding: 0 5px;
+    height: 100%;
+    min-height: 22px;
+    color: var(--ink-muted);
+    border-left: 1px solid var(--border-subtle);
+  }
+  .meta-list-chev:hover {
+    background: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+  .tag-pill-split {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-subtle);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .tag-pill-split .tag-pill {
+    border: none;
+    background: transparent;
+    border-radius: 0;
+    padding-right: 3px;
+  }
+  .tag-pill-x {
+    padding: 0 6px 0 2px;
+    font-size: 11.5px;
+    line-height: 1;
+    color: var(--ink-muted);
+    opacity: 0.65;
+  }
+  .tag-pill-x:hover {
+    color: var(--danger);
+    opacity: 1;
+  }
+  .md-read-view :global(.md-link-with-copy) {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    max-width: 100%;
+  }
+  .md-read-view :global(.md-copy-link) {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border-radius: 4px;
+    color: var(--ink-muted);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+    vertical-align: middle;
+    flex-shrink: 0;
+  }
+  .md-read-view :global(.md-copy-link:hover) {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
   }
   .dtp-pop-anchor {
     position: absolute;

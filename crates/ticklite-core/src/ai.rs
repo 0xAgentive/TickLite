@@ -1348,9 +1348,11 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                     fields.push("content".into());
                 }
                 if let Some(prio) = &op.priority {
-                    before_parts.push(format!("Приоритет: {}", d.priority));
-                    after_parts.push(format!("Приоритет: {prio}"));
-                    fields.push("priority".into());
+                    if !prio.eq_ignore_ascii_case(&d.priority) {
+                        before_parts.push(format!("Приоритет: {}", d.priority));
+                        after_parts.push(format!("Приоритет: {prio}"));
+                        fields.push("priority".into());
+                    }
                 }
                 if let Some(pin) = op.pinned {
                     if pin != d.pinned {
@@ -1448,6 +1450,11 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
             }
         };
 
+        // BL-142: Drop pure no-op operations (e.g. set_priority high -> high) so UI never shows confusing empty diffs
+        if changed_fields.is_empty() && !matches!(op_norm.as_str(), "create_task" | "create_subtask" | "create_list" | "create_section" | "create_tag" | "create_habit" | "create_filter" | "create_template") {
+            allowed_count = allowed_count.saturating_sub(1);
+            continue;
+        }
         ops_diff.push(AiDiffOpDto {
             index: idx,
             op: op.op.clone(),
