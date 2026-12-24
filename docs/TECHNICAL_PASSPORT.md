@@ -2,8 +2,8 @@
 
 # TickLite — Technical System Passport
 
-> **Document status:** accurate as of release `v0.2.1` (2026-12-21).  
-> **Workspace / Tauri version:** `0.2.1` (`app.ticklite.client`).  
+> **Document status:** accurate as of release `v0.4.0` (2026-12-24).  
+> **Workspace / Tauri version:** `0.4.0` (`app.ticklite.client`).  
 > **See also:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
         CORE_A["ticklite-core (libticklite_lib.so)"]
         DB_A[("SQLite WAL\n+ native_pending_actions")]
         KT["Kotlin layer (14 classes)\nAlarms / Widgets / QuickBall / Shortcuts"]
-        WK["BackgroundReminderWorker\n(strictly local, Choice 2A)"]
+        WK["BackgroundReminderWorker\n(bounded reminder delta pull)"]
         UI_A <--> CORE_A
         CORE_A <--> DB_A
         KT <--> DB_A
@@ -308,7 +308,7 @@ Source: `crates/ticklite-cli/src/main.rs`. Defaults to the local `ticklite.db` w
   3. `ReminderScheduler.kt` — `AlarmManager` scheduling, notification channels, RU/EN strings.
   4. `ReminderAlarmReceiver.kt` — exact alarm receiver.
   5. `ReminderActionReceiver.kt` — notification shade actions (`goAsync()` + transactional insert into `native_pending_actions`).
-  6. `BackgroundReminderWorker.kt` — **strictly local (Choice 2A):** checks local reminders and updates widgets during Doze **without HTTP polling**; cloud sync runs in Rust while the app is open.
+  6. `BackgroundReminderWorker.kt` — lightweight bounded delta pull (`limit=50`) without mutating `sync_last_seq`, checks local reminders, and updates widgets during Doze; full HLC sync runs in the Rust engine while the app is open.
   7. `BootReceiver.kt` — restores alarms after reboot.
   8. `TodayWidgetProvider.kt` — Today widget filtering hidden lists.
   9. `FocusWidgetProvider.kt` — Pomodoro widget (native `<Chronometer>`).
@@ -332,9 +332,9 @@ Source: `crates/ticklite-cli/src/main.rs`. Defaults to the local `ticklite.db` w
 ---
 
 ## 12. Diagnostics & Known Limitations
-- **Diagnostic logs (`src-tauri/src/diag.rs`):** `ticklite-diag.jsonl` and `ticklite-errors.jsonl` (exposed via `get_diag_log`, `get_diag_errors`, `get_diag_log_path`, `clear_diag_log`).
+- **Diagnostics & updates (`src-tauri/src/diag.rs`, `src-tauri/src/updater.rs`):** `ticklite-diag.jsonl` and `ticklite-errors.jsonl` (exposed via `get_diag_log`, `get_diag_errors`, `get_diag_log_path`, `clear_diag_log`), plus in-app GitHub Releases auto-updater (`check_app_update`, `download_and_install_update` with `SHA256SUMS.txt` verification) and isolated Demo Mode (`get_demo_mode_status`, `toggle_demo_mode`, `reset_demo_mode`).
 - **Known limitations:**
-  - `BackgroundReminderWorker.kt` does not perform HTTP pulls from the VPS during Doze (Choice 2A); cloud sync runs in the Rust engine when the app opens.
+  - `BackgroundReminderWorker.kt` performs only a lightweight bounded reminder pull (`limit=50`) without advancing `sync_last_seq` during Doze; full HLC sync runs in the Rust engine when the app opens.
   - System media controls (`media_control.rs`) and floating `WindowDock` are Windows Desktop only.
   - Completing recurring tasks from a native Android notification queues into `native_pending_actions` and recalculates `repeat_rrule` on the next `drain_native_pending_actions` call in Rust.
   - CLI subcommands `export-snapshot-gz`, `import-snapshot-gz`, and `import-focus-json` work in `main.rs` but are not yet listed in `print_help()`.

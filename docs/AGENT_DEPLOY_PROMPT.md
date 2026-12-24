@@ -65,7 +65,7 @@ Connect via SSH and run read-only diagnostics only:
 1. Clone if missing: `git clone https://github.com/0xAgentive/TickLite.git <REPO_DIR>`.
 2. Build UI: `npm --prefix <REPO_DIR>/ui ci && npm --prefix <REPO_DIR>/ui run build`.
 3. Run core sanity tests: `cargo test --manifest-path <REPO_DIR>/Cargo.toml --workspace --no-fail-fast`.
-4. Build release binaries (or download verified `v0.2.1` assets from GitHub Releases):
+4. Build release binaries (or download verified `v0.4.0` assets from GitHub Releases):
    `cargo build --manifest-path <REPO_DIR>/Cargo.toml --release -p ticklite -p ticklite-cli`
 5. Verify `target/release/ticklite.exe` and `target/release/ticklite-cli.exe` size & SHA-256.
 6. Launch `ticklite.exe` visibly (NOT headless) and confirm after 3–4 s that the process stays alive and `%LOCALAPPDATA%\app.ticklite.client\logs\ticklite-errors.jsonl` has no new errors.
@@ -73,7 +73,7 @@ Connect via SSH and run read-only diagnostics only:
 ---
 
 ## PHASE 2 — Android APK (`DEPLOY_ANDROID=true`)
-1. Verify `ui/dist` is built and Rust target `aarch64-linux-android` is installed (or download signed `TickLite-0.2.1-android-arm64.apk` from Releases and verify `SHA256SUMS.txt`).
+1. Verify `ui/dist` is built and Rust target `aarch64-linux-android` is installed (or download signed `TickLite-0.4.0-android-arm64.apk` from Releases and verify `SHA256SUMS.txt`).
 2. Build from source: `npx --prefix ui tauri android build --apk --target aarch64` (on Windows, if Gradle wrapper fails after generating a fresh `libticklite_lib.so`, run `gradlew.bat :app:assembleArm64Release -x :app:rustBuildArm64Release`).
 3. If the APK is unsigned (`*-unsigned.apk`), create a keystore outside the repo (e.g. `~/.ticklite-android/ticklite-release.jks`), run `zipalign -p -f 4` and `apksigner sign` (v2 + v3), then `apksigner verify --verbose`.
 4. If a device appears in `adb devices -l`:
@@ -86,7 +86,7 @@ Connect via SSH and run read-only diagnostics only:
 ---
 
 ## PHASE 3 — Safe VPS Sync Server Deployment (`DEPLOY_VPS=true`)
-1. Obtain `ticklite-sync-server` (from Releases `TickLite-0.2.1-linux-x86_64-vps-sync.tar.gz`, cross-compiled static `musl`, or built on VPS in `/tmp/ticklite-build` then deleted).
+1. Obtain `ticklite-sync-server` (from Releases `TickLite-0.4.0-linux-x86_64-vps-sync.tar.gz`, cross-compiled static `musl`, or built on VPS in `/tmp/ticklite-build` then deleted).
 2. Create isolated system user `ticklite` (`--shell /usr/sbin/nologin`) and directories `/opt/ticklite/bin`, `/var/lib/ticklite/tenants`, `/etc/ticklite` (`0750`).
 3. Install binary atomically (`.new` → `chmod 0755` → `mv`).
 4. Write `/etc/ticklite/sync.env` (preserving any existing `TICKLITE_TOKEN_SHA256`!) with loopback bind `127.0.0.1:<PORT>`, `TICKLITE_MAX_TENANTS=<N>`, `TICKLITE_MAX_OPEN_DBS=2`, `TICKLITE_BLOB_QUOTA_MB=500`, `TICKLITE_GLOBAL_BLOB_QUOTA_MB=1000`.

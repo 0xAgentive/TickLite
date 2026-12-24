@@ -2,8 +2,8 @@
 
 # TickLite — Полный технический паспорт системы
 
-> **Статус документа:** актуально по состоянию кода на релиз `v0.2.1` (2026-12-21).  
-> **Версия workspace / Tauri:** `0.2.1` (`app.ticklite.client`).  
+> **Статус документа:** актуально по состоянию кода на релиз `v0.4.0` (2026-12-24).  
+> **Версия workspace / Tauri:** `0.4.0` (`app.ticklite.client`).  
 > **См. также:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
         CORE_A["ticklite-core (libticklite_lib.so)"]
         DB_A[("SQLite WAL\n+ native_pending_actions")]
         KT["Kotlin layer (14 классов)\nAlarms / Widgets / QuickBall / Shortcuts"]
-        WK["BackgroundReminderWorker\n(строго локальный, Choice 2A)"]
+        WK["BackgroundReminderWorker\n(ограниченный delta pull напоминаний)"]
         UI_A <--> CORE_A
         CORE_A <--> DB_A
         KT <--> DB_A
@@ -310,7 +310,7 @@ flowchart LR
   3. `ReminderScheduler.kt` — планирование `AlarmManager`, локальные каналы уведомлений, RU/EN-строки.
   4. `ReminderAlarmReceiver.kt` — приём точных будильников напоминаний.
   5. `ReminderActionReceiver.kt` — действия из шторки уведомлений (`goAsync()` + транзакционная запись в `native_pending_actions`).
-  6. `BackgroundReminderWorker.kt` — **Choice 2A (строго локальный):** фоновая проверка локальных напоминаний и обновление виджетов при Doze **без HTTP pull с VPS**; облачная синхронизация выполняется основным движком Rust при открытии приложения.
+  6. `BackgroundReminderWorker.kt` — лёгкий ограниченный delta pull (`limit=50`) без сдвига `sync_last_seq`, проверка локальных напоминаний и обновление виджетов при Doze; полная HLC-синхронизация выполняется основным движком Rust при открытии приложения.
   7. `BootReceiver.kt` — восстановление напоминаний после перезагрузки устройства.
   8. `TodayWidgetProvider.kt` — виджет задач «Сегодня» с фильтрацией скрытых списков.
   9. `FocusWidgetProvider.kt` — виджет Помодоро (нативный `<Chronometer>`).
@@ -336,9 +336,9 @@ flowchart LR
 
 ## 12. Диагностика и известные ограничения
 
-- **Журналы диагностики (`src-tauri/src/diag.rs`):** `ticklite-diag.jsonl` и `ticklite-errors.jsonl` (в директории логов приложения + зеркало, доступны через IPC `get_diag_log`, `get_diag_errors`, `get_diag_log_path`, `clear_diag_log`).
+- **Диагностика и обновления (`src-tauri/src/diag.rs`, `src-tauri/src/updater.rs`):** `ticklite-diag.jsonl` и `ticklite-errors.jsonl` (в директории логов приложения + зеркало, доступны через IPC `get_diag_log`, `get_diag_errors`, `get_diag_log_path`, `clear_diag_log`), плюс встроенное обновление через GitHub Releases (`check_app_update`, `download_and_install_update` с проверкой `SHA256SUMS.txt`) и изолированный демо-режим (`get_demo_mode_status`, `toggle_demo_mode`, `reset_demo_mode`).
 - **Известные ограничения (честный статус):**
-  - Фоновый Android `BackgroundReminderWorker.kt` не выполняет HTTP pull с VPS в спящем режиме (Choice 2A) — синхронизация с облаком происходит при активном приложении (Rust runtime).
+  - Фоновый Android `BackgroundReminderWorker.kt` выполняет только лёгкий ограниченный pull напоминаний (`limit=50`) без сдвига `sync_last_seq` в спящем режиме; полная HLC-синхронизация с облаком происходит при активном приложении (Rust runtime).
   - Системное управление медиа (`media_control.rs`) и плавающий док окон (`WindowDock`) доступны только на Windows Desktop.
   - Завершение повторяющихся задач из нативного Android-уведомления ставится в `native_pending_actions` и пересчитывает `repeat_rrule` при следующем вызове `drain_native_pending_actions` в Rust.
   - Подкоманды CLI `export-snapshot-gz`, `import-snapshot-gz`, `import-focus-json` работают в `main.rs`, но не перечислены в `print_help()`.
