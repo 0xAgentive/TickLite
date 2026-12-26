@@ -184,7 +184,6 @@ pub async fn check_app_update() -> Result<AppUpdateInfoDto, String> {
 
 fn backup_database_before_update(db_arc: &Arc<Mutex<Database>>, version: &str) -> Result<PathBuf, String> {
     let db = db_arc.lock().map_err(|e| e.to_string())?;
-    let _ = db.checkpoint_wal();
     let src = db.db_path().to_path_buf();
     if !src.is_file() {
         return Ok(src);
@@ -195,8 +194,8 @@ fn backup_database_before_update(db_arc: &Arc<Mutex<Database>>, version: &str) -
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let backup_path = parent.join(format!("ticklite.db.pre-update-{safe_ver}.bak"));
-    std::fs::copy(&src, &backup_path)
-        .map_err(|e| format!("Не удалось создать бэкап БД перед обновлением: {e}"))?;
+    db.backup_to_file(&backup_path)
+        .map_err(|e| format!("Не удалось создать резервную копию БД перед обновлением: {e}"))?;
 
     // Prune older pre-update backups keeping only the latest 2
     let mut backups: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(parent)
@@ -254,7 +253,11 @@ pub async fn download_and_prepare_update(
         "update:progress",
         serde_json::json!({ "stage": "backup", "percent": 0, "downloaded": 0, "total": info.asset_size_bytes }),
     );
-    let backup_path = backup_database_before_update(db_arc, &info.current_version)?;
+    let db_arc_bak = Arc::clone(db_arc);
+    let cur_ver = info.current_version.clone();
+    let backup_path = tokio::task::spawn_blocking(move || backup_database_before_update(&db_arc_bak, &cur_ver))
+        .await
+        .map_err(|e| e.to_string())??;
     diag::log_event(
         "info",
         "updater",

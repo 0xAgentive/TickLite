@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -48,9 +48,9 @@ impl Database {
         let tx = self.conn.transaction()?;
         {
             let mut stmt_list = tx.prepare_cached(
-                "INSERT INTO lists(uid, source, source_id, name, kind, color, view_mode, archived, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, kind=excluded.kind, color=excluded.color, view_mode=excluded.view_mode, archived=excluded.archived, sort_order=excluded.sort_order",
+                "INSERT INTO lists(uid, source, source_id, name, kind, color, view_mode, archived, sort_order, icon, folder_name, smart_list_visibility, ai_protected)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, kind=excluded.kind, color=excluded.color, view_mode=excluded.view_mode, archived=excluded.archived, sort_order=excluded.sort_order, icon=excluded.icon, folder_name=excluded.folder_name, smart_list_visibility=excluded.smart_list_visibility, ai_protected=excluded.ai_protected",
             )?;
             let mut stmt_section = tx.prepare_cached(
                 "INSERT INTO sections(uid, list_uid, name, sort_order)
@@ -58,9 +58,9 @@ impl Database {
                  ON CONFLICT(uid) DO UPDATE SET list_uid=excluded.list_uid, name=excluded.name, sort_order=excluded.sort_order",
             )?;
             let mut stmt_tag = tx.prepare_cached(
-                "INSERT INTO tags(uid, name, label, parent_uid, color, sort_order, pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, label=excluded.label, parent_uid=excluded.parent_uid, color=excluded.color, sort_order=excluded.sort_order, pinned=CASE WHEN excluded.pinned=1 THEN 1 ELSE tags.pinned END",
+                "INSERT INTO tags(uid, name, label, parent_uid, color, sort_order, pinned, ai_protected)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, label=excluded.label, parent_uid=excluded.parent_uid, color=excluded.color, sort_order=excluded.sort_order, pinned=CASE WHEN excluded.pinned=1 THEN 1 ELSE tags.pinned END, ai_protected=excluded.ai_protected",
             )?;
             let mut stmt_item = tx.prepare_cached(
                 "INSERT INTO items(
@@ -68,13 +68,13 @@ impl Database {
                     list_uid, list_name, section_uid, section_name, parent_uid, children_uids_json,
                     priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone,
                     repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
-                    created_at, updated_at, completed_at, deleted_at, vault_rel_path
+                    created_at, updated_at, completed_at, deleted_at, vault_rel_path, ai_protected
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                     ?25, ?26, ?27, ?28, ?29,
-                    ?30, ?31, ?32, ?33, ?34
+                    ?30, ?31, ?32, ?33, ?34, ?35
                  )
                  ON CONFLICT(uid) DO UPDATE SET
                     status=excluded.status, title=excluded.title, desc_text=excluded.desc_text,
@@ -90,7 +90,7 @@ impl Database {
                     focus_sessions=excluded.focus_sessions, sort_order=excluded.sort_order,
                     created_at=excluded.created_at, updated_at=excluded.updated_at,
                     completed_at=excluded.completed_at, deleted_at=excluded.deleted_at,
-                    vault_rel_path=excluded.vault_rel_path",
+                    vault_rel_path=excluded.vault_rel_path, ai_protected=excluded.ai_protected",
             )?;
             let mut stmt_del_chk = tx.prepare_cached("DELETE FROM checklist_items WHERE item_uid = ?1")?;
             let mut stmt_chk = tx.prepare_cached(
@@ -108,9 +108,9 @@ impl Database {
                  ON CONFLICT(uid) DO UPDATE SET raw_name=excluded.raw_name, name=excluded.name, sort_order=excluded.sort_order",
             )?;
             let mut stmt_habit = tx.prepare_cached(
-                "INSERT INTO habits(uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, total_checkins=excluded.total_checkins, status=excluded.status",
+                "INSERT INTO habits(uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at, icon, color, start_date, target_days, auto_journal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, section_uid=excluded.section_uid, goal=excluded.goal, step=excluded.step, unit=excluded.unit, repeat_rrule=excluded.repeat_rrule, reminders_json=excluded.reminders_json, total_checkins=excluded.total_checkins, status=excluded.status, encouragement=excluded.encouragement, archived_at=excluded.archived_at, icon=excluded.icon, color=excluded.color, start_date=excluded.start_date, target_days=excluded.target_days, auto_journal=excluded.auto_journal",
             )?;
             let mut stmt_hchk = tx.prepare_cached(
                 "INSERT INTO habit_checkins(uid, habit_uid, stamp, value, goal, status, checkin_at, op_at)
@@ -140,7 +140,11 @@ impl Database {
                             l.color,
                             l.view_mode,
                             if l.archived { 1 } else { 0 },
-                            l.sort_order
+                            l.sort_order,
+                            l.icon,
+                            l.folder_name,
+                            l.smart_list_visibility,
+                            if l.ai_protected { 1 } else { 0 }
                         ])?;
                     }
                     PortableEntity::Section(s) => {
@@ -156,7 +160,8 @@ impl Database {
                             t.parent_uid,
                             t.color,
                             t.sort_order,
-                            if t.pinned { 1 } else { 0 }
+                            if t.pinned { 1 } else { 0 },
+                            if t.ai_protected { 1 } else { 0 }
                         ])?;
                     }
                     PortableEntity::Item(it) => {
@@ -206,7 +211,8 @@ impl Database {
                             it.updated_at,
                             it.completed_at,
                             it.deleted_at,
-                            it.vault_rel_path
+                            it.vault_rel_path,
+                            if it.ai_protected { 1 } else { 0 }
                         ])?;
 
                         stmt_del_chk.execute([&it.uid])?;
@@ -263,7 +269,12 @@ impl Database {
                             h.status,
                             h.encouragement,
                             h.created_at,
-                            h.archived_at
+                            h.archived_at,
+                            h.icon,
+                            h.color,
+                            h.start_date,
+                            h.target_days,
+                            if h.auto_journal { 1 } else { 0 }
                         ])?;
                     }
                     PortableEntity::HabitCheckin(hc) => {
@@ -588,6 +599,485 @@ impl Database {
 
         writer.flush()?;
         Ok(count)
+    }
+
+    /// Exports a full, self-contained TickLite backup archive (`.tlbackup`):
+    /// gzipped binary container with magic `TLBK0001` + SHA-256 manifest + consistent SQLite DB (`VACUUM INTO`)
+    /// + all local attachment blobs (and referenced `vault_attachments_root` files) (BL-163).
+    pub fn export_full_backup_archive(
+        &self,
+        attachments_dir: &Path,
+        out_path: &Path,
+    ) -> Result<FullBackupSummaryDto> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Read;
+
+        #[derive(Serialize, Deserialize)]
+        struct BackupBlobEntry {
+            rel_path: String,
+            sha256: String,
+            size_bytes: u64,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct BackupManifest {
+            format: String,
+            created_at: String,
+            db_sha256: String,
+            db_size_bytes: u64,
+            blobs: Vec<BackupBlobEntry>,
+        }
+
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let stage_dir = std::env::temp_dir().join(format!("ticklite-bak-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&stage_dir)?;
+        let temp_db = stage_dir.join("ticklite.db");
+        let backup_res = (|| -> Result<FullBackupSummaryDto> {
+            self.backup_to_file(&temp_db)?;
+            let db_meta = std::fs::metadata(&temp_db)?;
+            let db_size_bytes = db_meta.len();
+            let db_sha256 = {
+                let mut f = File::open(&temp_db)?;
+                let mut h = Sha256::new();
+                let mut buf = [0u8; 65536];
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                }
+                hex::encode(h.finalize())
+            };
+
+            let mut blobs: Vec<(BackupBlobEntry, PathBuf)> = Vec::new();
+            let mut seen_rel: HashSet<String> = HashSet::new();
+            if attachments_dir.is_dir() {
+                for entry in std::fs::read_dir(attachments_dir)? {
+                    let entry = entry?;
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname == "." || fname == ".." {
+                        continue;
+                    }
+                    let rel = fname.to_string();
+                    if !seen_rel.insert(rel.clone()) {
+                        continue;
+                    }
+                    let size_bytes = std::fs::metadata(&p)?.len();
+                    let sha256 = {
+                        let mut f = File::open(&p)?;
+                        let mut h = Sha256::new();
+                        let mut buf = [0u8; 65536];
+                        loop {
+                            let n = f.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            h.update(&buf[..n]);
+                        }
+                        hex::encode(h.finalize())
+                    };
+                    blobs.push((
+                        BackupBlobEntry {
+                            rel_path: rel,
+                            sha256,
+                            size_bytes,
+                        },
+                        p,
+                    ));
+                }
+            }
+            // Also bundle any referenced attachments living in vault_attachments_root (if configured)
+            if let Ok(Some(vault_root_str)) = self.get_setting("vault_attachments_root") {
+                let vault_root = PathBuf::from(vault_root_str.trim());
+                if vault_root.is_dir() {
+                    if let Ok(canon_root) = std::fs::canonicalize(&vault_root) {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT DISTINCT vault_rel_path FROM attachments WHERE vault_rel_path IS NOT NULL AND vault_rel_path != ''",
+                        )?;
+                        let rel_paths: Vec<String> = stmt
+                            .query_map([], |r| r.get(0))?
+                            .filter_map(|r| r.ok())
+                            .collect();
+                        for raw_rel in rel_paths {
+                            let candidate = vault_root.join(&raw_rel);
+                            if !candidate.is_file() {
+                                continue;
+                            }
+                            // Fail-closed canonicalization guard against symlink/traversal escape
+                            let Ok(cc) = std::fs::canonicalize(&candidate) else {
+                                continue;
+                            };
+                            if !cc.starts_with(&canon_root) {
+                                continue;
+                            }
+                            let Some(fname) = candidate.file_name().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname == "." || fname == ".." {
+                                continue;
+                            }
+                            let rel = fname.to_string();
+                            if !seen_rel.insert(rel.clone()) {
+                                continue;
+                            }
+                            let size_bytes = std::fs::metadata(&candidate)?.len();
+                            let sha256 = {
+                                let mut f = File::open(&candidate)?;
+                                let mut h = Sha256::new();
+                                let mut buf = [0u8; 65536];
+                                loop {
+                                    let n = f.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    h.update(&buf[..n]);
+                                }
+                                hex::encode(h.finalize())
+                            };
+                            blobs.push((
+                                BackupBlobEntry {
+                                    rel_path: rel,
+                                    sha256,
+                                    size_bytes,
+                                },
+                                candidate,
+                            ));
+                        }
+                    }
+                }
+            }
+            blobs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+            let total_blob_bytes: u64 = blobs.iter().map(|(e, _)| e.size_bytes).sum();
+            let created_at = Utc::now().to_rfc3339();
+            let manifest = BackupManifest {
+                format: "ticklite-full-backup-v1".into(),
+                created_at: created_at.clone(),
+                db_sha256,
+                db_size_bytes,
+                blobs: blobs
+                    .iter()
+                    .map(|(e, _)| BackupBlobEntry {
+                        rel_path: e.rel_path.clone(),
+                        sha256: e.sha256.clone(),
+                        size_bytes: e.size_bytes,
+                    })
+                    .collect(),
+            };
+            let manifest_bytes = serde_json::to_vec(&manifest)?;
+            let tmp_out = out_path.with_extension(format!("tlbackup.tmp.{}", Uuid::now_v7().simple()));
+            let write_res = (|| -> Result<()> {
+                let f = File::create(&tmp_out)?;
+                let mut enc = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::default());
+                enc.write_all(b"TLBK0001")?;
+                enc.write_all(&(manifest_bytes.len() as u32).to_le_bytes())?;
+                enc.write_all(&manifest_bytes)?;
+                enc.write_all(&db_size_bytes.to_le_bytes())?;
+                let mut db_f = File::open(&temp_db)?;
+                std::io::copy(&mut db_f, &mut enc)?;
+                for (entry, path) in &blobs {
+                    enc.write_all(&entry.size_bytes.to_le_bytes())?;
+                    let mut bf = File::open(path)?;
+                    let copied = std::io::copy(&mut bf, &mut enc)?;
+                    anyhow::ensure!(
+                        copied == entry.size_bytes,
+                        "blob size changed during backup: {}",
+                        entry.rel_path
+                    );
+                }
+                let mut inner = enc.finish()?;
+                inner.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_out);
+                return Err(e);
+            }
+            if out_path.exists() {
+                let bak = out_path.with_extension(format!("tlbackup.old.{}", Uuid::now_v7().simple()));
+                if std::fs::rename(out_path, &bak).is_ok() {
+                    if let Err(e) = std::fs::rename(&tmp_out, out_path) {
+                        let _ = std::fs::rename(&bak, out_path);
+                        let _ = std::fs::remove_file(&tmp_out);
+                        return Err(e.into());
+                    }
+                    let _ = std::fs::remove_file(&bak);
+                } else {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    anyhow::bail!("cannot replace existing backup file: {}", out_path.display());
+                }
+            } else if let Err(e) = std::fs::rename(&tmp_out, out_path) {
+                let _ = std::fs::remove_file(&tmp_out);
+                return Err(e.into());
+            }
+            let archive_bytes = std::fs::metadata(out_path)?.len();
+            Ok(FullBackupSummaryDto {
+                format: manifest.format,
+                db_size_bytes,
+                blob_count: blobs.len(),
+                total_blob_bytes,
+                archive_bytes,
+                created_at,
+            })
+        })();
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        backup_res
+    }
+
+    /// Restores a `.tlbackup` archive into `target_db_path` and `target_attachments_dir`.
+    /// Validates magic, path traversal, SHA-256 of DB & every blob, and `PRAGMA integrity_check == ok`
+    /// BEFORE touching the destination paths (BL-163).
+    pub fn restore_full_backup_archive(
+        archive_path: &Path,
+        target_db_path: &Path,
+        target_attachments_dir: &Path,
+    ) -> Result<FullBackupSummaryDto> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        #[derive(Deserialize)]
+        struct BackupBlobEntry {
+            rel_path: String,
+            sha256: String,
+            size_bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct BackupManifest {
+            format: String,
+            created_at: String,
+            db_sha256: String,
+            db_size_bytes: u64,
+            blobs: Vec<BackupBlobEntry>,
+        }
+
+        const MAX_DB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        const MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
+        const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        const MAX_BLOBS: usize = 50_000;
+
+        fn is_safe_blob_name(name: &str) -> bool {
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains(':')
+                || name.contains('\0')
+                || name.ends_with('.')
+                || name.ends_with(' ')
+            {
+                return false;
+            }
+            let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+            if matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL"
+                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            ) {
+                return false;
+            }
+            true
+        }
+
+        let archive_bytes = std::fs::metadata(archive_path)
+            .with_context(|| format!("opening backup {}", archive_path.display()))?
+            .len();
+        let stage_dir = std::env::temp_dir().join(format!("ticklite-restore-{}", Uuid::now_v7().simple()));
+        let stage_blobs = stage_dir.join("attachments");
+        std::fs::create_dir_all(&stage_blobs)?;
+
+        let res = (|| -> Result<FullBackupSummaryDto> {
+            let f = File::open(archive_path)?;
+            let mut dec = GzDecoder::new(BufReader::with_capacity(256 * 1024, f));
+            let mut magic = [0u8; 8];
+            dec.read_exact(&mut magic).context("invalid backup header")?;
+            anyhow::ensure!(&magic == b"TLBK0001", "unsupported backup archive magic");
+
+            let mut mlen_buf = [0u8; 4];
+            dec.read_exact(&mut mlen_buf)?;
+            let mlen = u32::from_le_bytes(mlen_buf) as usize;
+            anyhow::ensure!(mlen > 0 && mlen <= 32 * 1024 * 1024, "invalid manifest length");
+            let mut mbytes = vec![0u8; mlen];
+            dec.read_exact(&mut mbytes)?;
+            let manifest: BackupManifest = serde_json::from_slice(&mbytes).context("invalid backup manifest")?;
+            anyhow::ensure!(manifest.format == "ticklite-full-backup-v1", "unsupported backup format");
+            anyhow::ensure!(manifest.blobs.len() <= MAX_BLOBS, "too many blobs in backup");
+            anyhow::ensure!(manifest.db_size_bytes <= MAX_DB_BYTES, "backup DB exceeds maximum allowed size");
+
+            let mut dlen_buf = [0u8; 8];
+            dec.read_exact(&mut dlen_buf)?;
+            let dlen = u64::from_le_bytes(dlen_buf);
+            anyhow::ensure!(dlen == manifest.db_size_bytes && dlen <= MAX_DB_BYTES, "backup DB size mismatch");
+            let stage_db = stage_dir.join("ticklite.db");
+            {
+                let mut out_f = BufWriter::new(File::create(&stage_db)?);
+                let mut limited = (&mut dec).take(dlen);
+                let mut h = Sha256::new();
+                let mut buf = [0u8; 65536];
+                let mut total = 0u64;
+                loop {
+                    let n = limited.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    out_f.write_all(&buf[..n])?;
+                    total += n as u64;
+                }
+                out_f.flush()?;
+                anyhow::ensure!(total == dlen, "truncated DB payload in backup");
+                let actual_sha = hex::encode(h.finalize());
+                anyhow::ensure!(actual_sha.eq_ignore_ascii_case(&manifest.db_sha256), "DB SHA-256 mismatch");
+            }
+            let integrity: String = Connection::open_with_flags(&stage_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            anyhow::ensure!(integrity.eq_ignore_ascii_case("ok"), "backup DB integrity_check failed: {integrity}");
+
+            let mut total_blob_bytes = 0u64;
+            let mut total_uncompressed = dlen;
+            let mut seen_blob_names: HashSet<String> = HashSet::new();
+            for b in &manifest.blobs {
+                anyhow::ensure!(is_safe_blob_name(&b.rel_path), "unsafe blob filename in backup: {}", b.rel_path);
+                anyhow::ensure!(seen_blob_names.insert(b.rel_path.to_ascii_lowercase()), "duplicate blob filename in backup: {}", b.rel_path);
+                anyhow::ensure!(b.size_bytes <= MAX_BLOB_BYTES, "blob exceeds maximum size: {}", b.rel_path);
+                total_uncompressed = total_uncompressed
+                    .checked_add(b.size_bytes)
+                    .context("backup total size overflow")?;
+                anyhow::ensure!(total_uncompressed <= MAX_TOTAL_BYTES, "backup uncompressed size exceeds limit");
+                let mut blen_buf = [0u8; 8];
+                dec.read_exact(&mut blen_buf)?;
+                let blen = u64::from_le_bytes(blen_buf);
+                anyhow::ensure!(blen == b.size_bytes, "blob size mismatch: {}", b.rel_path);
+                let dst = stage_blobs.join(&b.rel_path);
+                let mut out_f = BufWriter::new(File::create(&dst)?);
+                let mut limited = (&mut dec).take(blen);
+                let mut h = Sha256::new();
+                let mut buf = [0u8; 65536];
+                let mut copied = 0u64;
+                loop {
+                    let n = limited.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    out_f.write_all(&buf[..n])?;
+                    copied += n as u64;
+                }
+                out_f.flush()?;
+                anyhow::ensure!(copied == blen, "truncated blob in backup: {}", b.rel_path);
+                let actual_sha = hex::encode(h.finalize());
+                anyhow::ensure!(actual_sha.eq_ignore_ascii_case(&b.sha256), "blob SHA-256 mismatch: {}", b.rel_path);
+                total_blob_bytes += copied;
+            }
+
+            // Re-point dead vault_attachments_root to restored attachments dir for cross-machine portability.
+            if let Ok(fix_conn) = Connection::open(&stage_db) {
+                let stored_root: Option<String> = fix_conn
+                    .query_row("SELECT value FROM app_settings WHERE key = 'vault_attachments_root'", [], |r| r.get(0))
+                    .optional()
+                    .unwrap_or(None);
+                let needs_repoint = stored_root
+                    .as_deref()
+                    .map(|p| !p.trim().is_empty() && !Path::new(p.trim()).is_dir())
+                    .unwrap_or(false);
+                if needs_repoint {
+                    let _ = fix_conn.execute(
+                        "INSERT INTO app_settings(key, value) VALUES ('vault_attachments_root', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [target_attachments_dir.to_string_lossy().as_ref()],
+                    );
+                }
+                if !seen_blob_names.is_empty() {
+                    if let Ok(mut stmt) = fix_conn.prepare("SELECT id, vault_rel_path FROM attachments WHERE vault_rel_path IS NOT NULL") {
+                        let rows: Vec<(String, String)> = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|r| r.ok())
+                            .collect();
+                        drop(stmt);
+                        for (aid, rel) in rows {
+                            if !rel.starts_with("attachments/") && !rel.starts_with("attachments\\") {
+                                if let Some(fname) = Path::new(&rel).file_name().and_then(|s| s.to_str()) {
+                                    if seen_blob_names.contains(&fname.to_ascii_lowercase()) {
+                                        let _ = fix_conn.execute(
+                                            "UPDATE attachments SET vault_rel_path = ?2 WHERE id = ?1",
+                                            params![aid, format!("attachments/{fname}")],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // All checks passed — perform rollback-safe DB swap BEFORE removing live WAL/SHM.
+            if let Some(parent) = target_db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let tmp_dest = target_db_path.with_extension(format!("db.restore.{}", Uuid::now_v7().simple()));
+            let rollback_db = target_db_path.with_extension(format!("db.pre-restore.{}", Uuid::now_v7().simple()));
+            std::fs::copy(&stage_db, &tmp_dest)?;
+
+            let moved_old = if target_db_path.exists() {
+                if let Err(e) = std::fs::rename(target_db_path, &rollback_db) {
+                    let _ = std::fs::remove_file(&tmp_dest);
+                    return Err(e).context("live DB is locked and cannot be replaced");
+                }
+                true
+            } else {
+                false
+            };
+            if let Err(e) = std::fs::rename(&tmp_dest, target_db_path) {
+                let _ = std::fs::remove_file(&tmp_dest);
+                if moved_old {
+                    let _ = std::fs::rename(&rollback_db, target_db_path);
+                }
+                return Err(e).context("failed to promote restored DB");
+            }
+            // DB swap succeeded — now remove stale WAL/SHM belonging to the previous DB & promote blobs.
+            let wal = PathBuf::from(format!("{}-wal", target_db_path.display()));
+            let shm = PathBuf::from(format!("{}-shm", target_db_path.display()));
+            if wal.exists() {
+                let _ = std::fs::remove_file(&wal);
+            }
+            if shm.exists() {
+                let _ = std::fs::remove_file(&shm);
+            }
+            std::fs::create_dir_all(target_attachments_dir)?;
+            for b in &manifest.blobs {
+                std::fs::copy(stage_blobs.join(&b.rel_path), target_attachments_dir.join(&b.rel_path))?;
+            }
+            if moved_old {
+                let _ = std::fs::remove_file(&rollback_db);
+            }
+
+            Ok(FullBackupSummaryDto {
+                format: manifest.format,
+                db_size_bytes: manifest.db_size_bytes,
+                blob_count: manifest.blobs.len(),
+                total_blob_bytes,
+                archive_bytes,
+                created_at: manifest.created_at,
+            })
+        })();
+
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        res
     }
 
     /// Exports active items as atomic Markdown files with YAML Frontmatter `schema_version: 2`

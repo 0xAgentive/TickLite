@@ -4,6 +4,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use ticklite_sync_proto::OpKind;
 use uuid::Uuid;
 
 use crate::db::{parse_rfc3339_ms, Database, HabitViewDto, UpsertItemInput};
@@ -2217,6 +2218,7 @@ pub fn rollback_agent_run(db: &mut Database, run_id: &str) -> Result<AiApplyResu
     match outcome {
         Ok(res) => {
             db.conn.execute_batch("RELEASE SAVEPOINT ai_rollback_run;")?;
+            db.persist_hlc()?;
             Ok(res)
         }
         Err(err) => {
@@ -2233,6 +2235,7 @@ fn rollback_agent_run_inner(
     run_id: &str,
     snap: &RunRollbackSnapshot,
 ) -> Result<AiApplyResultDto> {
+    let now = Utc::now().to_rfc3339();
     let mut restored_uids = Vec::new();
     for entry in snap.items.iter().rev() {
         if !entry.existed {
@@ -2241,7 +2244,25 @@ fn rollback_agent_run_inner(
             db.conn
                 .execute("DELETE FROM item_tags WHERE item_uid = ?1", [&entry.uid])?;
             db.conn
+                .execute("DELETE FROM attachments WHERE item_uid = ?1", [&entry.uid])?;
+            db.conn
+                .execute("DELETE FROM reminder_queue WHERE item_uid = ?1", [&entry.uid])?;
+            db.conn
                 .execute("DELETE FROM items WHERE uid = ?1", [&entry.uid])?;
+            let op_hlc = db.next_hlc();
+            Database::append_op_tx(
+                &db.conn,
+                &op_hlc,
+                "item",
+                &entry.uid,
+                OpKind::Delete,
+                &serde_json::json!({
+                    "status": "trashed",
+                    "deleted_at": now,
+                    "updated_at": now,
+                    "hard_delete": true,
+                }),
+            )?;
             restored_uids.push(entry.uid.clone());
         } else if let Some(detail) = &entry.detail {
             db.upsert_item(UpsertItemInput {
@@ -2264,9 +2285,25 @@ fn rollback_agent_run_inner(
                 reminders: Some(detail.reminders.clone()),
             })?;
             if detail.status != "open" {
+                let del_at = if detail.status == "trashed" { Some(now.clone()) } else { None };
                 db.conn.execute(
-                    "UPDATE items SET status = ?2, completed_at = ?3 WHERE uid = ?1",
-                    params![detail.uid, detail.status, detail.completed_at],
+                    "UPDATE items SET status = ?2, completed_at = ?3, deleted_at = ?4 WHERE uid = ?1",
+                    params![detail.uid, detail.status, detail.completed_at, del_at],
+                )?;
+                let st_kind = if detail.status == "trashed" { OpKind::Delete } else { OpKind::Patch };
+                let op_hlc = db.next_hlc();
+                Database::append_op_tx(
+                    &db.conn,
+                    &op_hlc,
+                    "item",
+                    &detail.uid,
+                    st_kind,
+                    &serde_json::json!({
+                        "status": detail.status,
+                        "completed_at": detail.completed_at,
+                        "deleted_at": del_at,
+                        "updated_at": now,
+                    }),
                 )?;
             } else {
                 db.set_item_status(&detail.uid, "open")?;
@@ -2299,18 +2336,100 @@ fn rollback_agent_run_inner(
                 h.icon, h.color, h.start_date, h.target_days, if h.auto_journal { 1 } else { 0 }
             ],
         )?;
+        let habit_meta: Option<(Option<String>, f64, Option<String>)> = db
+            .conn
+            .query_row(
+                "SELECT habit_type, COALESCE(step, 1.0), created_at FROM habits WHERE uid = ?1",
+                [&h.uid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (habit_type, step, created_at) = habit_meta.unwrap_or((None, 1.0, None));
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "habit",
+            &h.uid,
+            OpKind::Upsert,
+            &serde_json::json!({
+                "uid": h.uid,
+                "name": h.name,
+                "section_uid": h.section_uid,
+                "habit_type": habit_type,
+                "goal": h.goal,
+                "step": step,
+                "unit": h.unit,
+                "repeat_rrule": h.repeat_rrule,
+                "reminders": h.reminders,
+                "status": h.status,
+                "archived_at": hsnap.archived_at,
+                "encouragement": h.encouragement,
+                "created_at": created_at,
+                "icon": h.icon,
+                "color": h.color,
+                "start_date": h.start_date,
+                "target_days": h.target_days,
+                "auto_journal": h.auto_journal,
+            }),
+        )?;
         restored_uids.push(h.uid.clone());
     }
     for csnap in &snap.prev_habit_checkins {
+        let existing_uids: Vec<String> = {
+            let mut stmt = db.conn.prepare(
+                "SELECT uid FROM habit_checkins WHERE habit_uid = ?1 AND stamp = ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![csnap.habit_uid, csnap.stamp], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
         db.conn.execute(
             "DELETE FROM habit_checkins WHERE habit_uid = ?1 AND stamp = ?2",
             params![csnap.habit_uid, csnap.stamp],
         )?;
+        let restored_uid = csnap.prev_row.as_ref().map(|(u, ..)| u.as_str());
+        for del_uid in existing_uids {
+            if Some(del_uid.as_str()) != restored_uid {
+                let op_hlc = db.next_hlc();
+                Database::append_op_tx(
+                    &db.conn,
+                    &op_hlc,
+                    "habit_checkin",
+                    &del_uid,
+                    OpKind::Delete,
+                    &serde_json::json!({
+                        "uid": del_uid,
+                        "habit_uid": csnap.habit_uid,
+                        "stamp": csnap.stamp,
+                    }),
+                )?;
+            }
+        }
         if let Some((chk_uid, val, goal, status, checkin_at, op_at)) = &csnap.prev_row {
             db.conn.execute(
                 "INSERT OR REPLACE INTO habit_checkins(uid, habit_uid, stamp, value, goal, status, checkin_at, op_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![chk_uid, csnap.habit_uid, csnap.stamp, val, goal, status, checkin_at, op_at],
+            )?;
+            let op_hlc = db.next_hlc();
+            Database::append_op_tx(
+                &db.conn,
+                &op_hlc,
+                "habit_checkin",
+                chk_uid,
+                OpKind::Upsert,
+                &serde_json::json!({
+                    "uid": chk_uid,
+                    "habit_uid": csnap.habit_uid,
+                    "stamp": csnap.stamp,
+                    "value": val,
+                    "goal": goal,
+                    "status": status,
+                    "checkin_at": checkin_at,
+                    "op_at": op_at,
+                }),
             )?;
         }
         db.conn.execute(
@@ -2325,7 +2444,17 @@ fn rollback_agent_run_inner(
     }
     for huid in &snap.created_habit_uids {
         db.conn.execute("DELETE FROM habit_checkins WHERE habit_uid = ?1", [huid])?;
+        db.conn.execute("DELETE FROM habit_journal WHERE habit_uid = ?1", [huid])?;
         db.conn.execute("DELETE FROM habits WHERE uid = ?1", [huid])?;
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "habit",
+            huid,
+            OpKind::Delete,
+            &serde_json::json!({ "uid": huid }),
+        )?;
         restored_uids.push(huid.clone());
     }
     for (tag_uid, prev_pin) in &snap.toggled_tag_pins {
@@ -2333,25 +2462,100 @@ fn rollback_agent_run_inner(
             "UPDATE tags SET pinned = ?2 WHERE uid = ?1",
             params![tag_uid, if *prev_pin { 1 } else { 0 }],
         )?;
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "tag",
+            tag_uid,
+            OpKind::Patch,
+            &serde_json::json!({ "pinned": *prev_pin }),
+        )?;
         restored_uids.push(tag_uid.clone());
     }
     for tuid in &snap.created_tag_uids {
         db.conn.execute("DELETE FROM item_tags WHERE tag_uid = ?1", [tuid])?;
         db.conn.execute("DELETE FROM tags WHERE uid = ?1", [tuid])?;
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "tag",
+            tuid,
+            OpKind::Delete,
+            &serde_json::json!({ "uid": tuid }),
+        )?;
         restored_uids.push(tuid.clone());
     }
     for suid in &snap.created_section_uids {
+        let affected_items: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT uid FROM items WHERE section_uid = ?1")?;
+            let rows = stmt
+                .query_map([suid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
         db.conn.execute("UPDATE items SET section_uid = NULL WHERE section_uid = ?1", [suid])?;
+        for i_uid in affected_items {
+            let op_hlc = db.next_hlc();
+            Database::append_op_tx(
+                &db.conn,
+                &op_hlc,
+                "item",
+                &i_uid,
+                OpKind::Patch,
+                &serde_json::json!({ "section_uid": serde_json::Value::Null, "updated_at": now }),
+            )?;
+        }
         db.conn.execute("DELETE FROM sections WHERE uid = ?1", [suid])?;
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "section",
+            suid,
+            OpKind::Delete,
+            &serde_json::json!({ "uid": suid }),
+        )?;
         restored_uids.push(suid.clone());
     }
     for luid in &snap.created_list_uids {
+        let sec_uids: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT uid FROM sections WHERE list_uid = ?1")?;
+            let rows = stmt
+                .query_map([luid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
         db.conn.execute("DELETE FROM sections WHERE list_uid = ?1", [luid])?;
+        for suid in sec_uids {
+            let op_hlc = db.next_hlc();
+            Database::append_op_tx(
+                &db.conn,
+                &op_hlc,
+                "section",
+                &suid,
+                OpKind::Delete,
+                &serde_json::json!({ "uid": suid }),
+            )?;
+        }
         db.conn.execute("DELETE FROM lists WHERE uid = ?1", [luid])?;
+        let op_hlc = db.next_hlc();
+        Database::append_op_tx(
+            &db.conn,
+            &op_hlc,
+            "list",
+            luid,
+            OpKind::Delete,
+            &serde_json::json!({ "uid": luid }),
+        )?;
         restored_uids.push(luid.clone());
     }
 
-    let now = Utc::now().to_rfc3339();
     db.conn.execute(
         "UPDATE agent_runs SET status = 'rolled_back', rolled_back_at = ?2, updated_at = ?2 WHERE id = ?1",
         params![run_id, now],

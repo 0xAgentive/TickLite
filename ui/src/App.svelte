@@ -1069,6 +1069,25 @@
   </button>
 {/if}
 
+{#if store.failedDetachedSaves.length > 0 && !isSecondaryRoute && (store.detailDismissed || !store.selectedDetail || (isCompactLayout && !store.mobileDetailOpen))}
+  {@const fds = store.failedDetachedSaves[0]}
+  <div class="update-banner hairline-panel" style="border-color: rgba(255, 77, 109, 0.5);" role="alert">
+    <div class="ub-text">
+      <strong>{isEn() ? `Unsaved draft: ${fds.title}` : `Не сохранён черновик: ${fds.title}`}</strong>
+      <span class="ub-sub">{fds.error}</span>
+    </div>
+    <div class="ub-actions">
+      <button type="button" class="ub-btn primary" onclick={() => void store.retryFailedDetachedSave(fds.uid)}>
+        {isEn() ? "Retry" : "Повторить"}
+      </button>
+      <button type="button" class="ub-btn ghost" onclick={() => void store.reopenFailedDetachedSave(fds.uid)}>
+        {isEn() ? "Open" : "Открыть"}
+      </button>
+      <button type="button" class="ub-btn ghost" onclick={() => store.removeFailedDetachedSave(fds.uid)} aria-label="Dismiss">×</button>
+    </div>
+  </div>
+{/if}
+
 {#if store.appUpdateInfo?.update_available && store.appUpdateDismissedVer !== store.appUpdateInfo.latest_version && !isSecondaryRoute}
   {@const upd = store.appUpdateInfo}
   <div class="update-banner hairline-panel" role="status">

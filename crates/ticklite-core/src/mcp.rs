@@ -259,6 +259,7 @@ fn write_tool_schemas() -> Vec<Value> {
                     "title": { "type": "string" },
                     "content": { "type": "string" },
                     "list_uid": { "type": "string" },
+                    "start_at": { "type": ["string", "null"], "description": "Optional start ISO-8601 timestamp (preserves existing start_at when omitted)" },
                     "due_at": { "type": ["string", "null"] },
                     "all_day": { "type": "boolean" },
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high"] },
@@ -527,11 +528,55 @@ fn call_tool(
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or(existing.list_uid);
+                let due_at_present = args.get("due_at").is_some();
+                let start_at_present = args.get("start_at").is_some();
                 let due_at = match args.get("due_at") {
                     Some(Value::Null) => None,
+                    Some(Value::String(s)) if s.trim().is_empty() => None,
                     Some(Value::String(s)) => Some(s.clone()),
-                    _ => existing.due_at,
+                    _ => existing.due_at.clone(),
                 };
+                let mut start_at = if start_at_present {
+                    match args.get("start_at") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(s)) if s.trim().is_empty() => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        _ => existing.start_at.clone(),
+                    }
+                } else if due_at_present && due_at.is_none() {
+                    None
+                } else if due_at_present {
+                    let old_st_ms = existing.start_at.as_deref().and_then(parse_rfc3339_ms);
+                    let old_due_ms = existing.due_at.as_deref().and_then(parse_rfc3339_ms);
+                    let new_due_ms = due_at.as_deref().and_then(parse_rfc3339_ms);
+                    match (old_st_ms, old_due_ms, new_due_ms) {
+                        // Single-point task (start == due) or multi-day/long (>12h) block -> move start with due
+                        (Some(ost), Some(odue), Some(_)) if ost >= odue || (odue - ost) > 12 * 3_600_000 => {
+                            due_at.clone()
+                        }
+                        // Same-day timed block (0 < dur <= 12h) -> shift start preserving duration
+                        (Some(ost), Some(odue), Some(ndue)) if ost < odue => {
+                            let dur_ms = odue - ost;
+                            chrono::DateTime::from_timestamp_millis(ndue - dur_ms)
+                                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                                .or_else(|| due_at.clone())
+                        }
+                        // Inverted or unparseable -> align start to due
+                        (Some(ost), None, Some(ndue)) if ost > ndue => due_at.clone(),
+                        _ => existing.start_at.clone(),
+                    }
+                } else {
+                    existing.start_at.clone()
+                };
+                // Never leave inverted explicit start_at > due_at
+                if let (Some(st_ms), Some(due_ms)) = (
+                    start_at.as_deref().and_then(parse_rfc3339_ms),
+                    due_at.as_deref().and_then(parse_rfc3339_ms),
+                ) {
+                    if st_ms > due_ms {
+                        start_at = due_at.clone();
+                    }
+                }
                 let all_day = args.get("all_day").and_then(|v| v.as_bool()).unwrap_or(existing.all_day);
                 let priority = args
                     .get("priority")
@@ -558,7 +603,7 @@ fn call_tool(
                     priority: Some(priority),
                     pinned: Some(existing.pinned),
                     tags: existing.tags,
-                    start_at: due_at.clone(),
+                    start_at,
                     due_at,
                     all_day: Some(all_day),
                     timezone: existing.timezone,
@@ -911,5 +956,79 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
         let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
+    }
+
+    #[test]
+    fn bl165_update_item_preserves_start_at_time_block() {
+        let mut db = Database::open_in_memory("bl165-mcp").unwrap();
+        db.ensure_default_inbox().unwrap();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("tb-1".into()),
+            kind: Some("task".into()),
+            title: "Time-blocked task".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("medium".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: Some("2026-12-20T09:00:00Z".into()),
+            due_at: Some("2026-12-20T11:00:00Z".into()),
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: None,
+            reminders: None,
+        })
+        .unwrap();
+
+        // 1) Updating only title preserves start_at..due_at
+        let r1 = handle_jsonrpc_message(&mut db, true, json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "update_item", "arguments": { "uid": "tb-1", "title": "Renamed" } }
+        }));
+        assert!(r1.response.unwrap().get("error").is_none());
+        let d1 = db.get_item_detail("tb-1").unwrap().unwrap();
+        assert_eq!(d1.title, "Renamed");
+        assert_eq!(d1.start_at.as_deref(), Some("2026-12-20T09:00:00Z"));
+        assert_eq!(d1.due_at.as_deref(), Some("2026-12-20T11:00:00Z"));
+
+        // 2) Moving due_at earlier on a 2h time block (09:00..11:00 -> due 08:00) shifts start_at to 06:00 preserving duration
+        let r2 = handle_jsonrpc_message(&mut db, true, json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "update_item", "arguments": { "uid": "tb-1", "due_at": "2026-12-20T08:00:00Z" } }
+        }));
+        assert!(r2.response.unwrap().get("error").is_none());
+        let d2 = db.get_item_detail("tb-1").unwrap().unwrap();
+        assert_eq!(d2.start_at.as_deref(), Some("2026-12-20T06:00:00Z"));
+        assert_eq!(d2.due_at.as_deref(), Some("2026-12-20T08:00:00Z"));
+
+        // 3) Explicit start_at update works
+        let r3 = handle_jsonrpc_message(&mut db, true, json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "update_item", "arguments": { "uid": "tb-1", "start_at": "2026-12-20T07:00:00Z" } }
+        }));
+        assert!(r3.response.unwrap().get("error").is_none());
+        let d3 = db.get_item_detail("tb-1").unwrap().unwrap();
+        assert_eq!(d3.start_at.as_deref(), Some("2026-12-20T07:00:00Z"));
+
+        // 4) Explicit due_at: null clears start_at as well
+        let r4 = handle_jsonrpc_message(&mut db, true, json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "update_item", "arguments": { "uid": "tb-1", "due_at": null } }
+        }));
+        assert!(r4.response.unwrap().get("error").is_none());
+        let d4 = db.get_item_detail("tb-1").unwrap().unwrap();
+        assert!(d4.due_at.is_none());
+        assert!(d4.start_at.is_none());
     }
 }

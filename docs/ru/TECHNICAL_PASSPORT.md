@@ -2,8 +2,8 @@
 
 # TickLite — Полный технический паспорт системы
 
-> **Статус документа:** актуально по состоянию кода на релиз `v0.6.0` (2026-12-24).  
-> **Версия workspace / Tauri:** `0.6.0` (`app.ticklite.client`).  
+> **Статус документа:** актуально по состоянию кода на релиз `v0.7.0` (2026-12-26).  
+> **Версия workspace / Tauri:** `0.7.0` (`app.ticklite.client`).  
 > **См. также:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---
@@ -327,6 +327,7 @@ flowchart LR
 ## 11. Интеграции, импорт и экспорт
 
 - **Миграция из TickTick:** прямой импорт десктопной SQLite-базы (`detect_ticktick_desktop_db`, `import_ticktick_desktop_db` — проекты, колонки, задачи, чек-листы, напоминания, вложения, привычки, Помодоро, фильтры, шаблоны, история поиска) + импорт CSV (`import_ticktick_csv`).
+- **Устойчивость синхронизации и бэкапов (`v0.7.0`):** пополевая LWW-конвергенция `sync_item_field_hlc` для частичных `Patch`-операций, защита границы снапшота заголовком `x-base-seq`, полный архив `.tlbackup` (`TLBK0001`) с вложениями и SQLite Online Backup API перед автообновлением.
 - **Portable Vault v2:** NDJSON (`import_portable_vault`, `export_portable_ndjson`), Markdown-дерево (`export_markdown_vault`), gzip-снимок (`export-snapshot-gz` / `import-snapshot-gz`).
 - **Obsidian:** ручной экспорт (`export_item_to_obsidian`) и фоновая двусторонняя автосинхронизация (`poll_obsidian_sync_tick`).
 - **Telegram:** уведомления через бот (`telegram.rs`, автообнаружение локального конфига `detect_local_telegram_config`).

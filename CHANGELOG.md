@@ -3,6 +3,23 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-26
+
+### Added
+- **Full `.tlbackup` Archive & SQLite Backup API (`BL-163`):** added `TLBK0001` full backup export/restore archive bundling database + blob attachments with atomic safety, switched pre-update Desktop DB backup to SQLite Online Backup API, and updated Portable Vault v2 UI copy with importer field parity.
+- **Global FTS Search UX Overhaul (`BL-155`):** upgraded `CommandPalette` with compact details toggle, persistent search session + `"← Back to search"` button in `DetailPane`, `searchSeq` race guard, and clear loading/error/empty states.
+
+### Fixed
+- **Offline 2-Replica Sync Convergence (`BL-157`, `BL-160`):** replaced single entity-level HLC overwrite with per-field `sync_item_field_hlc` LWW convergence for partial `Patch` ops; closed peer replay gaps for `reorder_item` `sort_order`, attachment deletion, and AI rollback tombstones.
+- **Snapshot `base_seq` Boundary Skip (`BL-158`):** synced snapshot upload/download with explicit `x-base-seq` metadata on `ticklite-sync-server` and clients so newly paired devices never silently skip concurrent ops.
+- **Android Notification Complete & Background Worker (`BL-159`):** routed `ACTION_COMPLETE_TASK` in `ReminderActionReceiver.kt` and `TodayWidgetProvider.kt` through `native_pending_actions` so recurrence (`RRULE`) and `op_log` sync are preserved; fixed `BackgroundReminderWorker.kt` to query `?since_seq=` with a `has_more` pagination loop using local-only `bg_reminder_last_seq` plus delete/clear/patch parity.
+- **Non-Schedule Reminder Preservation (`BL-161`):** prevented non-schedule edits from re-triggering already-fired reminders or clearing active Android snooze states.
+- **Draft Preservation & UID Guards (`BL-156`):** preserved Quick-Add and detached `DetailPane` drafts on save failure with idempotent retry tracking (`sentDrafts` snapshot capture) and guarded async `DetailPane` writes by active UID.
+- **Pomodoro ↔ Stopwatch Mode-Switch Guard (`BL-162`):** gated `Pomodoro ↔ Stopwatch` transitions behind the `Save / Discard / Cancel` confirmation modal with responsive width (`min(490px, calc(100vw - 24px))`).
+- **Kanban Mobile Open & >200-Item Pagination (`BL-164`):** wired `onOpenCompactDetail` for mobile/compact Kanban cards, lifted `.load-err-banner` and `.load-more-wrap` in `TaskList`, and wrapped `.compact-header` on narrow viewports.
+- **MCP `update_item` Time-Block Preservation (`BL-165`):** preserved `start_at..due_at` intervals during non-schedule MCP `update_item` edits.
+- **Mobile Header Title & Bulk Bar (`BL-153`, `BL-154`):** added `ResizeObserver` `hideMobileTitle` guard so `"Сегодня"` is never crushed to a single letter on `360px` screens, and redesigned mobile multi-select `.bulk-bar` with larger touch targets and zero nav/FAB collisions.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

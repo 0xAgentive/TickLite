@@ -98,26 +98,18 @@ class ReminderActionReceiver : BroadcastReceiver() {
                   )
                   """.trimIndent()
                 )
-                if (isCancel) {
-                  db.execSQL(
-                    "UPDATE items SET status = 'cancelled', updated_at = ? WHERE uid = ?",
-                    arrayOf<Any>(nowIso, itemUid)
-                  )
-                } else {
-                  db.execSQL(
-                    "UPDATE items SET status = 'completed', completed_at = ?, updated_at = ? WHERE uid = ?",
-                    arrayOf<Any>(nowIso, nowIso, itemUid)
-                  )
-                }
+                // BL-159 (D1): Never finalize items.status here — let Rust drain_native_pending_actions
+                // run toggle_complete / set_item_status so recurrence rollover, cascade, reminder rebuild,
+                // and op_log sync always execute. TodayWidgetProvider hides items with pending actions.
                 db.execSQL(
-                  "UPDATE reminder_queue SET status = 'dismissed' WHERE item_uid = ? AND status = 'pending'",
+                  "UPDATE reminder_queue SET status = 'dismissed', snoozed_until = NULL WHERE item_uid = ? AND status = 'pending'",
                   arrayOf<Any>(itemUid)
                 )
                 db.execSQL(
                   "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES (?, ?, ?, ?)",
                   arrayOf<Any>(pendingAct, itemUid, "", nowIso)
                 )
-                ReminderScheduler.logDiag(appCtx, "info", "notif_$nextStatus", "itemUid=$itemUid")
+                ReminderScheduler.logDiag(appCtx, "info", "notif_queued_$nextStatus", "itemUid=$itemUid")
               }
             }
           }

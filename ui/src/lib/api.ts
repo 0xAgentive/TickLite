@@ -184,6 +184,22 @@ export interface SearchResultItem {
   tags?: string[];
   parent_uid?: string | null;
   all_day?: boolean;
+  completed_at?: string | null;
+  created_at?: string | null;
+  checklist_total?: number;
+  checklist_done?: number;
+  subtask_total?: number;
+  subtask_done?: number;
+  attachment_count?: number;
+}
+
+export interface FullBackupSummaryDto {
+  format: string;
+  db_size_bytes: number;
+  blob_count: number;
+  total_blob_bytes: number;
+  archive_bytes: number;
+  created_at: string;
 }
 
 export interface SearchResponseDto {
@@ -1951,7 +1967,7 @@ const previewDiagLogs: string[] = [
     event: "startup",
     message: "TickLite desktop backend starting",
     pid: 4812,
-    detail: { version: "0.6.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
+    detail: { version: "0.7.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
   }),
   JSON.stringify({
     ts: `${todayIso}T10:00:02Z`,
@@ -1977,6 +1993,7 @@ export interface QuickAddOptions {
   repeatRrule?: string | null;
   ignoreViewContext?: boolean;
   parentUid?: string | null;
+  existingCreatedUid?: string | null;
 }
 
 export const api = {
@@ -2072,11 +2089,11 @@ export const api = {
   async checkAppUpdate(): Promise<AppUpdateInfoDto> {
     if (!isTauriRuntime()) {
       return {
-        current_version: "0.6.0",
-        latest_version: "0.6.0",
+        current_version: "0.7.0",
+        latest_version: "0.7.0",
         update_available: false,
         release_url: "https://github.com/0xAgentive/TickLite/releases",
-        release_name: "v0.6.0",
+        release_name: "v0.7.0",
         release_notes: "",
         published_at: "",
         asset_name: null,
@@ -2672,6 +2689,32 @@ export const api = {
   },
   async exportMarkdownVault(outDir: string): Promise<number> {
     return invoke("export_markdown_vault", { outDir });
+  },
+  async exportFullBackup(outPath: string): Promise<FullBackupSummaryDto> {
+    if (!isTauriRuntime()) {
+      return {
+        format: "ticklite-full-backup-v1",
+        db_size_bytes: 0,
+        blob_count: 0,
+        total_blob_bytes: 0,
+        archive_bytes: 0,
+        created_at: new Date().toISOString(),
+      };
+    }
+    return invoke("export_full_backup", { outPath });
+  },
+  async restoreFullBackup(archivePath: string): Promise<FullBackupSummaryDto> {
+    if (!isTauriRuntime()) {
+      return {
+        format: "ticklite-full-backup-v1",
+        db_size_bytes: 0,
+        blob_count: 0,
+        total_blob_bytes: 0,
+        archive_bytes: 0,
+        created_at: new Date().toISOString(),
+      };
+    }
+    return invoke("restore_full_backup", { archivePath });
   },
   async getSyncConfig(): Promise<SyncConfigDto> {
     if (!isTauriRuntime()) {
@@ -3290,7 +3333,7 @@ export const api = {
       return {
         format: "ticklite-settings",
         schema_version: 1,
-        app_version: "0.6.0",
+        app_version: "0.7.0",
         exported_at: new Date().toISOString(),
         includes_secrets: includeSecrets,
         sections: { app_prefs: previewPrefsCache },
@@ -3302,7 +3345,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.6.0",
+        app_version: "0.7.0",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],
@@ -3317,7 +3360,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.6.0",
+        app_version: "0.7.0",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],

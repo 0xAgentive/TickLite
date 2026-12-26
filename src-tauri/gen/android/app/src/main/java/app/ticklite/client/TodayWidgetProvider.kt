@@ -149,6 +149,19 @@ class TodayWidgetProvider : AppWidgetProvider() {
       val dateFormatter = DATE_FMT.withZone(zone)
 
       return NativeDbExecutor.withReadOnlyDb(context) { db ->
+        var hasPendingActions = false
+        db.rawQuery(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_pending_actions' LIMIT 1",
+          emptyArray()
+        ).use { c ->
+          hasPendingActions = c.moveToFirst()
+        }
+        val pendingFilter = if (hasPendingActions) {
+          "AND NOT EXISTS (SELECT 1 FROM native_pending_actions npa WHERE npa.item_uid = i.uid AND npa.action IN ('complete', 'cancel'))"
+        } else {
+          ""
+        }
+
         var total = 0
         db.rawQuery(
           """
@@ -159,6 +172,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
             AND i.kind = 'task'
             AND COALESCE(l.smart_list_visibility, 'show') != 'hide'
             AND COALESCE(l.kind, 'task') != 'note'
+            $pendingFilter
             AND (
               (i.due_epoch_ms IS NOT NULL AND i.due_epoch_ms <= ?)
               OR (i.due_epoch_ms IS NULL AND i.due_at IS NOT NULL AND substr(i.due_at, 1, 10) <= substr(?, 1, 10))
@@ -179,6 +193,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
             AND i.kind = 'task'
             AND COALESCE(l.smart_list_visibility, 'show') != 'hide'
             AND COALESCE(l.kind, 'task') != 'note'
+            $pendingFilter
             AND (
               (i.due_epoch_ms IS NOT NULL AND i.due_epoch_ms <= ?)
               OR (i.due_epoch_ms IS NULL AND i.due_at IS NOT NULL AND substr(i.due_at, 1, 10) <= substr(?, 1, 10))

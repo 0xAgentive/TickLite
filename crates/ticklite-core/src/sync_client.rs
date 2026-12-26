@@ -103,6 +103,7 @@ pub async fn push_snapshot_bytes(
     endpoint_url: &str,
     bearer_token: &str,
 ) -> Result<SyncSnapshotStats> {
+    let base_seq = stats.server_seq;
     let base = endpoint_url.trim_end_matches('/');
     let client = build_http_client()?;
     let resp = client
@@ -110,6 +111,7 @@ pub async fn push_snapshot_bytes(
         .bearer_auth(bearer_token)
         .header("content-type", "application/gzip")
         .header("x-device-id", device_id)
+        .header("x-base-seq", base_seq.max(0).to_string())
         .body(gz_bytes)
         .send()
         .await

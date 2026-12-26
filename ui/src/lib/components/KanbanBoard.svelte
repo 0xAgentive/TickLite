@@ -7,10 +7,19 @@
 
   interface Props {
     items: ItemSummaryDto[];
+    compactDrawerMode?: boolean;
+    onOpenCompactDetail?: () => void;
   }
 
-  let { items }: Props = $props();
+  let { items, compactDrawerMode = false, onOpenCompactDetail }: Props = $props();
   let draggedUid = $state<string | null>(null);
+
+  function openCard(uid: string) {
+    store.selectItem(uid);
+    if (compactDrawerMode && onOpenCompactDetail) {
+      onOpenCompactDetail();
+    }
+  }
 
   let columns = $derived.by(() => {
     const mode = store.viewPrefs.group_by === "priority" ? "priority" : "list";
@@ -82,12 +91,17 @@
             role="button"
             tabindex="0"
             ondragstart={() => (draggedUid = it.uid)}
-            onclick={() => store.selectItem(it.uid)}
+            onclick={() => openCard(it.uid)}
             oncontextmenu={(e) => {
               e.preventDefault();
               store.contextMenu = { x: e.clientX, y: e.clientY, item: it };
             }}
-            onkeydown={(e) => e.key === "Enter" && store.selectItem(it.uid)}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openCard(it.uid);
+              }
+            }}
           >
             <div class="k-title">{it.title}</div>
             <div class="k-meta tabular">

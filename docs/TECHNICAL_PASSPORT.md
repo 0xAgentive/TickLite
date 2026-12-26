@@ -2,8 +2,8 @@
 
 # TickLite — Technical System Passport
 
-> **Document status:** accurate as of release `v0.6.0` (2026-12-24).  
-> **Workspace / Tauri version:** `0.6.0` (`app.ticklite.client`).  
+> **Document status:** accurate as of release `v0.7.0` (2026-12-26).  
+> **Workspace / Tauri version:** `0.7.0` (`app.ticklite.client`).  
 > **See also:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---
@@ -324,6 +324,7 @@ Source: `crates/ticklite-cli/src/main.rs`. Defaults to the local `ticklite.db` w
 
 ## 11. Integrations, Import & Export
 - **TickTick migration:** direct SQLite DB import (`detect_ticktick_desktop_db`, `import_ticktick_desktop_db` — 17 tables) + CSV import (`import_ticktick_csv`).
+- **Sync & Backup resilience (`v0.7.0`):** per-field `sync_item_field_hlc` LWW convergence for partial `Patch` ops, snapshot `x-base-seq` header boundary protection, full `.tlbackup` (`TLBK0001`) backup archive with blobs, and SQLite Online Backup API before auto-updates.
 - **Portable Vault v2:** NDJSON (`import_portable_vault`, `export_portable_ndjson`), Markdown tree (`export_markdown_vault`), gzip snapshots (`export-snapshot-gz` / `import-snapshot-gz`).
 - **Obsidian:** manual export (`export_item_to_obsidian`) & background two-way sync (`poll_obsidian_sync_tick`).
 - **Telegram:** bot notifications (`telegram.rs`, `detect_local_telegram_config`).

@@ -179,7 +179,17 @@
     await store.notifyMutated({ sync: true, invalidate: true, focus: true });
   }
 
+  let pendingModeSwitch = $state<"pomo" | "stopwatch" | null>(null);
+
   function switchMode(m: "pomo" | "stopwatch") {
+    const f = store.focus;
+    const isTargetStopwatch = m === "stopwatch";
+    const currentlyStopwatch = f?.mode === "stopwatch";
+    if (f && isTargetStopwatch !== currentlyStopwatch && (f.phase === "focus" || f.phase === "stopwatch") && f.elapsed_secs > 0) {
+      pendingModeSwitch = m;
+      stopConfirmOpen = true;
+      return;
+    }
     modeTab = m;
     if (m === "stopwatch" && store.focus?.mode !== "stopwatch") {
       void act("set_mode", undefined, "stopwatch");
@@ -191,6 +201,7 @@
   function requestStopSeries() {
     const f = store.focus;
     if (!f) return;
+    pendingModeSwitch = null;
     if (f.elapsed_secs > 0) {
       stopConfirmOpen = true;
     } else {
@@ -651,15 +662,27 @@
 
 {#if stopConfirmOpen && store.focus}
   {@const sf = store.focus}
-  <div class="backdrop" role="presentation" onclick={() => (stopConfirmOpen = false)}>
+  {@const targetSwitch = pendingModeSwitch}
+  <div class="backdrop" role="presentation" onclick={() => { stopConfirmOpen = false; pendingModeSwitch = null; }}>
     <div
-      class="add-modal hairline-panel"
+      class="add-modal mode-switch-modal hairline-panel"
       role="dialog"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.key === "Escape" && (stopConfirmOpen = false)}
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          stopConfirmOpen = false;
+          pendingModeSwitch = null;
+        }
+      }}
     >
-      <h4>{isEn() ? "Save focus activity?" : "Сохранить активность?"}</h4>
+      <h4>
+        {#if targetSwitch}
+          {isEn() ? "Save activity before switching mode?" : "Сохранить активность перед сменой режима?"}
+        {:else}
+          {isEn() ? "Save focus activity?" : "Сохранить активность?"}
+        {/if}
+      </h4>
       <p style="margin: 0; font-size: 13px; color: var(--ink-secondary); line-height: 1.45;">
         {sf.linked_item_title ? `${sf.linked_item_title} · ` : ""}<strong class="tabular">{formatClock(sf.elapsed_secs)}</strong>
         {#if sf.elapsed_secs < 60}
@@ -669,23 +692,43 @@
         {/if}
       </p>
       <div class="modal-acts" style="flex-wrap: wrap;">
-        <button type="button" class="sec-pill" onclick={() => (stopConfirmOpen = false)}>
-          {isEn() ? "Continue" : "Продолжить"}
+        <button type="button" class="sec-pill" onclick={() => { stopConfirmOpen = false; pendingModeSwitch = null; }}>
+          {targetSwitch ? (isEn() ? "Cancel" : "Отмена") : (isEn() ? "Continue" : "Продолжить")}
         </button>
         <button
           type="button"
           class="sec-pill"
           style="color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent);"
-          onclick={() => { stopConfirmOpen = false; void act("stop_discard"); }}
+          onclick={() => {
+            const nextM = pendingModeSwitch;
+            stopConfirmOpen = false;
+            pendingModeSwitch = null;
+            if (nextM) {
+              modeTab = nextM;
+              void act("set_mode", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
+            } else {
+              void act("stop_discard");
+            }
+          }}
         >
-          {isEn() ? "Discard" : "Не сохранять"}
+          {targetSwitch ? (isEn() ? "Discard & Switch" : "Не сохранять") : (isEn() ? "Discard" : "Не сохранять")}
         </button>
         <button
           type="button"
           class="start-btn sm"
-          onclick={() => { stopConfirmOpen = false; void act("stop_save"); }}
+          onclick={() => {
+            const nextM = pendingModeSwitch;
+            stopConfirmOpen = false;
+            pendingModeSwitch = null;
+            if (nextM) {
+              modeTab = nextM;
+              void act("set_mode_save", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
+            } else {
+              void act("stop_save");
+            }
+          }}
         >
-          {isEn() ? "Save & Stop" : "Сохранить и стоп"}
+          {targetSwitch ? (isEn() ? "Save & Switch" : "Сохранить и переключить") : (isEn() ? "Save & Stop" : "Сохранить и стоп")}
         </button>
       </div>
     </div>
@@ -1516,6 +1559,12 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .add-modal.mode-switch-modal {
+    width: min(490px, calc(100vw - 24px));
+  }
+  .add-modal.mode-switch-modal .modal-acts button {
+    white-space: nowrap;
   }
   .add-modal h4 { margin: 0 0 4px; }
   .add-modal label {

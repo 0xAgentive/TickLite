@@ -17,7 +17,7 @@
   let { highlightedSettingId, diagLines, diagPath, onRefreshDiag }: Props = $props();
 
   let appVersion = $state(
-    typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.6.0",
+    typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.7.0",
   );
 
   onMount(async () => {

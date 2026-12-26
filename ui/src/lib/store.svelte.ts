@@ -13,6 +13,7 @@ import {
   type ItemDetailDto,
   type ItemSummaryDto,
   type QuickAddOptions,
+  type SearchResultItem,
   type SidebarCountsDto,
   type SmartView,
   type TaskTemplateDto,
@@ -33,6 +34,57 @@ export interface NavHistoryEntry {
   uid: string | null;
   mobileDetailOpen: boolean;
   label: string;
+}
+
+export interface SearchSessionState {
+  active: boolean;
+  query: string;
+  includeCompleted: boolean;
+  filterPrio: string;
+  filterList: string;
+  filterDate: string;
+  filterHasAtt: boolean;
+  results: SearchResultItem[];
+  elapsedMs: number;
+  scrollTop: number;
+  visitedUids: string[];
+  lastPickedUid: string | null;
+}
+
+export interface FailedDetachedSave {
+  uid: string;
+  title: string;
+  error: string;
+  payload: Parameters<typeof api.upsertItem>[0];
+  fields: string[];
+  drafts: {
+    title: string;
+    content: string;
+    priority: string;
+    startDraft: string;
+    dueDraft: string;
+    allDayDraft: boolean;
+    timezone: string;
+    repeatDraft: string | null;
+    reminders: string[];
+  };
+}
+
+function emptySearchSession(): SearchSessionState {
+  return {
+    active: false,
+    query: "",
+    includeCompleted: true,
+    filterPrio: "",
+    filterList: "",
+    filterDate: "",
+    filterHasAtt: false,
+    results: [],
+    elapsedMs: 0,
+    scrollTop: 0,
+    visitedUids: [],
+    lastPickedUid: null,
+  };
 }
 
 export class AppStore {
@@ -69,6 +121,9 @@ export class AppStore {
   loadError = $state<string | null>(null);
   todayKey = $state(localIsoDate());
   commandPaletteOpen = $state(false);
+  searchSession = $state<SearchSessionState>(emptySearchSession());
+  failedDetachedSaves = $state<FailedDetachedSave[]>([]);
+  restoreDraftRequest = $state<FailedDetachedSave | null>(null);
   settingsModalOpen = $state(false);
   settingsDirectOpen = $state(false);
   settingsSection = $state<
@@ -562,6 +617,9 @@ export class AppStore {
   }
 
   async reloadWorkspace(): Promise<void> {
+    this.clearSearchSession();
+    this.failedDetachedSaves = [];
+    this.restoreDraftRequest = null;
     this.invalidateCache();
     await Promise.all([
       this.refreshSidebar(),
@@ -1109,6 +1167,68 @@ export class AppStore {
     }
   }
 
+  saveSearchSession(patch: Partial<SearchSessionState>) {
+    this.searchSession = { ...this.searchSession, ...patch };
+  }
+
+  returnToSearch() {
+    this.mobileDetailOpen = false;
+    this.commandPaletteOpen = true;
+  }
+
+  clearSearchSession() {
+    this.searchSession = emptySearchSession();
+  }
+
+  recordFailedDetachedSave(entry: FailedDetachedSave) {
+    this.failedDetachedSaves = [
+      entry,
+      ...this.failedDetachedSaves.filter((e) => e.uid !== entry.uid),
+    ].slice(0, 8);
+  }
+
+  removeFailedDetachedSave(uid: string) {
+    this.failedDetachedSaves = this.failedDetachedSaves.filter((e) => e.uid !== uid);
+  }
+
+  async retryFailedDetachedSave(uid: string): Promise<boolean> {
+    const entry = this.failedDetachedSaves.find((e) => e.uid === uid);
+    if (!entry) return false;
+    const en = this.appPrefs.language === "en";
+    try {
+      this.markLocalMutation();
+      const updated = await api.upsertItem(entry.payload);
+      this.removeFailedDetachedSave(uid);
+      this.invalidateCache();
+      if (this.selectedUid === uid && updated?.uid === uid) {
+        this.selectedDetail = updated;
+      }
+      await Promise.all([
+        this.refreshSidebar(),
+        this.loadView(this.currentView, false, true),
+      ]);
+      this.scheduleAutoSync();
+      this.showToast(en ? `Saved "${entry.title}"` : `Сохранено «${entry.title}»`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordFailedDetachedSave({ ...entry, error: msg });
+      this.showToast(en ? `Retry failed: ${msg}` : `Повтор не удался: ${msg}`);
+      return false;
+    }
+  }
+
+  async reopenFailedDetachedSave(uid: string) {
+    const entry = this.failedDetachedSaves.find((e) => e.uid === uid);
+    if (!entry) return;
+    this.restoreDraftRequest = entry;
+    if (document.documentElement.classList.contains("is-mobile-ui")) {
+      await this.openDetailOverlay(uid);
+    } else {
+      await this.selectItem(uid);
+    }
+  }
+
   closeDetail() {
     this.detailDismissed = true;
     this.mobileDetailOpen = false;
@@ -1333,22 +1453,33 @@ export class AppStore {
         tags.push(ctg);
       }
     }
-    const created = await api.quickAdd(trimmed, {
-      ...opts,
-      listUid,
-      sectionUid: opts.sectionUid,
-      kind,
-      priority,
-      fallbackDueAt: opts.fallbackDueAt !== undefined ? opts.fallbackDueAt : fallbackDueAt,
-      fallbackAllDay: opts.fallbackAllDay !== undefined ? opts.fallbackAllDay : fallbackAllDay,
-      tags: tags.length > 0 ? tags : undefined,
-    });
-    if (opts.parentUid) {
-      await api.linkParentItem(created.uid, opts.parentUid);
-      this.lastCreatedSubtaskParentUid = opts.parentUid;
-      await this.refreshAfterMutation(opts.parentUid);
-    } else {
-      await this.refreshAfterMutation(created.uid);
+    const created = opts.existingCreatedUid
+      ? ({ uid: opts.existingCreatedUid } as ItemDetailDto)
+      : await api.quickAdd(trimmed, {
+          ...opts,
+          listUid,
+          sectionUid: opts.sectionUid,
+          kind,
+          priority,
+          fallbackDueAt: opts.fallbackDueAt !== undefined ? opts.fallbackDueAt : fallbackDueAt,
+          fallbackAllDay: opts.fallbackAllDay !== undefined ? opts.fallbackAllDay : fallbackAllDay,
+          tags: tags.length > 0 ? tags : undefined,
+        });
+    try {
+      if (opts.parentUid) {
+        await api.linkParentItem(created.uid, opts.parentUid);
+        this.lastCreatedSubtaskParentUid = opts.parentUid;
+        await this.refreshAfterMutation(opts.parentUid);
+      } else {
+        await this.refreshAfterMutation(created.uid);
+      }
+      if (this.loadError) {
+        throw new Error(this.loadError);
+      }
+    } catch (refreshErr) {
+      const wrapped = new Error(refreshErr instanceof Error ? refreshErr.message : String(refreshErr)) as Error & { createdUid?: string };
+      wrapped.createdUid = created.uid;
+      throw wrapped;
     }
     return created;
   }

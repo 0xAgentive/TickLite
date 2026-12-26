@@ -44,17 +44,19 @@ class BackgroundReminderWorker(
 
     var endpoint = ""
     var token = ""
-    var lastSeq = 0L
+    var syncLastSeq = 0L
+    var bgLastSeq = 0L
     NativeDbExecutor.withReadOnlyDb(context) { db ->
       db.rawQuery(
-        "SELECT key, value FROM app_settings WHERE key IN ('sync_endpoint', 'sync_token', 'sync_last_seq')",
+        "SELECT key, value FROM app_settings WHERE key IN ('sync_endpoint', 'sync_token', 'sync_last_seq', 'bg_reminder_last_seq')",
         emptyArray()
       ).use { c ->
         while (c.moveToNext()) {
           when (c.getString(0)) {
             "sync_endpoint" -> endpoint = c.getString(1)?.trim().orEmpty()
             "sync_token" -> token = c.getString(1)?.trim().orEmpty()
-            "sync_last_seq" -> lastSeq = c.getString(1)?.trim()?.toLongOrNull() ?: 0L
+            "sync_last_seq" -> syncLastSeq = c.getString(1)?.trim()?.toLongOrNull() ?: 0L
+            "bg_reminder_last_seq" -> bgLastSeq = c.getString(1)?.trim()?.toLongOrNull() ?: 0L
           }
         }
       }
@@ -62,64 +64,130 @@ class BackgroundReminderWorker(
     if (!endpoint.startsWith("https://") && !endpoint.startsWith("http://")) return
     if (token.isEmpty()) return
 
-    val url = URL("${endpoint.trimEnd('/')}/v1/sync/pull?since=$lastSeq&limit=50")
-    val conn = (url.openConnection() as HttpURLConnection).apply {
-      requestMethod = "GET"
-      connectTimeout = 8000
-      readTimeout = 8000
-      setRequestProperty("Authorization", "Bearer $token")
-      setRequestProperty("Accept", "application/json")
-    }
-    try {
-      if (conn.responseCode !in 200..299) return
-      val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-      val root = JSONObject(body)
-      val ops = root.optJSONArray("ops") ?: return
-      if (ops.length() == 0) return
+    // BL-159 (D2): Use dedicated bg_reminder_last_seq cursor (NEVER mutate sync_last_seq),
+    // correct ?since_seq= parameter, and bounded has_more pagination loop.
+    var cursor = maxOf(syncLastSeq, bgLastSeq)
+    val maxPages = 20
+    val cutoffMs = System.currentTimeMillis() - 5L * 60_000L
+    val nowIso = ReminderScheduler.formatUtcIso(System.currentTimeMillis())
 
-      data class PulledReminderUpdate(
-        val uid: String,
-        val title: String,
-        val listUid: String,
-        val anchor: String?,
-        val allDay: Boolean,
-        val triggers: List<String>
-      )
+    data class PulledReminderUpdate(
+      val uid: String,
+      val title: String,
+      val listUid: String,
+      val anchor: String?,
+      val allDay: Boolean,
+      val triggers: List<String>
+    )
 
-      val updates = mutableListOf<PulledReminderUpdate>()
-      val cutoffMs = System.currentTimeMillis() - 5L * 60_000L
-      val nowIso = ReminderScheduler.formatUtcIso(System.currentTimeMillis())
-      for (i in 0 until ops.length()) {
-        val op = ops.optJSONObject(i) ?: continue
-        if (op.optString("entity_type") != "item") continue
-        val uid = op.optString("entity_uid").trim()
-        if (uid.isEmpty()) continue
-        val payload = op.optJSONObject("payload_json") ?: continue
-        if (!payload.has("reminders") && !payload.has("due_at") && !payload.has("start_at")) continue
-        val status = payload.optString("status", "open")
-        val title = payload.optString("title", "").trim().ifEmpty { "TickLite" }
-        val listUid = payload.optString("list_uid", "inbox").trim().ifEmpty { "inbox" }
-        val allDay = payload.optBoolean("all_day", false)
-        if (status != "open") {
-          updates.add(PulledReminderUpdate(uid, title, listUid, null, allDay, emptyList()))
-          continue
-        }
-        val anchor = payload.optString("start_at", "").takeIf { it.isNotBlank() && it != "null" }
-          ?: payload.optString("due_at", "").takeIf { it.isNotBlank() && it != "null" }
-          ?: continue
-        val arr = payload.optJSONArray("reminders") ?: continue
-        val trigs = mutableListOf<String>()
-        for (j in 0 until arr.length()) {
-          val tr = arr.optString(j, "").trim()
-          if (tr.isNotEmpty()) {
-            computeTriggerUtcZ(tr, anchor, allDay, cutoffMs)?.let { trigs.add(it) }
-          }
-        }
-        if (trigs.isNotEmpty()) {
-          updates.add(PulledReminderUpdate(uid, title, listUid, anchor, allDay, trigs))
-        }
+    var totalUpdated = 0
+    for (page in 0 until maxPages) {
+      val prevCursor = cursor
+      val url = URL("${endpoint.trimEnd('/')}/v1/sync/pull?since_seq=$cursor&limit=100")
+      val conn = (url.openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 8000
+        readTimeout = 8000
+        setRequestProperty("Authorization", "Bearer $token")
+        setRequestProperty("Accept", "application/json")
       }
-      if (updates.isNotEmpty()) {
+      var hasMore = false
+      var pageOpsCount = 0
+      var nextCursor = cursor
+      val updates = mutableListOf<PulledReminderUpdate>()
+      try {
+        if (conn.responseCode !in 200..299) break
+        val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+        val root = JSONObject(body)
+        hasMore = root.optBoolean("has_more", false)
+        nextCursor = root.optLong("server_seq", cursor)
+        val ops = root.optJSONArray("ops") ?: break
+        pageOpsCount = ops.length()
+        if (pageOpsCount == 0) break
+
+        for (i in 0 until ops.length()) {
+          val op = ops.optJSONObject(i) ?: continue
+          if (op.optString("entity_type") != "item") continue
+          val uid = op.optString("entity_uid").trim()
+          if (uid.isEmpty()) continue
+          val payload = op.optJSONObject("payload_json") ?: continue
+          val hasRem = payload.has("reminders")
+          val hasDue = payload.has("due_at")
+          val hasStart = payload.has("start_at")
+          val hasStatus = payload.has("status")
+          if (!hasRem && !hasDue && !hasStart && !hasStatus) continue
+
+          val opKind = op.optString("op_kind", "upsert")
+          if (opKind == "delete") {
+            updates.add(PulledReminderUpdate(uid, "TickLite", "inbox", null, false, emptyList()))
+            continue
+          }
+          val status = if (hasStatus) payload.optString("status", "open") else "open"
+          val title = payload.optString("title", "").trim().ifEmpty { "TickLite" }
+          val listUid = payload.optString("list_uid", "inbox").trim().ifEmpty { "inbox" }
+          val allDay = payload.optBoolean("all_day", false)
+          if (hasStatus && status != "open") {
+            updates.add(PulledReminderUpdate(uid, title, listUid, null, allDay, emptyList()))
+            continue
+          }
+          // Explicit due_at: null clears reminders when start_at is absent or null
+          val dueNull = hasDue && (payload.isNull("due_at") || payload.optString("due_at", "").let { it.isBlank() || it == "null" })
+          val startVal = if (hasStart) payload.optString("start_at", "").takeIf { !payload.isNull("start_at") && it.isNotBlank() && it != "null" } else null
+          val dueVal = if (hasDue) payload.optString("due_at", "").takeIf { !payload.isNull("due_at") && it.isNotBlank() && it != "null" } else null
+          if (dueNull && startVal == null) {
+            updates.add(PulledReminderUpdate(uid, title, listUid, null, allDay, emptyList()))
+            continue
+          }
+
+          var anchor = startVal ?: dueVal
+          var effAllDay = allDay
+          var remArr = if (hasRem) payload.optJSONArray("reminders") else null
+          if (hasRem && (payload.isNull("reminders") || (remArr != null && remArr.length() == 0))) {
+            updates.add(PulledReminderUpdate(uid, title, listUid, anchor, effAllDay, emptyList()))
+            continue
+          }
+          // For partial Patch ops missing reminders/anchor, look up existing local item values.
+          if (remArr == null || anchor == null) {
+            NativeDbExecutor.withReadOnlyDb(context) { db ->
+              db.rawQuery(
+                "SELECT start_at, due_at, all_day, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?",
+                arrayOf(uid)
+              ).use { c ->
+                if (c.moveToFirst()) {
+                  if (anchor == null) {
+                    anchor = c.getString(0)?.takeIf { it.isNotBlank() }
+                      ?: c.getString(1)?.takeIf { it.isNotBlank() }
+                  }
+                  if (!payload.has("all_day")) {
+                    effAllDay = c.getInt(2) != 0
+                  }
+                  if (remArr == null) {
+                    val rawJson = c.getString(3)
+                    remArr = try { org.json.JSONArray(rawJson) } catch (_: Throwable) { null }
+                  }
+                }
+              }
+            }
+          }
+          val resolvedAnchor = anchor ?: continue
+          val arr = remArr ?: continue
+          val trigs = mutableListOf<String>()
+          for (j in 0 until arr.length()) {
+            val tr = arr.optString(j, "").trim()
+            if (tr.isNotEmpty()) {
+              computeTriggerUtcZ(tr, resolvedAnchor, effAllDay, cutoffMs)?.let { trigs.add(it) }
+            }
+          }
+          updates.add(PulledReminderUpdate(uid, title, listUid, resolvedAnchor, effAllDay, trigs))
+        }
+      } catch (e: Throwable) {
+        ReminderScheduler.logDiag(context, "warn", "bg_pull_err", e.message ?: "error")
+        break
+      } finally {
+        conn.disconnect()
+      }
+
+      if (updates.isNotEmpty() || nextCursor > prevCursor) {
         NativeDbExecutor.withReadWriteTx(context) { rw ->
           for (u in updates) {
             if (u.triggers.isNotEmpty()) {
@@ -129,21 +197,53 @@ class BackgroundReminderWorker(
                 arrayOf<Any?>(u.uid, u.title, u.listUid, u.anchor, if (u.allDay) 1 else 0, nowIso)
               )
             }
+            // BL-161 parity: preserve active snoozed_until and never re-queue fired or past-dismissed slots.
+            val activeSnoozes = mutableMapOf<String, String>()
+            rw.rawQuery(
+              "SELECT trigger_at, snoozed_until FROM reminder_queue WHERE item_uid = ? AND checklist_id IS NULL AND status = 'pending' AND snoozed_until IS NOT NULL AND snoozed_until > ?",
+              arrayOf(u.uid, nowIso)
+            ).use { c ->
+              while (c.moveToNext()) {
+                activeSnoozes[c.getString(0)] = c.getString(1)
+              }
+            }
+            val handled = mutableSetOf<String>()
+            rw.rawQuery(
+              "SELECT trigger_at FROM reminder_queue WHERE item_uid = ? AND checklist_id IS NULL AND (status = 'fired' OR (status = 'dismissed' AND trigger_at <= ?))",
+              arrayOf(u.uid, nowIso)
+            ).use { c ->
+              while (c.moveToNext()) {
+                handled.add(c.getString(0))
+              }
+            }
             rw.execSQL("DELETE FROM reminder_queue WHERE item_uid = ? AND checklist_id IS NULL AND status = 'pending'", arrayOf(u.uid))
             for (t in u.triggers) {
+              if (handled.contains(t)) continue
+              val snz = activeSnoozes[t]
               rw.execSQL(
-                "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?, NULL, ?, 'pending')",
-                arrayOf(u.uid, t)
+                "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?, NULL, ?, ?, 'pending')",
+                arrayOf<Any?>(u.uid, t, snz)
               )
             }
           }
+          if (nextCursor > prevCursor) {
+            rw.execSQL(
+              "INSERT INTO app_settings(key, value) VALUES ('bg_reminder_last_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+              arrayOf<Any>(nextCursor.toString())
+            )
+          }
         }
-        ReminderScheduler.logDiag(context, "info", "bg_pull_reminders", "updated=${updates.size}")
+        totalUpdated += updates.size
+        if (nextCursor > prevCursor) {
+          cursor = nextCursor
+        }
       }
-    } catch (e: Throwable) {
-      ReminderScheduler.logDiag(context, "warn", "bg_pull_err", e.message ?: "error")
-    } finally {
-      conn.disconnect()
+      if (!hasMore || pageOpsCount == 0 || cursor <= prevCursor) {
+        break
+      }
+    }
+    if (totalUpdated > 0) {
+      ReminderScheduler.logDiag(context, "info", "bg_pull_reminders", "updated=$totalUpdated cursor=$cursor")
     }
   }
 

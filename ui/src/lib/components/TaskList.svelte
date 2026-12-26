@@ -1307,13 +1307,78 @@
     return formatRruleHuman(rrule) || t("repeat");
   }
 
+  // BL-156: Track created UID so retrying after post-create refresh failure never duplicates tasks
+  let quickAddError = $state<string | null>(null);
+  let pendingQaCreated = $state<{ sig: string; uid: string } | null>(null);
+
+  // BL-153: Measure header-left width so mobile title never crushes to a 1-letter stub like "C"
+  let headerLeftEl: HTMLDivElement | undefined = $state();
+  let titleMeasureEl: HTMLElement | undefined = $state();
+  let hideMobileTitle = $state(false);
+  let bulkBarHeight = $state(164);
+
+  $effect(() => {
+    const _title = store.viewTitle();
+    const _back = store.canNavBack;
+    const _fwd = store.canNavForward;
+    const _sync = store.syncConfigured;
+    const _groups = allGroupKeys.length;
+    const _subs = allSubtaskParentKeys.length;
+    void _title;
+    void _back;
+    void _fwd;
+    void _sync;
+    void _groups;
+    void _subs;
+    const hl = headerLeftEl;
+    if (!hl || typeof window === "undefined") {
+      hideMobileTitle = false;
+      return;
+    }
+    const recompute = () => {
+      if (!document.documentElement.classList.contains("is-mobile-ui") && window.innerWidth > 520) {
+        hideMobileTitle = false;
+        return;
+      }
+      const avail = hl.clientWidth;
+      let reserved = 0;
+      for (const ch of Array.from(hl.children) as HTMLElement[]) {
+        if (ch === titleMeasureEl) continue;
+        reserved += ch.getBoundingClientRect().width + 4;
+      }
+      const remaining = avail - reserved;
+      hideMobileTitle = remaining < 58;
+    };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(recompute) : null;
+    ro?.observe(hl);
+    if (hl.parentElement) ro?.observe(hl.parentElement);
+    const raf = requestAnimationFrame(recompute);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  });
+
   async function submitQuickAdd(e: Event) {
     e.preventDefault();
     clearTimeout(previewTimer);
     previewSeq += 1;
     const txt = quickInput.trim();
     if (!txt) return;
+    quickAddError = null;
     const parentUid = store.quickAddParent?.uid ?? null;
+    const sig = JSON.stringify({
+      txt,
+      qaListUid,
+      qaSectionUid,
+      qaDueAt,
+      qaAllDay,
+      qaPriority,
+      qaTags,
+      qaRepeatRrule,
+      ignoreViewContext,
+      parentUid,
+    });
     const opts = {
       listUid: qaListUid ?? undefined,
       sectionUid: qaSectionUid ?? undefined,
@@ -1324,22 +1389,35 @@
       repeatRrule: qaRepeatRrule ?? undefined,
       ignoreViewContext: ignoreViewContext || undefined,
       parentUid: parentUid ?? undefined,
+      existingCreatedUid: pendingQaCreated?.sig === sig ? pendingQaCreated.uid : undefined,
     };
-    quickInput = "";
-    nlpPreview = null;
-    qaDueAt = null;
-    qaAllDay = true;
-    qaPriority = "none";
-    qaTags = [];
-    qaListUid = null;
-    qaSectionUid = null;
-    qaGroupChipLabel = null;
-    qaRepeatRrule = null;
-    qaPicker = null;
-    ignoreViewContext = false;
-    store.clearSubtaskQuickAdd();
-    store.closeMobileQuickAdd();
-    await store.quickAdd(txt, opts);
+    try {
+      await store.quickAdd(txt, opts);
+      pendingQaCreated = null;
+      quickAddError = null;
+      quickInput = "";
+      nlpPreview = null;
+      qaDueAt = null;
+      qaAllDay = true;
+      qaPriority = "none";
+      qaTags = [];
+      qaListUid = null;
+      qaSectionUid = null;
+      qaGroupChipLabel = null;
+      qaRepeatRrule = null;
+      qaPicker = null;
+      ignoreViewContext = false;
+      store.clearSubtaskQuickAdd();
+      store.closeMobileQuickAdd();
+    } catch (err) {
+      const eObj = err as Error & { createdUid?: string };
+      if (eObj?.createdUid) {
+        pendingQaCreated = { sig, uid: eObj.createdUid };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      quickAddError = msg;
+      store.showToast(isEn() ? `Failed to save task: ${msg}` : `Не удалось сохранить задачу: ${msg}`);
+    }
   }
 
   function groupCheckState(uids: string[]): "all" | "partial" | "none" {
@@ -1482,8 +1560,8 @@
   bind:clientWidth={paneWidth}
   style={!fluid && width ? `width: ${width}px; flex: 0 0 ${width}px;` : ""}
 >
-  <header class="pane-header" class:with-wc={needsWcTop && platform.caps.is_desktop} data-tauri-drag-region>
-    <div class="header-left" data-tauri-drag-region>
+  <header class="pane-header" class:with-wc={needsWcTop && platform.caps.is_desktop} data-tauri-drag-region aria-label={store.viewTitle()}>
+    <div class="header-left" bind:this={headerLeftEl} data-tauri-drag-region>
       <button
         class="mobile-menu-btn"
         onclick={() => (store.mobileDrawerOpen = !store.mobileDrawerOpen)}
@@ -1502,8 +1580,8 @@
           <Icon name="chevrons-right" size={16} />
         </button>
       {/if}
-      <h2>{store.viewTitle()}</h2>
-      <span class="badge tabular">{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
+      <h2 bind:this={titleMeasureEl} class:mob-title-hidden={hideMobileTitle} title={store.viewTitle()}>{store.viewTitle()}</h2>
+      <span class="badge tabular" title={store.viewTitle()}>{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
       {#if store.canNavBack || store.canNavForward}
         <div class="tl-hist-grp" role="group" aria-label={isEn() ? "Navigation history" : "История переходов"}>
           <button
@@ -1671,6 +1749,36 @@
       <ViewOptionsMenu open={optsMenuOpen} onClose={() => (optsMenuOpen = false)} />
     </div>
   </header>
+
+  {#if store.searchSession.active && (!store.selectedDetail || store.detailDismissed || (compactDrawerMode && !store.mobileDetailOpen))}
+    <div class="search-return-bar" role="region" aria-label={isEn() ? "Return to search" : "Вернуться к поиску"}>
+      <button
+        type="button"
+        class="sr-back-btn"
+        onclick={() => store.returnToSearch()}
+      >
+        <Icon name="arrow-left" size={14} strokeWidth={2.2} />
+        <span class="truncate">
+          {#if store.searchSession.query.trim()}
+            {isEn()
+              ? `Back to search: "${store.searchSession.query}"`
+              : `К поиску: «${store.searchSession.query}»`}
+          {:else}
+            {isEn() ? "Back to search results" : "К результатам поиска"}
+          {/if}
+        </span>
+      </button>
+      <button
+        type="button"
+        class="sr-close-btn"
+        onclick={() => store.clearSearchSession()}
+        aria-label={isEn() ? "Dismiss search bar" : "Скрыть строку поиска"}
+        title={isEn() ? "Dismiss search session" : "Закрыть сессию поиска"}
+      >
+        <Icon name="close" size={13} />
+      </button>
+    </div>
+  {/if}
 
   <div
     class="quick-wrap"
@@ -1938,12 +2046,40 @@
     {/if}
   </div>
 
+  {#if store.loadError}
+    <div class="load-err-banner" role="alert">
+      <span>{isEn() ? `Failed to load tasks: ${store.loadError}` : `Не удалось загрузить задачи: ${store.loadError}`}</span>
+      <button type="button" onclick={() => void store.loadView(store.currentView, false, true)}>
+        {isEn() ? "Retry" : "Повторить"}
+      </button>
+    </div>
+  {/if}
+
+  {#if quickAddError && !store.mobileQuickAddOpen}
+    <div class="load-err-banner qa-err-banner" role="alert">
+      <span>{isEn() ? `Quick add failed (draft preserved): ${quickAddError}` : `Ошибка добавления (черновик сохранён): ${quickAddError}`}</span>
+      <button type="button" onclick={(e) => void submitQuickAdd(e)}>
+        {isEn() ? "Retry" : "Повторить"}
+      </button>
+    </div>
+  {/if}
+
   {#if store.viewPrefs.view_mode === "kanban"}
-    <KanbanBoard items={sortedItems} />
+    <div class="kanban-shell">
+      <KanbanBoard items={sortedItems} {compactDrawerMode} {onOpenCompactDetail} />
+      {#if store.hasMoreItems}
+        <div class="load-more-wrap">
+          <button class="load-more-btn" onclick={() => store.loadView(store.currentView, true)}>
+            {t("loadMore")}
+          </button>
+        </div>
+      {/if}
+    </div>
   {:else}
     <div
       class="virtual-scroll"
       class:has-bulk-bar={selectedCount > 0}
+      style={selectedCount > 0 ? `--bulk-bar-h: ${bulkBarHeight}px;` : undefined}
       bind:this={scrollEl}
       bind:clientHeight={viewportHeight}
       onscroll={() => {
@@ -1958,14 +2094,6 @@
         <div class="pull-sync-bar" style={`height:${Math.max(28, pullDistance)}px;`}>
           <Icon name="refresh" size={14} color="var(--accent-text)" />
           <span>{pullDistance >= 64 ? t("releaseToSync") : t("pullToRefresh")}</span>
-        </div>
-      {/if}
-      {#if store.loadError}
-        <div class="load-err-banner" role="alert">
-          <span>{isEn() ? `Failed to load tasks: ${store.loadError}` : `Не удалось загрузить задачи: ${store.loadError}`}</span>
-          <button type="button" onclick={() => void store.loadView(store.currentView, false, true)}>
-            {isEn() ? "Retry" : "Повторить"}
-          </button>
         </div>
       {/if}
       {#if sortedItems.length === 0 && !store.loadingItems && !store.loadError}
@@ -2401,57 +2529,63 @@
       class="bulk-bar hairline-panel"
       role="region"
       aria-label={isEn() ? "Bulk actions" : "Массовые действия"}
+      bind:clientHeight={bulkBarHeight}
+      style={`--bulk-bar-h: ${bulkBarHeight}px;`}
       onclick={(e) => e.stopPropagation()}
     >
-      <span class="bulk-cnt tabular">{isEn() ? "Selected:" : "Выбрано:"} {selectedCount}</span>
-      <button type="button" onclick={selectAllInCurrentView} title={isEn() ? "Select all in view (Ctrl+A)" : "Выделить все в списке (Ctrl+A)"}>
-        <Icon name="check-square" size={13} /> {isEn() ? "All" : "Все"}
-      </button>
-      <button type="button" onclick={() => { const d = new Date(); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for today" : "На сегодня"}>
-        <Icon name="sun" size={13} /> {isEn() ? "Today" : "Сегодня"}
-      </button>
-      <button type="button" onclick={() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for tomorrow" : "На завтра"}>
-        <Icon name="sunrise" size={13} /> {isEn() ? "Tomorrow" : "Завтра"}
-      </button>
-      <button type="button" onclick={() => void runBulk("set_due", { due_at: null, all_day: false })} title={isEn() ? "Clear date" : "Убрать дату"}>
-        <Icon name="ban" size={13} /> {isEn() ? "No date" : "Без даты"}
-      </button>
-      <button type="button" onclick={() => void runBulk("set_priority", { priority: "high" })} title={isEn() ? "High priority" : "Высокий приоритет"}>
-        <Icon name="flag" size={13} color="var(--danger)" filled={true} /> {isEn() ? "High" : "Важно"}
-      </button>
-      <div class="bulk-pop-wrap">
-        <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "move" ? "none" : "move")}>
-          <Icon name="folder" size={13} /> {isEn() ? "List" : "Список"}
+      <div class="bulk-bar-head">
+        <span class="bulk-cnt tabular">{isEn() ? "Selected:" : "Выбрано:"} {selectedCount}</span>
+        <button type="button" class="bulk-head-btn" onclick={selectAllInCurrentView} title={isEn() ? "Select all in view (Ctrl+A)" : "Выделить все в списке (Ctrl+A)"}>
+          <Icon name="check-square" size={15} /> {isEn() ? "All" : "Все"}
         </button>
-        {#if bulkSubMode === "move"}
-          <div class="bulk-pop hairline-panel" use:popoverScope={{ id: "bulk-move-pop", open: bulkSubMode === "move", close: () => (bulkSubMode = "none") }}>
-            {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
-              <button type="button" onclick={() => void runBulk("move_list", { list_uid: lst.uid })}>{lst.name}</button>
-            {/each}
-          </div>
-        {/if}
-      </div>
-      <div class="bulk-pop-wrap">
-        <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "tag" ? "none" : "tag")}>
-          <Icon name="tag" size={13} /> {isEn() ? "Tag" : "Метка"}
+        <button type="button" class="bulk-head-btn clear-btn" onclick={() => { selectedUids = {}; bulkSubMode = "none"; }} aria-label={isEn() ? "Clear selection" : "Снять выделение"} title={isEn() ? "Clear selection (Esc)" : "Снять выделение (Esc)"}>
+          <Icon name="close" size={16} />
         </button>
-        {#if bulkSubMode === "tag"}
-          <div class="bulk-pop hairline-panel" use:popoverScope={{ id: "bulk-tag-pop", open: bulkSubMode === "tag", close: () => (bulkSubMode = "none") }}>
-            {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
-              <button type="button" onclick={() => void runBulk("add_tag", { tag: tg.label })}>#{tg.label}</button>
-            {/each}
-          </div>
-        {/if}
       </div>
-      <button type="button" class="ok" onclick={() => void runBulk("complete")} title={isEn() ? "Complete selected" : "Завершить выбранные"}>
-        <Icon name="check" size={13} /> {isEn() ? "Complete" : "Завершить"}
-      </button>
-      <button type="button" class="danger" onclick={() => void runBulk("trash")} title={isEn() ? "Move to Trash" : "В корзину"}>
-        <Icon name="trash" size={13} /> {isEn() ? "Delete" : "Удалить"}
-      </button>
-      <button type="button" class="clear-btn" onclick={() => { selectedUids = {}; bulkSubMode = "none"; }} title={isEn() ? "Clear selection (Esc)" : "Снять выделение (Esc)"}>
-        <Icon name="close" size={13} />
-      </button>
+      <div class="bulk-bar-actions">
+        <button type="button" onclick={() => { const d = new Date(); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for today" : "На сегодня"}>
+          <Icon name="sun" size={16} /> <span>{isEn() ? "Today" : "Сегодня"}</span>
+        </button>
+        <button type="button" onclick={() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for tomorrow" : "На завтра"}>
+          <Icon name="sunrise" size={16} /> <span>{isEn() ? "Tomorrow" : "Завтра"}</span>
+        </button>
+        <button type="button" onclick={() => void runBulk("set_due", { due_at: null, all_day: false })} title={isEn() ? "Clear date" : "Убрать дату"}>
+          <Icon name="ban" size={16} /> <span>{isEn() ? "No date" : "Без даты"}</span>
+        </button>
+        <button type="button" onclick={() => void runBulk("set_priority", { priority: "high" })} title={isEn() ? "High priority" : "Высокий приоритет"}>
+          <Icon name="flag" size={16} color="var(--danger)" filled={true} /> <span>{isEn() ? "High" : "Важно"}</span>
+        </button>
+        <div class="bulk-pop-wrap">
+          <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "move" ? "none" : "move")}>
+            <Icon name="folder" size={16} /> <span>{isEn() ? "List" : "Список"}</span>
+          </button>
+          {#if bulkSubMode === "move"}
+            <div class="bulk-pop hairline-panel" use:viewportClamp use:popoverScope={{ id: "bulk-move-pop", open: bulkSubMode === "move", close: () => (bulkSubMode = "none") }}>
+              {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
+                <button type="button" onclick={() => void runBulk("move_list", { list_uid: lst.uid })}>{lst.name}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        <div class="bulk-pop-wrap">
+          <button type="button" onclick={() => (bulkSubMode = bulkSubMode === "tag" ? "none" : "tag")}>
+            <Icon name="tag" size={16} /> <span>{isEn() ? "Tag" : "Метка"}</span>
+          </button>
+          {#if bulkSubMode === "tag"}
+            <div class="bulk-pop hairline-panel" use:viewportClamp use:popoverScope={{ id: "bulk-tag-pop", open: bulkSubMode === "tag", close: () => (bulkSubMode = "none") }}>
+              {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+                <button type="button" onclick={() => void runBulk("add_tag", { tag: tg.label })}>#{tg.label}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        <button type="button" class="ok" onclick={() => void runBulk("complete")} title={isEn() ? "Complete selected" : "Завершить выбранные"}>
+          <Icon name="check" size={16} /> <span>{isEn() ? "Complete" : "Завершить"}</span>
+        </button>
+        <button type="button" class="danger" onclick={() => void runBulk("trash")} title={isEn() ? "Move to Trash" : "В корзину"}>
+          <Icon name="trash" size={16} /> <span>{isEn() ? "Delete" : "Удалить"}</span>
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -2548,7 +2682,7 @@
     {journalHabit}
   />
 
-  {#if store.appPrefs.mobile_quick_add_bar !== false}
+  {#if store.appPrefs.mobile_quick_add_bar !== false && selectedCount === 0}
   <button
     type="button"
     class="mobile-fab"
@@ -2564,6 +2698,11 @@
     <div class="mqa-scrim" role="presentation" onclick={() => store.closeMobileQuickAdd()}></div>
     <form class="mqa-sheet" onsubmit={submitQuickAdd}>
       <div class="mqa-handle" aria-hidden="true"></div>
+      {#if quickAddError}
+        <div class="load-err-banner qa-err-banner" role="alert" style="margin:0 0 8px;">
+          <span>{isEn() ? `Save failed (draft kept): ${quickAddError}` : `Ошибка сохранения (черновик сохранён): ${quickAddError}`}</span>
+        </div>
+      {/if}
       <div class="mqa-input-wrap">
         <input
           bind:this={mobileQaInputEl}
@@ -3192,6 +3331,51 @@
     background: var(--bg-interactive);
     z-index: 3;
   }
+  .search-return-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 14px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+    flex-shrink: 0;
+  }
+  .sr-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--accent-text);
+    background: transparent;
+    border: 1px solid transparent;
+    text-align: left;
+  }
+  .sr-back-btn:hover {
+    background: var(--bg-interactive);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .sr-close-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+  }
+  .sr-close-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
   .load-err-banner {
     margin: 10px 14px;
     padding: 9px 12px;
@@ -3258,6 +3442,12 @@
     border-color: var(--accent-border);
     background: var(--accent-soft);
   }
+  .kanban-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .bulk-bar {
     position: absolute;
     left: 14px;
@@ -3274,13 +3464,18 @@
     gap: 6px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
+  .bulk-bar-head,
+  .bulk-bar-actions {
+    display: contents;
+  }
   .bulk-cnt {
     font-size: 11.5px;
     font-weight: 700;
     color: var(--accent-text);
     margin-right: 4px;
   }
-  .bulk-bar > button,
+  .bulk-head-btn,
+  .bulk-bar-actions > button,
   .bulk-pop-wrap > button {
     padding: 4px 8px;
     border-radius: 6px;
@@ -3292,17 +3487,18 @@
     align-items: center;
     gap: 4px;
   }
-  .bulk-bar > button:hover,
+  .bulk-head-btn:hover,
+  .bulk-bar-actions > button:hover,
   .bulk-pop-wrap > button:hover {
     color: var(--ink-primary);
     border-color: var(--accent-border);
   }
-  .bulk-bar > button.ok {
+  .bulk-bar-actions > button.ok {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--ink-primary);
   }
-  .bulk-bar > button.danger:hover {
+  .bulk-bar-actions > button.danger:hover {
     color: var(--danger);
     border-color: rgba(255, 77, 109, 0.45);
   }
@@ -3954,28 +4150,47 @@
   }
   :global(html.is-mobile-ui) .mobile-menu-btn {
     display: inline-flex;
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 38px;
+    min-height: 38px;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
   :global(html.is-mobile-ui) .mobile-search-btn,
   :global(html.is-mobile-ui) .mobile-fold-btn {
     display: grid;
-    min-width: 34px;
-    min-height: 34px;
+    min-width: 32px;
+    min-height: 32px;
   }
   :global(html.is-mobile-ui) .pane-header {
-    padding: 6px 10px;
+    padding: 6px 8px;
+    gap: 6px;
     min-height: 50px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     background: var(--bg-canvas);
+  }
+  :global(html.is-mobile-ui) .pane-header .header-left {
+    gap: 5px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  :global(html.is-mobile-ui) .pane-header .header-actions {
+    gap: 3px;
+    flex-shrink: 0;
   }
   :global(html.is-mobile-ui) .pane-header h2 {
     font-size: var(--fs-title-mobile);
     font-weight: 700;
     letter-spacing: -0.01em;
     color: var(--ink-primary);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :global(html.is-mobile-ui) .pane-header h2.mob-title-hidden,
+  .pane-header h2.mob-title-hidden {
+    display: none;
   }
   :global(html.is-mobile-ui) .pane-header .badge {
     background: var(--accent-soft);
@@ -4109,16 +4324,78 @@
     padding-bottom: 98px;
   }
   :global(html.is-mobile-ui) .virtual-scroll.has-bulk-bar {
-    padding-bottom: 184px;
+    padding-bottom: calc(var(--bulk-bar-h, 190px) + 96px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   :global(html.is-mobile-ui) .bulk-bar {
     position: fixed;
-    left: 10px;
-    right: 10px;
+    left: 8px;
+    right: 8px;
     bottom: calc(68px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
     z-index: 62;
+    padding: 12px;
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.62);
+  }
+  :global(html.is-mobile-ui) .bulk-bar-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  :global(html.is-mobile-ui) .bulk-cnt {
+    font-size: 15px;
+    margin-right: auto;
+  }
+  :global(html.is-mobile-ui) .bulk-head-btn {
+    min-height: 40px;
+    padding: 6px 12px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  :global(html.is-mobile-ui) .bulk-head-btn.clear-btn {
+    min-width: 40px;
+    justify-content: center;
+    padding: 6px;
+  }
+  :global(html.is-mobile-ui) .bulk-bar-actions {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  :global(html.is-mobile-ui) .bulk-bar-actions > button,
+  :global(html.is-mobile-ui) .bulk-pop-wrap > button {
+    width: 100%;
+    min-height: 46px;
+    padding: 8px 6px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    justify-content: center;
+    flex-direction: column;
+    gap: 3px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  :global(html.is-mobile-ui) .bulk-pop {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    bottom: calc(var(--bulk-bar-h, 190px) + 78px + var(--mobile-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    max-height: 42dvh;
+    border-radius: 14px;
     padding: 8px;
-    gap: 5px;
+    z-index: 66;
+  }
+  :global(html.is-mobile-ui) .bulk-pop button {
+    min-height: 44px;
+    font-size: 14.5px;
+    padding: 10px 12px;
+    border-radius: 9px;
   }
   .qa-parent-chip {
     max-width: 260px;

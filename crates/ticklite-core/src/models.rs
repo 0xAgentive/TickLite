@@ -479,6 +479,30 @@ pub struct SearchResultItem {
     pub parent_uid: Option<String>,
     #[serde(default)]
     pub all_day: bool,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub checklist_total: i64,
+    #[serde(default)]
+    pub checklist_done: i64,
+    #[serde(default)]
+    pub subtask_total: i64,
+    #[serde(default)]
+    pub subtask_done: i64,
+    #[serde(default)]
+    pub attachment_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullBackupSummaryDto {
+    pub format: String,
+    pub db_size_bytes: u64,
+    pub blob_count: usize,
+    pub total_blob_bytes: u64,
+    pub archive_bytes: u64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

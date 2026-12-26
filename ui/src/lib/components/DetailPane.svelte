@@ -605,17 +605,25 @@
     });
   }
 
+  function applyDetailIfActive(expectedUid: string, updated: ItemDetailDto | null | undefined): boolean {
+    if (!updated) return false;
+    if (store.selectedUid !== expectedUid || updated.uid !== expectedUid) return false;
+    store.selectedDetail = updated;
+    return true;
+  }
+
   async function uploadImageFile(file: File) {
     const det = store.selectedDetail;
     if (!det || uploadingAtt) return;
+    const targetUid = det.uid;
     uploadingAtt = true;
     store.showToast(isEn() ? "Uploading attachment…" : "Загрузка вложения…");
     try {
       const b64 = await fileToBase64(file);
-      const updated = await api.attachClipboardImage(det.uid, file.name || `screenshot_${Date.now()}.png`, b64);
+      const updated = await api.attachClipboardImage(targetUid, file.name || `screenshot_${Date.now()}.png`, b64);
       if (updated) {
-        store.selectedDetail = updated;
-        await store.refreshAfterMutation(det.uid);
+        applyDetailIfActive(targetUid, updated);
+        await store.refreshAfterMutation(targetUid);
         store.showToast(isEn() ? "Image compressed (≤300 KB) and attached" : "Изображение сжато (≤300 КБ) и прикреплено");
       }
     } catch (e) {
@@ -644,6 +652,7 @@
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     e.preventDefault();
+    const targetUid = det.uid;
     const MAX_DROP_BYTES = 10 * 1024 * 1024;
     let attached = 0;
     for (const f of files) {
@@ -661,9 +670,9 @@
         const fallbackName = isImageAttachment(f.type, f.name)
           ? `screenshot_${Date.now()}.png`
           : `file_${Date.now()}.bin`;
-        const updated = await api.attachClipboardImage(det.uid, f.name || fallbackName, b64);
+        const updated = await api.attachClipboardImage(targetUid, f.name || fallbackName, b64);
         if (updated) {
-          store.selectedDetail = updated;
+          applyDetailIfActive(targetUid, updated);
           attached += 1;
         }
       } catch (err) {
@@ -673,7 +682,7 @@
       }
     }
     if (attached > 0) {
-      await store.refreshAfterMutation(det.uid);
+      await store.refreshAfterMutation(targetUid);
       store.showToast(isEn() ? `Attached files: ${attached}` : `Прикреплено файлов: ${attached}`);
     }
   }
@@ -682,11 +691,12 @@
     e.stopPropagation();
     const det = store.selectedDetail;
     if (!det) return;
+    const targetUid = det.uid;
     try {
-      const updated = await api.deleteAttachment(det.uid, attId);
+      const updated = await api.deleteAttachment(targetUid, attId);
       if (updated) {
-        store.selectedDetail = updated;
-        await store.refreshAfterMutation(det.uid);
+        applyDetailIfActive(targetUid, updated);
+        await store.refreshAfterMutation(targetUid);
         store.showToast(isEn() ? "Attachment deleted" : "Вложение удалено");
       }
     } catch (err) {
@@ -729,14 +739,16 @@
   }
 
   async function handleChecklistToggle(itemUid: string, chkId: string) {
-    const prevDone = store.selectedDetail?.checklist.find((c) => c.id === chkId)?.completed ?? false;
+    const prevDone = store.selectedDetail?.uid === itemUid
+      ? (store.selectedDetail.checklist.find((c) => c.id === chkId)?.completed ?? false)
+      : false;
     store.markLocalMutation();
     const updated = await api.toggleChecklistItem(itemUid, chkId);
     const nowDone = updated?.checklist.find((c) => c.id === chkId)?.completed ?? false;
     if (!prevDone && nowDone) {
       store.playDoneSound();
     }
-    store.selectedDetail = updated;
+    applyDetailIfActive(itemUid, updated);
     store.invalidateCache();
     await Promise.all([
       store.refreshSidebar(),
@@ -787,17 +799,19 @@
     const trimmed = editingChkTitle.trim();
     editingChkId = null;
     if (!trimmed) return;
-    const cur = store.selectedDetail?.checklist.find((c) => c.id === chkId);
+    const cur = store.selectedDetail?.uid === itemUid ? store.selectedDetail.checklist.find((c) => c.id === chkId) : null;
     if (!cur || cur.title === trimmed) return;
     store.markLocalMutation();
-    store.selectedDetail = await api.updateChecklistItemTitle(itemUid, chkId, trimmed);
+    const updated = await api.updateChecklistItemTitle(itemUid, chkId, trimmed);
+    applyDetailIfActive(itemUid, updated);
     store.invalidateCache();
     store.scheduleAutoSync();
   }
 
   async function reorderChecklistByIds(itemUid: string, ids: string[]) {
     store.markLocalMutation();
-    store.selectedDetail = await api.reorderChecklistItems(itemUid, ids);
+    const updated = await api.reorderChecklistItems(itemUid, ids);
+    applyDetailIfActive(itemUid, updated);
     store.invalidateCache();
     store.scheduleAutoSync();
   }
@@ -1097,9 +1111,10 @@
     titleNlpPreview = null;
 
     const base = store.selectedDetail ?? det;
+    const targetUid = base.uid;
     store.markLocalMutation();
     const updated = await api.upsertItem({
-      uid: base.uid,
+      uid: targetUid,
       kind: base.kind,
       title: nextTitle,
       desc: base.desc,
@@ -1117,14 +1132,19 @@
       repeat_rrule: nextRepeat,
       reminders: [...remindersDraft],
     });
-    dirtyFields.clear();
-    dirtyUid = null;
-    saveErrorMsg = null;
-    saveStatus = "idle";
-    lastLoadedUpdatedAt = updated.updated_at ?? "";
-    lastBaseDetail = updated;
-    store.selectedDetail = updated;
-    await store.refreshAfterMutation(det.uid);
+    if (updated?.uid) {
+      store.removeFailedDetachedSave(updated.uid);
+    }
+    if (store.selectedUid === targetUid && updated?.uid === targetUid) {
+      dirtyFields.clear();
+      dirtyUid = null;
+      saveErrorMsg = null;
+      saveStatus = "idle";
+      lastLoadedUpdatedAt = updated.updated_at ?? "";
+      lastBaseDetail = updated;
+      store.selectedDetail = updated;
+    }
+    await store.refreshAfterMutation(targetUid);
     store.showToast(isEn() ? "Date/tags from title applied" : "Дата/метки из заголовка применены");
   }
 
@@ -1498,10 +1518,14 @@
   async function saveChecklistReminder(chkId: string) {
     const det = store.selectedDetail;
     if (!det) return;
+    const targetUid = det.uid;
     const iso = chkRemDraft ? new Date(chkRemDraft).toISOString() : null;
     chkRemEditId = null;
-    store.selectedDetail = await api.setChecklistReminder(det.uid, chkId, iso);
-    activityList = await api.listItemActivity(det.uid, 30);
+    const updated = await api.setChecklistReminder(targetUid, chkId, iso);
+    if (applyDetailIfActive(targetUid, updated)) {
+      const act = await api.listItemActivity(targetUid, 30);
+      if (store.selectedUid === targetUid) activityList = act;
+    }
     store.showToast(isEn() ? (iso ? "Checklist reminder set" : "Reminder removed") : (iso ? "Напоминание чек-листа установлено" : "Напоминание снято"));
   }
 
@@ -1622,11 +1646,12 @@
     fields: Set<DirtyField>,
     drafts: DraftSnapshot,
   ) {
+    const payload = buildPayloadFromDrafts(base, fields, drafts);
     try {
-      const payload = buildPayloadFromDrafts(base, fields, drafts);
       const contentOnly = fields.size === 1 && fields.has("content");
       store.markLocalMutation();
       await api.upsertItem(payload);
+      store.removeFailedDetachedSave(base.uid);
       store.invalidateCache();
       if (!contentOnly) {
         await Promise.all([
@@ -1637,9 +1662,39 @@
       store.scheduleAutoSync();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      store.recordFailedDetachedSave({
+        uid: base.uid,
+        title: base.title,
+        error: msg,
+        payload,
+        fields: Array.from(fields),
+        drafts,
+      });
       store.showToast(isEn() ? `Save failed for "${base.title}": ${msg}` : `Ошибка сохранения «${base.title}»: ${msg}`);
     }
   }
+
+  $effect(() => {
+    const req = store.restoreDraftRequest;
+    if (!req || store.selectedDetail?.uid !== req.uid) return;
+    store.restoreDraftRequest = null;
+    titleDraft = req.drafts.title;
+    contentDraft = req.drafts.content;
+    priorityDraft = req.drafts.priority;
+    startDraft = req.drafts.startDraft;
+    dueDraft = req.drafts.dueDraft;
+    allDayDraft = req.drafts.allDayDraft;
+    timezoneDraft = req.drafts.timezone;
+    repeatDraft = req.drafts.repeatDraft;
+    remindersDraft = [...req.drafts.reminders];
+    dirtyUid = req.uid;
+    dirtyFields.clear();
+    for (const f of req.fields) dirtyFields.add(f as DirtyField);
+    lastBaseDetail = store.selectedDetail;
+    saveErrorMsg = req.error;
+    saveStatus = "error";
+    mountEditor(req.drafts.content);
+  });
 
   async function flushPendingSave() {
     clearTimeout(saveTimer);
@@ -1653,13 +1708,15 @@
     if (!base) return;
     const sentFields = new Set(dirtyFields);
     const sentGen = editGen;
-    const payload = buildPayloadFromDrafts(base, sentFields, snapshotDrafts());
+    const sentDrafts = snapshotDrafts();
+    const payload = buildPayloadFromDrafts(base, sentFields, sentDrafts);
     const contentOnly = sentFields.size === 1 && sentFields.has("content");
     savingInFlight = true;
     saveStatus = "saving";
     try {
       store.markLocalMutation();
       const updated = await api.upsertItem(payload);
+      store.removeFailedDetachedSave(updated.uid);
       lastBaseDetail = updated;
       if (sentGen === editGen && dirtyUid === updated.uid) {
         dirtyFields.clear();
@@ -1669,13 +1726,14 @@
       } else if (dirtyUid === updated.uid) {
         pendingFlushAgain = true;
       }
-      if (store.selectedDetail?.uid === updated.uid) {
+      if (store.selectedUid === updated.uid && store.selectedDetail?.uid === updated.uid) {
         lastLoadedUpdatedAt = updated.updated_at ?? "";
         if (sentGen === editGen) {
-          store.selectedDetail = updated;
+          applyDetailIfActive(updated.uid, updated);
         }
         if (activityOpen) {
-          activityList = await api.listItemActivity(updated.uid, 30);
+          const act = await api.listItemActivity(updated.uid, 30);
+          if (store.selectedUid === updated.uid) activityList = act;
         }
       }
       store.invalidateCache();
@@ -1688,8 +1746,19 @@
       store.scheduleAutoSync();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      saveErrorMsg = msg;
-      saveStatus = "error";
+      if (store.selectedUid === base.uid) {
+        saveErrorMsg = msg;
+        saveStatus = "error";
+      } else {
+        store.recordFailedDetachedSave({
+          uid: base.uid,
+          title: base.title,
+          error: msg,
+          payload,
+          fields: Array.from(sentFields),
+          drafts: sentDrafts,
+        });
+      }
     } finally {
       savingInFlight = false;
       if (pendingFlushAgain && dirtyFields.size > 0 && dirtyUid && !saveErrorMsg) {
@@ -1723,9 +1792,11 @@
     const det = store.selectedDetail;
     const t = newCheckTitle.trim();
     if (!det || !t) return;
+    const targetUid = det.uid;
     newCheckTitle = "";
     store.markLocalMutation();
-    store.selectedDetail = await api.addChecklistItem(det.uid, t);
+    const updated = await api.addChecklistItem(targetUid, t);
+    applyDetailIfActive(targetUid, updated);
     store.invalidateCache();
     await Promise.all([
       store.refreshSidebar(),
@@ -1755,8 +1826,10 @@
       uploadingAtt = true;
       store.showToast(isEn() ? "Uploading attachment…" : "Загрузка вложения…");
       try {
-        store.selectedDetail = await api.attachFileToItem(det.uid, picked);
-        await store.refreshAfterMutation(det.uid);
+        const targetUid = det.uid;
+        const updated = await api.attachFileToItem(targetUid, picked);
+        applyDetailIfActive(targetUid, updated);
+        await store.refreshAfterMutation(targetUid);
         store.showToast(isEn() ? "File attached" : "Файл прикреплён");
       } catch (e) {
         store.showToast(isEn() ? `Attachment error: ${e}` : `Ошибка прикрепления: ${e}`);
@@ -2135,6 +2208,58 @@
         ontouchcancel={onDialogHandleTouchEnd}
       >
         <span></span>
+      </div>
+    {/if}
+
+    {#if !standalone && store.searchSession.active}
+      <div class="search-return-bar" role="region" aria-label={isEn() ? "Return to search" : "Вернуться к поиску"}>
+        <button
+          type="button"
+          class="sr-back-btn"
+          onclick={() => store.returnToSearch()}
+        >
+          <Icon name="arrow-left" size={14} strokeWidth={2.2} />
+          <span class="truncate">
+            {#if store.searchSession.query.trim()}
+              {isEn()
+                ? `Back to search: "${store.searchSession.query}"`
+                : `К поиску: «${store.searchSession.query}»`}
+            {:else}
+              {isEn() ? "Back to search results" : "К результатам поиска"}
+            {/if}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="sr-close-btn"
+          onclick={() => store.clearSearchSession()}
+          aria-label={isEn() ? "Dismiss search bar" : "Скрыть строку поиска"}
+          title={isEn() ? "Dismiss search session" : "Закрыть сессию поиска"}
+        >
+          <Icon name="close" size={13} />
+        </button>
+      </div>
+    {/if}
+
+    {#if store.failedDetachedSaves.length > 0}
+      {@const fds = store.failedDetachedSaves[0]}
+      <div class="detached-err-banner" role="alert">
+        <span class="truncate">
+          {isEn()
+            ? `Unsaved draft for "${fds.title}": ${fds.error}`
+            : `Не сохранился черновик «${fds.title}»: ${fds.error}`}
+        </span>
+        <div class="deb-acts">
+          <button type="button" onclick={() => void store.retryFailedDetachedSave(fds.uid)}>
+            {isEn() ? "Retry" : "Повторить"}
+          </button>
+          <button type="button" onclick={() => void store.reopenFailedDetachedSave(fds.uid)}>
+            {isEn() ? "Open draft" : "Открыть"}
+          </button>
+          <button type="button" class="ghost" onclick={() => store.removeFailedDetachedSave(fds.uid)}>
+            ×
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -3164,8 +3289,10 @@
                 class="del-mini"
                 class:mob-chk-act={platform.caps.is_mobile}
                 onclick={async () => {
+                  const targetUid = det.uid;
                   store.markLocalMutation();
-                  store.selectedDetail = await api.deleteChecklistItem(det.uid, chk.id);
+                  const updated = await api.deleteChecklistItem(targetUid, chk.id);
+                  applyDetailIfActive(targetUid, updated);
                   store.invalidateCache();
                   await Promise.all([
                     store.refreshSidebar(),
@@ -3709,6 +3836,93 @@
   }
   .hdr-pomo-sub:hover {
     background: rgba(var(--accent-rgb), 0.16);
+  }
+  .search-return-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+    flex-shrink: 0;
+  }
+  .sr-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--accent-text);
+    background: transparent;
+    border: 1px solid transparent;
+    text-align: left;
+  }
+  .sr-back-btn:hover {
+    background: var(--bg-interactive);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .sr-close-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+  }
+  .sr-close-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
+  }
+  .detached-err-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    background: rgba(255, 77, 109, 0.14);
+    border-bottom: 1px solid rgba(255, 77, 109, 0.42);
+    color: var(--ink-primary);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .deb-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .deb-acts button {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .deb-acts button:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
+  }
+  .deb-acts button.ghost {
+    padding: 3px 7px;
+    background: transparent;
+    border-color: transparent;
+    color: var(--ink-secondary);
+  }
+  .deb-acts button.ghost:hover {
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
   }
   .hdr-pomo-open {
     height: 100%;
@@ -5094,6 +5308,8 @@
     min-height: 50px;
     padding: 4px 8px;
     gap: 4px;
+    row-gap: 4px;
+    flex-wrap: wrap;
     background: var(--bg-sidebar);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     flex-shrink: 0;

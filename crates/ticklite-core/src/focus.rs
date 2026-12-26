@@ -204,6 +204,29 @@ impl FocusStateMachine {
         transitions
     }
 
+    pub fn set_mode_with_save(
+        &mut self,
+        mode: FocusMode,
+        save: bool,
+    ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
+        let saved_evt = if save
+            && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch)
+            && self.elapsed_secs > 0
+        {
+            Some(FocusCompletionEvent {
+                item_uid: self.linked_item_uid.clone(),
+                mode: self.mode,
+                duration_secs: self.elapsed_secs,
+                phase_finished: self.phase,
+                transitions: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let transitions = self.set_mode(mode);
+        (saved_evt, transitions)
+    }
+
     pub fn take_segment_if_meaningful(&mut self, min_secs: u32) -> Option<FocusCompletionEvent> {
         let is_work = matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch);
         if !is_work || self.elapsed_secs < min_secs {
@@ -1190,6 +1213,55 @@ mod tests {
         assert_eq!(sm.phase, FocusPhase::ShortBreak);
         assert_eq!(sm.target_secs, 60);
         assert!(sm.running);
+    }
+
+    #[test]
+    fn bl162_set_mode_with_save_records_or_discards_segment() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 25;
+        let mut sm = FocusStateMachine::new(cfg);
+
+        // Focus -> Stopwatch with save=true emits completed segment and resets cleanly
+        sm.start_focus(Some("t-pomo".into()), Some("Deep work".into()));
+        for _ in 0..120 {
+            sm.tick_one_sec();
+        }
+        let (saved_pomo, tr_pomo) = sm.set_mode_with_save(FocusMode::Stopwatch, true);
+        let seg = saved_pomo.expect("expected saved focus segment");
+        assert_eq!(seg.item_uid.as_deref(), Some("t-pomo"));
+        assert_eq!(seg.mode, FocusMode::Pomodoro);
+        assert_eq!(seg.phase_finished, FocusPhase::Focus);
+        assert_eq!(seg.duration_secs, 120);
+        assert!(tr_pomo.iter().any(|t| t.signal == FocusSignal::PomoStop));
+        assert_eq!(sm.mode, FocusMode::Stopwatch);
+        assert_eq!(sm.phase, FocusPhase::Idle);
+        assert!(!sm.running);
+        assert_eq!(sm.elapsed_secs, 0);
+
+        // Stopwatch -> Pomodoro with save=true emits stopwatch segment
+        sm.start_stopwatch(Some("t-sw".into()), Some("Stopwatch work".into()));
+        for _ in 0..95 {
+            sm.tick_one_sec();
+        }
+        let (saved_sw, _) = sm.set_mode_with_save(FocusMode::Pomodoro, true);
+        let seg2 = saved_sw.expect("expected saved stopwatch segment");
+        assert_eq!(seg2.item_uid.as_deref(), Some("t-sw"));
+        assert_eq!(seg2.mode, FocusMode::Stopwatch);
+        assert_eq!(seg2.phase_finished, FocusPhase::Stopwatch);
+        assert_eq!(seg2.duration_secs, 95);
+        assert_eq!(sm.mode, FocusMode::Pomodoro);
+        assert_eq!(sm.target_secs, 25 * 60);
+
+        // Focus -> Stopwatch with save=false discards elapsed work
+        sm.start_focus(Some("t-disc".into()), Some("Discard me".into()));
+        for _ in 0..60 {
+            sm.tick_one_sec();
+        }
+        let (discarded, _) = sm.set_mode_with_save(FocusMode::Stopwatch, false);
+        assert!(discarded.is_none());
+        assert_eq!(sm.mode, FocusMode::Stopwatch);
+        assert_eq!(sm.phase, FocusPhase::Idle);
+        assert_eq!(sm.elapsed_secs, 0);
     }
 }
 

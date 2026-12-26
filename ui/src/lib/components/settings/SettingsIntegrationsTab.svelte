@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+  import { open as openFileDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
     api,
     defaultAppPrefs,
@@ -1213,8 +1213,76 @@
 
 {#if platform.caps.is_desktop}
   <div class="st-card">
-    <div class="card-title">{isEn() ? "TickLite backup archive (Portable Vault v2)" : "Собственный резервный архив TickLite (Portable Vault v2)"}</div>
-    <div class="st-note">{isEn() ? "Full open backup of all TickLite entities and notes in NDJSON and Markdown formats." : "Полный открытый бэкап всех сущностей и заметок TickLite в формате NDJSON и Markdown."}</div>
+    <div class="card-title">{isEn() ? "Full TickLite Backup & Restore (.tlbackup)" : "Полный бэкап и восстановление TickLite (.tlbackup)"}</div>
+    <div class="st-note">
+      {isEn()
+        ? "Single SHA-256 verified archive containing a consistent SQLite database snapshot (tasks, notes, checklists, habits, journal, focus logs, templates, filters, window groups, settings) plus all local attachment files."
+        : "Единый архив с проверкой SHA-256: согласованный снимок SQLite-базы (задачи, заметки, чек-листы, привычки, дневник, история фокуса, шаблоны, фильтры, группы окон, настройки) и все локальные файлы вложений."}
+    </div>
+    <div class="btn-row">
+      <button
+        type="button"
+        class="btn primary"
+        onclick={async () => {
+          try {
+            const target = await saveDialog({
+              defaultPath: `ticklite-backup-${new Date().toISOString().slice(0, 10)}.tlbackup`,
+              filters: [{ name: "TickLite Full Backup", extensions: ["tlbackup"] }],
+            });
+            if (!target) return;
+            const sum = await api.exportFullBackup(target);
+            store.showToast(
+              isEn()
+                ? `Backup saved (${Math.max(1, Math.round(sum.archive_bytes / 1024))} KB, ${sum.blob_count} files)`
+                : `Бэкап сохранён (${Math.max(1, Math.round(sum.archive_bytes / 1024))} КБ, файлов: ${sum.blob_count})`,
+            );
+          } catch (e) {
+            store.showToast(isEn() ? `Backup failed: ${e}` : `Ошибка бэкапа: ${e}`);
+          }
+        }}
+      >
+        {isEn() ? "Create Full Backup (.tlbackup)" : "Создать полный бэкап (.tlbackup)"}
+      </button>
+      <button
+        type="button"
+        class="btn"
+        onclick={async () => {
+          try {
+            const picked = await openFileDialog({
+              multiple: false,
+              filters: [{ name: "TickLite Full Backup", extensions: ["tlbackup"] }],
+            });
+            if (typeof picked !== "string" || !picked) return;
+            const confirmed = window.confirm(
+              isEn()
+                ? "Restore full backup over current workspace? Current local data will be replaced after SHA-256 & integrity verification."
+                : "Восстановить полный бэкап поверх текущего пространства? Текущие локальные данные будут заменены после проверки SHA-256 и целостности.",
+            );
+            if (!confirmed) return;
+            const sum = await api.restoreFullBackup(picked);
+            await store.reloadWorkspace();
+            store.showToast(
+              isEn()
+                ? `Restored (${sum.blob_count} files)`
+                : `Восстановлено (файлов: ${sum.blob_count})`,
+            );
+          } catch (e) {
+            store.showToast(isEn() ? `Restore failed: ${e}` : `Ошибка восстановления: ${e}`);
+          }
+        }}
+      >
+        {isEn() ? "Restore Full Backup" : "Восстановить из .tlbackup"}
+      </button>
+    </div>
+  </div>
+
+  <div class="st-card">
+    <div class="card-title">{isEn() ? "Portable Vault v2 (NDJSON / Markdown)" : "Портативный экспорт (Portable Vault v2 · NDJSON / Markdown)"}</div>
+    <div class="st-note">
+      {isEn()
+        ? "Open text export/import for lists, sections, tags, tasks, notes, checklists, habits, and check-ins. Excludes binary attachment files, focus session logs, habit journal, templates, filters, window groups, and local settings — use Full Backup (.tlbackup) above for complete recovery."
+        : "Открытый текстовый экспорт/импорт списков, секций, меток, задач, заметок, чек-листов, привычек и отметок. Не включает бинарные файлы вложений, журнал фокуса, дневник привычек, шаблоны, фильтры, группы окон и локальные настройки — для полного восстановления используйте .tlbackup выше."}
+    </div>
     <label class="field">
       <span>{isEn() ? "Path to entities.ndjson (import / export):" : "Путь к файлу entities.ndjson (импорт / экспорт):"}</span>
       <input type="text" bind:value={ndjsonPath} placeholder={isEn() ? "e.g. D:\\Backups\\TickLite\\entities.ndjson" : "Например: D:\\Backups\\TickLite\\entities.ndjson"} />

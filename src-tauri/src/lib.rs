@@ -35,7 +35,8 @@ use ticklite_core::{
     AiProposalResponseDto, AiRunRecordDto, AppPrefsDto, AppUpdateInfoDto, BulkItemActionDto,
     CloudShareDto, CustomFilterDto, Database, DatePresetDto, DemoModeStatusDto,
     DesktopWindowInfoDto, ExternalCalendarEventDto, FocusConfig, FocusImportSummaryDto,
-    FocusLogEntryDto, FocusSnapshot, FocusStateMachine, FocusTransition, HabitJournalEntryDto,
+    FocusLogEntryDto, FocusSnapshot, FocusStateMachine, FocusTransition, FullBackupSummaryDto,
+    HabitJournalEntryDto,
     HabitSaveInputDto, ImportSummary, IntegrationConnectionDto, ItemActivityDto, ItemDetailDto,
     ItemSummaryDto, ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto,
     PlatformCapabilitiesDto, RuntimePathsDto, SearchHistoryEntryDto, SearchResponseDto,
@@ -1847,6 +1848,28 @@ fn focus_action(
                 };
                 transitions = focus.set_mode(target_mode);
             }
+            "set_mode_save" => {
+                let target_mode = if item_title.as_deref() == Some("stopwatch") || item_uid.as_deref() == Some("stopwatch") {
+                    ticklite_core::FocusMode::Stopwatch
+                } else {
+                    ticklite_core::FocusMode::Pomodoro
+                };
+                let prev_title = focus.linked_item_title.clone();
+                let (saved_opt, tr) = focus.set_mode_with_save(target_mode, true);
+                if let Some(evt) = saved_opt {
+                    let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
+                    match db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s) {
+                        Ok(_) => {
+                            auto_saved_info = Some((prev_title, evt.duration_secs));
+                        }
+                        Err(e) => {
+                            diag::log_err("cmd.focus_action.set_mode_save", &e);
+                            return Err(format!("Не удалось сохранить сессию фокуса: {e}"));
+                        }
+                    }
+                }
+                transitions = tr;
+            }
             "switch_task" => {
                 let prev_title = focus.linked_item_title.clone();
                 if let Some(evt) = focus.switch_task_with_segment(item_uid, item_title, 60) {
@@ -3118,6 +3141,75 @@ async fn export_markdown_vault(state: State<'_, SharedState>, out_dir: String) -
 }
 
 #[tauri::command]
+async fn export_full_backup(
+    state: State<'_, SharedState>,
+    out_path: String,
+) -> Result<FullBackupSummaryDto, String> {
+    let (db_path, dev_id, att_dir) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        (
+            db.db_path().to_path_buf(),
+            db.device_id().to_string(),
+            state.data_dir.join("attachments"),
+        )
+    };
+    tokio::task::spawn_blocking(move || -> anyhow::Result<FullBackupSummaryDto> {
+        let wdb = Database::open(&db_path, &dev_id)?;
+        wdb.export_full_backup_archive(&att_dir, std::path::Path::new(&out_path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_full_backup(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    archive_path: String,
+) -> Result<FullBackupSummaryDto, String> {
+    if state.demo_mode.load(Ordering::SeqCst) {
+        return Err("Сначала выйдите из демо-режима перед восстановлением бэкапа".into());
+    }
+    let db_arc = Arc::clone(&state.db);
+    let focus_arc = Arc::clone(&state.focus);
+    let personal_db = state.personal_db_path.clone();
+    let att_dir = state.data_dir.join("attachments");
+    let summary = tokio::task::spawn_blocking(move || -> Result<FullBackupSummaryDto, String> {
+        let mut focus = focus_arc.lock().map_err(|e| e.to_string())?;
+        let mut db = db_arc.lock().map_err(|e| e.to_string())?;
+        let dev_id = db.device_id().to_string();
+        // Open a temporary in-memory handle so the live SQLite file handle is released before atomic replacement on Windows.
+        let placeholder = Database::open_in_memory(&dev_id).map_err(|e| e.to_string())?;
+        let old_db = std::mem::replace(&mut *db, placeholder);
+        drop(old_db);
+        let restore_res = Database::restore_full_backup_archive(
+            std::path::Path::new(&archive_path),
+            &personal_db,
+            &att_dir,
+        );
+        // Always reopen the live personal DB handle (even if restore validation failed before touching disk).
+        let reopened = match Database::open(&personal_db, &dev_id) {
+            Ok(conn) => conn,
+            Err(open_err) => {
+                diag::log_err("cmd.restore_full_backup.reopen", &open_err);
+                return Err(format!(
+                    "Критическая ошибка переоткрытия БД после восстановления: {open_err}. Перезапустите TickLite."
+                ));
+            }
+        };
+        let cfg = reopened.load_focus_config().unwrap_or_default();
+        *focus = FocusStateMachine::new(cfg);
+        *db = reopened;
+        restore_res.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    emit_items_changed(&app, "full_restore");
+    Ok(summary)
+}
+
+#[tauri::command]
 async fn push_full_snapshot(state: State<'_, SharedState>) -> Result<SyncSnapshotStats, String> {
     if state.demo_mode.load(Ordering::SeqCst) {
         return Err("Синхронизация с VPS отключена в демо-режиме".into());
@@ -3131,9 +3223,9 @@ async fn push_full_snapshot(state: State<'_, SharedState>) -> Result<SyncSnapsho
     if endpoint.is_empty() {
         return Err("URL сервера синхронизации не задан".into());
     }
-    let (gz_bytes, stats) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, SyncSnapshotStats)> {
-        let sync_db = Database::open(&db_path, &dev_id)?;
-        sync_db.export_sync_snapshot_gz()
+    let (gz_bytes, stats, _base_seq) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, SyncSnapshotStats, i64)> {
+        let mut sync_db = Database::open(&db_path, &dev_id)?;
+        sync_db.export_sync_snapshot_gz_with_seq()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3175,16 +3267,36 @@ async fn pull_full_snapshot(app: AppHandle, state: State<'_, SharedState>) -> Re
     else {
         return Ok(None);
     };
-    let stats = tokio::task::spawn_blocking(move || -> anyhow::Result<SyncSnapshotStats> {
-        let mut sync_db = Database::open(&db_path, &dev_id)?;
+    let db_path_c = db_path.clone();
+    let dev_id_c = dev_id.clone();
+    let mut stats = tokio::task::spawn_blocking(move || -> anyhow::Result<SyncSnapshotStats> {
+        let mut sync_db = Database::open(&db_path_c, &dev_id_c)?;
         let mut st = sync_db.import_sync_snapshot_gz(&gz_bytes)?;
         st.server_seq = seq;
         sync_db.set_setting("sync_last_seq", &seq.to_string())?;
+        sync_db.set_setting("bg_reminder_last_seq", &seq.to_string())?;
         Ok(st)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+
+    // BL-158: Immediately pull any delta ops > snapshot base_seq so concurrent writes are never skipped.
+    // Note: import_sync_snapshot_gz clears local op_log so run_sync_cycle only pulls tail deltas.
+    let db_path_tail = db_path.clone();
+    let dev_id_tail = dev_id.clone();
+    let mut sync_db = tokio::task::spawn_blocking(move || Database::open(&db_path_tail, &dev_id_tail))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    match run_sync_cycle(&mut sync_db, &endpoint, &token).await {
+        Ok(report) => {
+            stats.server_seq = report.server_seq;
+        }
+        Err(e) => {
+            diag::log_err("cmd.pull_full_snapshot_tail_sync", &e);
+        }
+    }
     emit_items_changed(&app, "snapshot_pull");
     Ok(Some(stats))
 }
@@ -3286,6 +3398,7 @@ async fn login_sync_account(
         .unwrap_or_default();
     if !prev_tenant.is_empty() && prev_tenant != resp.tenant_id {
         let _ = db.set_setting("sync_last_seq", "0");
+        let _ = db.set_setting("bg_reminder_last_seq", "0");
     }
     db.set_setting("sync_endpoint", &ep).map_err(|e| e.to_string())?;
     db.set_setting("sync_token", &resp.token).map_err(|e| e.to_string())?;
@@ -3343,6 +3456,7 @@ async fn logout_sync_account(state: State<'_, SharedState>) -> Result<bool, Stri
         "sync_account_label",
         "sync_tenant_id",
         "sync_last_seq",
+        "bg_reminder_last_seq",
     ] {
         let _ = db.set_setting(key, "");
     }
@@ -4924,6 +5038,8 @@ pub fn run() {
             import_portable_vault,
             export_portable_ndjson,
             export_markdown_vault,
+            export_full_backup,
+            restore_full_backup,
             push_full_snapshot,
             pull_full_snapshot,
             get_sync_config,

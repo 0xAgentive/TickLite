@@ -26,6 +26,7 @@ pub const LOCAL_ONLY_SETTINGS_KEYS: &[&str] = &[
     "sync_endpoint",
     "sync_token",
     "sync_last_seq",
+    "bg_reminder_last_seq",
     "vault_attachments_root",
     "telegram_prefs",
     "window_dock_pos",
@@ -844,6 +845,13 @@ impl Database {
                 entity_uid TEXT NOT NULL,
                 hlc_lex TEXT NOT NULL,
                 PRIMARY KEY (entity_type, entity_uid)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_item_field_hlc (
+                item_uid TEXT NOT NULL,
+                field_group TEXT NOT NULL,
+                hlc_lex TEXT NOT NULL,
+                PRIMARY KEY (item_uid, field_group)
             );
 
             CREATE TABLE IF NOT EXISTS op_log (
@@ -2542,10 +2550,16 @@ impl Database {
 
         let sql = format!(
             "SELECT i.uid, i.title,
-                    snippet(items_fts, 3, '[', ']', '…', 12) AS snip,
+                    snippet(items_fts, -1, '[', ']', '…', 12) AS snip,
                     i.status, i.kind, i.list_uid,
                     COALESCE(i.list_name, (SELECT name FROM lists l WHERE l.uid = i.list_uid)),
-                    i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day
+                    i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day,
+                    i.completed_at, i.created_at,
+                    (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid) AS chk_total,
+                    (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid AND c.completed = 1) AS chk_done,
+                    (SELECT COUNT(*) FROM items s WHERE s.parent_uid = i.uid AND s.status != 'trashed') AS sub_total,
+                    (SELECT COUNT(*) FROM items s WHERE s.parent_uid = i.uid AND s.status = 'completed') AS sub_done,
+                    (SELECT COUNT(*) FROM attachments a WHERE a.item_uid = i.uid) AS att_count
              FROM items_fts
              JOIN items i ON i.rowid = items_fts.rowid
              WHERE items_fts MATCH ?1 AND {status_filter}
@@ -2573,6 +2587,13 @@ impl Database {
                     tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
                     parent_uid: r.get(11)?,
                     all_day: r.get::<_, i64>(12).unwrap_or(0) != 0,
+                    completed_at: r.get(13)?,
+                    created_at: r.get(14)?,
+                    checklist_total: r.get(15)?,
+                    checklist_done: r.get(16)?,
+                    subtask_total: r.get(17)?,
+                    subtask_done: r.get(18)?,
+                    attachment_count: r.get(19)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2586,18 +2607,44 @@ impl Database {
     pub fn upsert_item(&mut self, input: UpsertItemInput) -> Result<ItemDetailDto> {
         let now = Utc::now().to_rfc3339();
         let uid = input.uid.unwrap_or_else(|| Uuid::now_v7().simple().to_string());
-        let is_existing: Option<(String, Option<String>, Option<i64>)> = self
+        let is_existing: Option<(
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<String>,
+            String,
+            Option<String>,
+        )> = self
             .conn
             .query_row(
-                "SELECT status, created_at, sort_order FROM items WHERE uid = ?1",
+                "SELECT status, created_at, sort_order, start_at, due_at, all_day, timezone, COALESCE(reminders_json, '[]'), repeat_rrule
+                 FROM items WHERE uid = ?1",
                 [&uid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
             )
             .optional()?;
 
         let is_new = is_existing.is_none();
+        let prev_schedule = is_existing
+            .as_ref()
+            .map(|r| (r.0.clone(), r.3.clone(), r.4.clone(), r.5, r.6.clone(), r.7.clone(), r.8.clone()));
         let (status, created_at, sort_order) = match is_existing {
-            Some((st, cr, so)) => (st, cr.unwrap_or_else(|| now.clone()), so),
+            Some((st, cr, so, ..)) => (st, cr.unwrap_or_else(|| now.clone()), so),
             None => {
                 let insert_pos = self
                     .get_app_prefs()
@@ -2768,7 +2815,19 @@ impl Database {
             )?;
         }
 
-        Self::rebuild_pending_reminders_for_item_tx(&tx, &uid)?;
+        let new_schedule = (
+            status.clone(),
+            input.start_at.clone(),
+            input.due_at.clone(),
+            all_day,
+            input.timezone.clone(),
+            rem_json.clone(),
+            input.repeat_rrule.clone(),
+        );
+        let schedule_changed = is_new || prev_schedule.as_ref() != Some(&new_schedule);
+        if schedule_changed {
+            Self::rebuild_pending_reminders_for_item_tx(&tx, &uid)?;
+        }
         Self::record_activity_conn(
             &tx,
             &uid,
@@ -5511,13 +5570,8 @@ impl Database {
             return Ok(0);
         }
         let mut processed = 0usize;
-        for (row_id, action, item_uid, created_at) in pending {
+        for (row_id, action, item_uid, _created_at) in pending {
             if (action == "complete" || action == "cancel") && !item_uid.trim().is_empty() {
-                let ts = if created_at.trim().is_empty() {
-                    Utc::now().to_rfc3339()
-                } else {
-                    created_at.clone()
-                };
                 let status_opt: Option<String> = self
                     .conn
                     .query_row(
@@ -5534,30 +5588,7 @@ impl Database {
                             processed += 1;
                         }
                     } else {
-                        let hlc = self.next_hlc();
-                        let tx = self.conn.savepoint()?;
-                        tx.execute(
-                            "UPDATE items SET status = 'cancelled', updated_at = ?2 WHERE uid = ?1",
-                            params![item_uid, ts],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'",
-                            [&item_uid],
-                        )?;
-                        Self::record_activity_conn(&tx, &item_uid, "cancelled", Some("native_notification"))?;
-                        Self::append_op_tx(
-                            &tx,
-                            &hlc,
-                            "item",
-                            &item_uid,
-                            OpKind::Patch,
-                            &serde_json::json!({
-                                "status": "cancelled",
-                                "updated_at": ts,
-                            }),
-                        )?;
-                        tx.commit()?;
-                        self.persist_hlc()?;
+                        let _ = self.set_item_status(&item_uid, "cancelled")?;
                         processed += 1;
                     }
                 }
@@ -6066,6 +6097,123 @@ impl Database {
         Ok(())
     }
 
+    const ALL_ITEM_FIELD_GROUPS: &'static [&'static str] = &[
+        "core",
+        "kind",
+        "status",
+        "schedule",
+        "priority",
+        "pinned",
+        "location",
+        "parent",
+        "tags",
+        "sort_order",
+        "ai_protected",
+        "progress",
+    ];
+
+    fn item_field_groups_for_op(op_kind: OpKind, payload: &serde_json::Value) -> Vec<&'static str> {
+        if op_kind == OpKind::Delete {
+            if payload.get("hard_delete").and_then(|v| v.as_bool()) == Some(true) {
+                return Self::ALL_ITEM_FIELD_GROUPS.to_vec();
+            }
+            return vec!["status"];
+        }
+        if op_kind == OpKind::Upsert || payload.get("title").is_some() {
+            return Self::ALL_ITEM_FIELD_GROUPS.to_vec();
+        }
+        let mut groups = Vec::new();
+        if payload.get("desc").is_some() || payload.get("content").is_some() {
+            groups.push("core");
+        }
+        if payload.get("kind").is_some() {
+            groups.push("kind");
+        }
+        if payload.get("status").is_some()
+            || payload.get("completed_at").is_some()
+            || payload.get("deleted_at").is_some()
+        {
+            groups.push("status");
+        }
+        if payload.get("due_at").is_some()
+            || payload.get("start_at").is_some()
+            || payload.get("all_day").is_some()
+            || payload.get("timezone").is_some()
+            || payload.get("repeat_rrule").is_some()
+            || payload.get("reminders").is_some()
+        {
+            groups.push("schedule");
+        }
+        if payload.get("priority").is_some() {
+            groups.push("priority");
+        }
+        if payload.get("pinned").is_some() {
+            groups.push("pinned");
+        }
+        if payload.get("list_uid").is_some() || payload.get("section_uid").is_some() {
+            groups.push("location");
+        }
+        if payload.get("parent_uid").is_some() {
+            groups.push("parent");
+        }
+        if payload.get("tags").is_some() {
+            groups.push("tags");
+        }
+        if payload.get("sort_order").is_some() {
+            groups.push("sort_order");
+        }
+        if payload.get("ai_protected").is_some() {
+            groups.push("ai_protected");
+        }
+        if payload.get("progress").is_some() {
+            groups.push("progress");
+        }
+        groups
+    }
+
+    fn get_item_field_hlc_conn(
+        conn: &Connection,
+        item_uid: &str,
+        group: &str,
+    ) -> Result<Option<String>> {
+        let direct: Option<String> = conn
+            .query_row(
+                "SELECT hlc_lex FROM sync_item_field_hlc WHERE item_uid = ?1 AND field_group = ?2",
+                params![item_uid, group],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if direct.is_some() {
+            return Ok(direct);
+        }
+        // Fallback ONLY to legacy sync_entity_hlc (never MAX(op_log) which contaminates disjoint fields).
+        let legacy: Option<String> = conn
+            .query_row(
+                "SELECT hlc_lex FROM sync_entity_hlc WHERE entity_type = 'item' AND entity_uid = ?1",
+                [item_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(legacy)
+    }
+
+    fn set_item_field_hlc_conn(
+        conn: &Connection,
+        item_uid: &str,
+        group: &str,
+        hlc_lex: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_item_field_hlc(item_uid, field_group, hlc_lex)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(item_uid, field_group) DO UPDATE SET
+                hlc_lex = excluded.hlc_lex
+             WHERE excluded.hlc_lex >= sync_item_field_hlc.hlc_lex",
+            params![item_uid, group, hlc_lex],
+        )?;
+        Ok(())
+    }
+
     pub fn apply_remote_ops(&mut self, ops: &[SyncOp]) -> Result<usize> {
         let mut applied = 0usize;
         let mut touched_item_uids: HashSet<String> = HashSet::new();
@@ -6074,24 +6222,43 @@ impl Database {
             self.hlc.receive(&op.hlc, now_ms);
             let remote_lex = op.hlc.to_lex_key();
             if op.entity_type == "item" {
-                touched_item_uids.insert(op.entity_uid.clone());
                 let exists: Option<String> = self
                     .conn
                     .query_row("SELECT updated_at FROM items WHERE uid = ?1", [&op.entity_uid], |r| r.get(0))
                     .optional()?;
-                let local_lex = self.get_entity_hlc("item", &op.entity_uid)?;
-                let should_apply_hlc = match local_lex.as_deref() {
-                    Some(ll) => remote_lex.as_str() >= ll,
-                    None => true,
+                let can_apply = |conn: &Connection, group: &str| -> Result<bool> {
+                    match Self::get_item_field_hlc_conn(conn, &op.entity_uid, group)? {
+                        Some(ll) => Ok(remote_lex.as_str() >= ll.as_str()),
+                        None => Ok(true),
+                    }
                 };
                 if op.op_kind == OpKind::Delete {
-                    if exists.is_none() || should_apply_hlc {
+                    let hard_delete = op
+                        .payload_json
+                        .get("hard_delete")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if hard_delete {
+                        if exists.is_none() || can_apply(&self.conn, "status")? {
+                            self.conn.execute("DELETE FROM checklist_items WHERE item_uid = ?1", [&op.entity_uid])?;
+                            self.conn.execute("DELETE FROM item_tags WHERE item_uid = ?1", [&op.entity_uid])?;
+                            self.conn.execute("DELETE FROM attachments WHERE item_uid = ?1", [&op.entity_uid])?;
+                            self.conn.execute("DELETE FROM reminder_queue WHERE item_uid = ?1", [&op.entity_uid])?;
+                            self.conn.execute("DELETE FROM items WHERE uid = ?1", [&op.entity_uid])?;
+                            for g in Self::ALL_ITEM_FIELD_GROUPS {
+                                Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, g, &remote_lex)?;
+                            }
+                            touched_item_uids.remove(&op.entity_uid);
+                            applied += 1;
+                        }
+                    } else if exists.is_none() || can_apply(&self.conn, "status")? {
                         let del_at = op.payload_json.get("deleted_at").and_then(|v| v.as_str()).unwrap_or("");
                         self.conn.execute(
                             "UPDATE items SET status = 'trashed', deleted_at = ?2 WHERE uid = ?1",
                             params![op.entity_uid, del_at],
                         )?;
-                        self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
+                        Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "status", &remote_lex)?;
+                        touched_item_uids.insert(op.entity_uid.clone());
                         applied += 1;
                     }
                 } else if let Some(title) = op.payload_json.get("title").and_then(|v| v.as_str()) {
@@ -6150,30 +6317,22 @@ impl Database {
                         .get("updated_at")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if exists.is_none() || should_apply_hlc {
+                    if exists.is_none() {
+                        // Tombstone guard: never let an older Upsert resurrect a hard-deleted or newer soft-deleted item.
+                        if !can_apply(&self.conn, "status")? || !can_apply(&self.conn, "core")? {
+                            continue;
+                        }
+                        let content_sha = op
+                            .payload_json
+                            .get("content_sha256")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| content.map(|c| hex::encode(Sha256::digest(c.as_bytes()))));
                         self.conn.execute(
-                            "INSERT INTO items(uid, source, source_id, kind, status, title, desc_text, content, list_uid, list_name, section_uid, section_name, parent_uid, priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone, repeat_rrule, reminders_json, progress, focus_sessions, sort_order, created_at, updated_at, completed_at, deleted_at, ai_protected)
-                             VALUES (?1, 'ticklite', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
-                             ON CONFLICT(uid) DO UPDATE SET
-                                kind = excluded.kind, status = excluded.status, title = excluded.title,
-                                desc_text = excluded.desc_text, content = excluded.content, list_uid = excluded.list_uid,
-                                list_name = COALESCE(excluded.list_name, items.list_name),
-                                section_uid = excluded.section_uid,
-                                section_name = COALESCE(excluded.section_name, items.section_name),
-                                parent_uid = excluded.parent_uid, priority = excluded.priority, pinned = excluded.pinned,
-                                tags_text = excluded.tags_text, tags_json = excluded.tags_json,
-                                start_at = excluded.start_at, due_at = excluded.due_at, due_epoch_ms = excluded.due_epoch_ms,
-                                all_day = excluded.all_day, timezone = excluded.timezone, repeat_rrule = excluded.repeat_rrule,
-                                reminders_json = excluded.reminders_json, progress = excluded.progress,
-                                focus_sessions = MAX(items.focus_sessions, excluded.focus_sessions),
-                                sort_order = COALESCE(excluded.sort_order, items.sort_order),
-                                created_at = COALESCE(items.created_at, excluded.created_at),
-                                updated_at = CASE WHEN excluded.updated_at >= COALESCE(items.updated_at, '') THEN excluded.updated_at ELSE items.updated_at END,
-                                completed_at = excluded.completed_at,
-                                deleted_at = excluded.deleted_at,
-                                ai_protected = excluded.ai_protected",
+                            "INSERT INTO items(uid, source, source_id, kind, status, title, desc_text, content, content_sha256, list_uid, list_name, section_uid, section_name, parent_uid, priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone, repeat_rrule, reminders_json, progress, focus_sessions, sort_order, created_at, updated_at, completed_at, deleted_at, ai_protected)
+                             VALUES (?1, 'ticklite', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
                             params![
-                                op.entity_uid, kind, status, title, desc, content, list_uid, list_name,
+                                op.entity_uid, kind, status, title, desc, content, content_sha, list_uid, list_name,
                                 section_uid, section_name, parent_uid,
                                 prio_i, if pinned { 1 } else { 0 }, tags_text, tags_json,
                                 start_at, due_at, due_ms, if all_day { 1 } else { 0 }, timezone, repeat_rrule,
@@ -6193,112 +6352,113 @@ impl Database {
                                 params![op.entity_uid, tag_uid],
                             )?;
                         }
-                        self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
-                        applied += 1;
-                    }
-                } else if exists.is_some() && should_apply_hlc {
-                    self.set_entity_hlc("item", &op.entity_uid, &remote_lex)?;
-                    if let Some(status) = op.payload_json.get("status").and_then(|v| v.as_str()) {
-                        let comp_v = op.payload_json.get("completed_at");
-                        let del_v = op.payload_json.get("deleted_at");
-                        let upd_at = op.payload_json.get("updated_at").and_then(|v| v.as_str());
-                        if let Some(cv) = comp_v {
-                            self.conn.execute(
-                                "UPDATE items SET status = ?2, completed_at = ?3, updated_at = COALESCE(?4, updated_at) WHERE uid = ?1",
-                                params![op.entity_uid, status, cv.as_str(), upd_at],
-                            )?;
-                        } else {
-                            self.conn.execute(
-                                "UPDATE items SET status = ?2, updated_at = COALESCE(?3, updated_at) WHERE uid = ?1",
-                                params![op.entity_uid, status, upd_at],
-                            )?;
+                        for g in Self::ALL_ITEM_FIELD_GROUPS {
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, g, &remote_lex)?;
                         }
-                        if let Some(dv) = del_v {
+                        touched_item_uids.insert(op.entity_uid.clone());
+                        applied += 1;
+                    } else {
+                        let mut any_applied = false;
+                        if can_apply(&self.conn, "core")? {
+                            let content_sha = op
+                                .payload_json
+                                .get("content_sha256")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .or_else(|| content.map(|c| hex::encode(Sha256::digest(c.as_bytes()))));
                             self.conn.execute(
-                                "UPDATE items SET deleted_at = ?2 WHERE uid = ?1",
-                                params![op.entity_uid, dv.as_str()],
+                                "UPDATE items SET title = ?2, desc_text = ?3, content = ?4, content_sha256 = ?5 WHERE uid = ?1",
+                                params![op.entity_uid, title, desc, content, content_sha],
                             )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "core", &remote_lex)?;
+                            any_applied = true;
                         }
-                        applied += 1;
-                    }
-                    if let Some(prio) = op.payload_json.get("priority").and_then(|v| v.as_str()) {
-                        self.conn.execute(
-                            "UPDATE items SET priority = ?2, updated_at = COALESCE(?3, updated_at) WHERE uid = ?1",
-                            params![op.entity_uid, priority_to_int(prio), op.payload_json.get("updated_at").and_then(|v| v.as_str())],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(due_at) = op.payload_json.get("due_at").and_then(|v| v.as_str()) {
-                        let due_ms = parse_rfc3339_ms(due_at);
-                        let st_at = op.payload_json.get("start_at").and_then(|v| v.as_str()).unwrap_or(due_at);
-                        self.conn.execute(
-                            "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, start_at = ?4, updated_at = COALESCE(?5, updated_at) WHERE uid = ?1",
-                            params![op.entity_uid, due_at, due_ms, st_at, op.payload_json.get("updated_at").and_then(|v| v.as_str())],
-                        )?;
-                        if let Some(ad) = op.payload_json.get("all_day").and_then(|v| v.as_bool()) {
+                        if can_apply(&self.conn, "kind")? {
                             self.conn.execute(
-                                "UPDATE items SET all_day = ?2 WHERE uid = ?1",
-                                params![op.entity_uid, if ad { 1 } else { 0 }],
+                                "UPDATE items SET kind = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, kind],
                             )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "kind", &remote_lex)?;
+                            any_applied = true;
                         }
-                        applied += 1;
-                    } else if op.payload_json.get("due_at").map(|v| v.is_null()).unwrap_or(false) {
-                        self.conn.execute(
-                            "UPDATE items SET due_at = NULL, due_epoch_ms = NULL, start_at = NULL WHERE uid = ?1",
-                            [&op.entity_uid],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(pinned) = op.payload_json.get("pinned").and_then(|v| v.as_bool()) {
-                        self.conn.execute(
-                            "UPDATE items SET pinned = ?2 WHERE uid = ?1",
-                            params![op.entity_uid, if pinned { 1 } else { 0 }],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(ai_prot) = op.payload_json.get("ai_protected").and_then(|v| v.as_bool()) {
-                        self.conn.execute(
-                            "UPDATE items SET ai_protected = ?2 WHERE uid = ?1",
-                            params![op.entity_uid, if ai_prot { 1 } else { 0 }],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(kind) = op.payload_json.get("kind").and_then(|v| v.as_str()) {
-                        self.conn.execute(
-                            "UPDATE items SET kind = ?2 WHERE uid = ?1",
-                            params![op.entity_uid, kind],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(list_uid) = op.payload_json.get("list_uid").and_then(|v| v.as_str()) {
-                        self.conn.execute(
-                            "UPDATE items SET list_uid = ?2, list_name = (SELECT name FROM lists WHERE uid = ?2) WHERE uid = ?1",
-                            params![op.entity_uid, list_uid],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(sec_v) = op.payload_json.get("section_uid") {
-                        self.conn.execute(
-                            "UPDATE items SET section_uid = ?2 WHERE uid = ?1",
-                            params![op.entity_uid, sec_v.as_str()],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(parent_v) = op.payload_json.get("parent_uid") {
-                        let p_uid = parent_v.as_str();
-                        self.conn.execute(
-                            "UPDATE items SET parent_uid = ?2 WHERE uid = ?1",
-                            params![op.entity_uid, p_uid],
-                        )?;
-                        applied += 1;
-                    }
-                    if let Some(tags_arr) = op.payload_json.get("tags") {
-                        if let Ok(tags_vec) = serde_json::from_value::<Vec<String>>(tags_arr.clone()) {
-                            let tags_json = serde_json::to_string(&tags_vec).unwrap_or_else(|_| "[]".into());
-                            let tags_text = tags_vec.join(" ");
+                        if can_apply(&self.conn, "status")? {
+                            let prev_status: Option<String> = self
+                                .conn
+                                .query_row("SELECT status FROM items WHERE uid = ?1", [&op.entity_uid], |r| r.get(0))
+                                .optional()?;
                             self.conn.execute(
-                                "UPDATE items SET tags_json = ?2, tags_text = ?3 WHERE uid = ?1",
-                                params![op.entity_uid, tags_json, tags_text],
+                                "UPDATE items SET status = ?2, completed_at = ?3, deleted_at = ?4 WHERE uid = ?1",
+                                params![op.entity_uid, status, completed_at, deleted_at],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "status", &remote_lex)?;
+                            if prev_status.as_deref() != Some(status) {
+                                touched_item_uids.insert(op.entity_uid.clone());
+                            }
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "schedule")? {
+                            let prev_sched: Option<(Option<String>, Option<String>, bool, Option<String>, Option<String>, String)> = self
+                                .conn
+                                .query_row(
+                                    "SELECT start_at, due_at, all_day, timezone, repeat_rrule, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?1",
+                                    [&op.entity_uid],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get(5)?)),
+                                )
+                                .optional()?;
+                            let next_sched = (
+                                start_at.map(str::to_string),
+                                due_at.map(str::to_string),
+                                all_day,
+                                timezone.map(str::to_string),
+                                repeat_rrule.map(str::to_string),
+                                rem_json.clone(),
+                            );
+                            self.conn.execute(
+                                "UPDATE items SET start_at = ?2, due_at = ?3, due_epoch_ms = ?4, all_day = ?5, timezone = ?6, repeat_rrule = ?7, reminders_json = ?8 WHERE uid = ?1",
+                                params![op.entity_uid, start_at, due_at, due_ms, if all_day { 1 } else { 0 }, timezone, repeat_rrule, rem_json],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "schedule", &remote_lex)?;
+                            if prev_sched.as_ref() != Some(&next_sched) {
+                                touched_item_uids.insert(op.entity_uid.clone());
+                            }
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "priority")? {
+                            self.conn.execute(
+                                "UPDATE items SET priority = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, prio_i],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "priority", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "pinned")? {
+                            self.conn.execute(
+                                "UPDATE items SET pinned = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, if pinned { 1 } else { 0 }],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "pinned", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "location")? {
+                            self.conn.execute(
+                                "UPDATE items SET list_uid = ?2, list_name = COALESCE(?3, (SELECT name FROM lists WHERE uid = ?2), list_name), section_uid = ?4, section_name = COALESCE(?5, section_name) WHERE uid = ?1",
+                                params![op.entity_uid, list_uid, list_name, section_uid, section_name],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "location", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "parent")? {
+                            self.conn.execute(
+                                "UPDATE items SET parent_uid = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, parent_uid],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "parent", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "tags")? {
+                            self.conn.execute(
+                                "UPDATE items SET tags_text = ?2, tags_json = ?3 WHERE uid = ?1",
+                                params![op.entity_uid, tags_text, tags_json],
                             )?;
                             self.conn.execute("DELETE FROM item_tags WHERE item_uid = ?1", [&op.entity_uid])?;
                             for t in &tags_vec {
@@ -6312,8 +6472,288 @@ impl Database {
                                     params![op.entity_uid, tag_uid],
                                 )?;
                             }
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "tags", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "sort_order")? {
+                            self.conn.execute(
+                                "UPDATE items SET sort_order = COALESCE(?2, sort_order) WHERE uid = ?1",
+                                params![op.entity_uid, sort_order],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "sort_order", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "ai_protected")? {
+                            self.conn.execute(
+                                "UPDATE items SET ai_protected = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, if ai_protected { 1 } else { 0 }],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "ai_protected", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        if can_apply(&self.conn, "progress")? {
+                            self.conn.execute(
+                                "UPDATE items SET progress = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, progress],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "progress", &remote_lex)?;
+                            any_applied = true;
+                        }
+                        // Always merge monotonic focus_sessions and created_at
+                        self.conn.execute(
+                            "UPDATE items SET focus_sessions = MAX(focus_sessions, ?2), created_at = COALESCE(created_at, ?3) WHERE uid = ?1",
+                            params![op.entity_uid, focus_sessions, created_at],
+                        )?;
+                        if any_applied {
+                            if !updated_at.is_empty() {
+                                self.conn.execute(
+                                    "UPDATE items SET updated_at = CASE WHEN ?2 >= COALESCE(updated_at, '') THEN ?2 ELSE updated_at END WHERE uid = ?1",
+                                    params![op.entity_uid, updated_at],
+                                )?;
+                            }
                             applied += 1;
                         }
+                    }
+                } else if exists.is_some() {
+                    let upd_at = op.payload_json.get("updated_at").and_then(|v| v.as_str());
+                    let mut any_applied = false;
+                    if let Some(status) = op.payload_json.get("status").and_then(|v| v.as_str()) {
+                        if can_apply(&self.conn, "status")? {
+                            let prev_status: Option<String> = self
+                                .conn
+                                .query_row("SELECT status FROM items WHERE uid = ?1", [&op.entity_uid], |r| r.get(0))
+                                .optional()?;
+                            let comp_v = op.payload_json.get("completed_at");
+                            let del_v = op.payload_json.get("deleted_at");
+                            if let Some(cv) = comp_v {
+                                self.conn.execute(
+                                    "UPDATE items SET status = ?2, completed_at = ?3 WHERE uid = ?1",
+                                    params![op.entity_uid, status, cv.as_str()],
+                                )?;
+                            } else {
+                                self.conn.execute(
+                                    "UPDATE items SET status = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, status],
+                                )?;
+                            }
+                            if let Some(dv) = del_v {
+                                self.conn.execute(
+                                    "UPDATE items SET deleted_at = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, dv.as_str()],
+                                )?;
+                            }
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "status", &remote_lex)?;
+                            if prev_status.as_deref() != Some(status) {
+                                touched_item_uids.insert(op.entity_uid.clone());
+                            }
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(prio) = op.payload_json.get("priority").and_then(|v| v.as_str()) {
+                        if can_apply(&self.conn, "priority")? {
+                            self.conn.execute(
+                                "UPDATE items SET priority = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, priority_to_int(prio)],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "priority", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    let has_schedule_field = op.payload_json.get("due_at").is_some()
+                        || op.payload_json.get("start_at").is_some()
+                        || op.payload_json.get("all_day").is_some()
+                        || op.payload_json.get("timezone").is_some()
+                        || op.payload_json.get("repeat_rrule").is_some()
+                        || op.payload_json.get("reminders").is_some();
+                    if has_schedule_field && can_apply(&self.conn, "schedule")? {
+                        let prev_sched: Option<(Option<String>, Option<String>, bool, Option<String>, Option<String>, String)> = self
+                            .conn
+                            .query_row(
+                                "SELECT start_at, due_at, all_day, timezone, repeat_rrule, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?1",
+                                [&op.entity_uid],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get(5)?)),
+                            )
+                            .optional()?;
+                        if let Some(due_at) = op.payload_json.get("due_at").and_then(|v| v.as_str()) {
+                            let due_ms = parse_rfc3339_ms(due_at);
+                            let st_at = op.payload_json.get("start_at").and_then(|v| v.as_str()).unwrap_or(due_at);
+                            self.conn.execute(
+                                "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, start_at = ?4 WHERE uid = ?1",
+                                params![op.entity_uid, due_at, due_ms, st_at],
+                            )?;
+                            if let Some(ad) = op.payload_json.get("all_day").and_then(|v| v.as_bool()) {
+                                self.conn.execute(
+                                    "UPDATE items SET all_day = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, if ad { 1 } else { 0 }],
+                                )?;
+                            }
+                        } else if op.payload_json.get("due_at").map(|v| v.is_null()).unwrap_or(false) {
+                            self.conn.execute(
+                                "UPDATE items SET due_at = NULL, due_epoch_ms = NULL, start_at = NULL WHERE uid = ?1",
+                                [&op.entity_uid],
+                            )?;
+                        } else {
+                            if let Some(st_v) = op.payload_json.get("start_at") {
+                                self.conn.execute(
+                                    "UPDATE items SET start_at = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, st_v.as_str()],
+                                )?;
+                            }
+                            if let Some(ad) = op.payload_json.get("all_day").and_then(|v| v.as_bool()) {
+                                self.conn.execute(
+                                    "UPDATE items SET all_day = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, if ad { 1 } else { 0 }],
+                                )?;
+                            }
+                        }
+                        if let Some(tz_v) = op.payload_json.get("timezone") {
+                            self.conn.execute(
+                                "UPDATE items SET timezone = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, tz_v.as_str()],
+                            )?;
+                        }
+                        if let Some(rr_v) = op.payload_json.get("repeat_rrule") {
+                            self.conn.execute(
+                                "UPDATE items SET repeat_rrule = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, rr_v.as_str()],
+                            )?;
+                        }
+                        if let Some(rem_v) = op.payload_json.get("reminders") {
+                            if let Ok(rems) = serde_json::from_value::<Vec<String>>(rem_v.clone()) {
+                                let rem_json = serde_json::to_string(&rems).unwrap_or_else(|_| "[]".into());
+                                self.conn.execute(
+                                    "UPDATE items SET reminders_json = ?2 WHERE uid = ?1",
+                                    params![op.entity_uid, rem_json],
+                                )?;
+                            }
+                        }
+                        let after_sched: Option<(Option<String>, Option<String>, bool, Option<String>, Option<String>, String)> = self
+                            .conn
+                            .query_row(
+                                "SELECT start_at, due_at, all_day, timezone, repeat_rrule, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?1",
+                                [&op.entity_uid],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?, r.get(5)?)),
+                            )
+                            .optional()?;
+                        Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "schedule", &remote_lex)?;
+                        if prev_sched != after_sched {
+                            touched_item_uids.insert(op.entity_uid.clone());
+                        }
+                        any_applied = true;
+                    }
+                    if let Some(pinned) = op.payload_json.get("pinned").and_then(|v| v.as_bool()) {
+                        if can_apply(&self.conn, "pinned")? {
+                            self.conn.execute(
+                                "UPDATE items SET pinned = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, if pinned { 1 } else { 0 }],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "pinned", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(ai_prot) = op.payload_json.get("ai_protected").and_then(|v| v.as_bool()) {
+                        if can_apply(&self.conn, "ai_protected")? {
+                            self.conn.execute(
+                                "UPDATE items SET ai_protected = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, if ai_prot { 1 } else { 0 }],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "ai_protected", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(kind) = op.payload_json.get("kind").and_then(|v| v.as_str()) {
+                        if can_apply(&self.conn, "kind")? {
+                            self.conn.execute(
+                                "UPDATE items SET kind = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, kind],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "kind", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    let has_location = op.payload_json.get("list_uid").is_some()
+                        || op.payload_json.get("section_uid").is_some();
+                    if has_location && can_apply(&self.conn, "location")? {
+                        if let Some(list_uid) = op.payload_json.get("list_uid").and_then(|v| v.as_str()) {
+                            self.conn.execute(
+                                "UPDATE items SET list_uid = ?2, list_name = COALESCE((SELECT name FROM lists WHERE uid = ?2), list_name) WHERE uid = ?1",
+                                params![op.entity_uid, list_uid],
+                            )?;
+                        }
+                        if let Some(sec_v) = op.payload_json.get("section_uid") {
+                            self.conn.execute(
+                                "UPDATE items SET section_uid = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, sec_v.as_str()],
+                            )?;
+                        }
+                        Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "location", &remote_lex)?;
+                        any_applied = true;
+                    }
+                    if let Some(parent_v) = op.payload_json.get("parent_uid") {
+                        if can_apply(&self.conn, "parent")? {
+                            let p_uid = parent_v.as_str();
+                            self.conn.execute(
+                                "UPDATE items SET parent_uid = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, p_uid],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "parent", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(so) = op.payload_json.get("sort_order").and_then(|v| v.as_i64()) {
+                        if can_apply(&self.conn, "sort_order")? {
+                            self.conn.execute(
+                                "UPDATE items SET sort_order = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, so],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "sort_order", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(prog_v) = op.payload_json.get("progress") {
+                        if can_apply(&self.conn, "progress")? {
+                            self.conn.execute(
+                                "UPDATE items SET progress = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, prog_v.as_i64()],
+                            )?;
+                            Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "progress", &remote_lex)?;
+                            any_applied = true;
+                        }
+                    }
+                    if let Some(tags_arr) = op.payload_json.get("tags") {
+                        if can_apply(&self.conn, "tags")? {
+                            if let Ok(tags_vec) = serde_json::from_value::<Vec<String>>(tags_arr.clone()) {
+                                let tags_json = serde_json::to_string(&tags_vec).unwrap_or_else(|_| "[]".into());
+                                let tags_text = tags_vec.join(" ");
+                                self.conn.execute(
+                                    "UPDATE items SET tags_json = ?2, tags_text = ?3 WHERE uid = ?1",
+                                    params![op.entity_uid, tags_json, tags_text],
+                                )?;
+                                self.conn.execute("DELETE FROM item_tags WHERE item_uid = ?1", [&op.entity_uid])?;
+                                for t in &tags_vec {
+                                    let tag_uid = t.to_lowercase();
+                                    self.conn.execute(
+                                        "INSERT OR IGNORE INTO tags(uid, name, label) VALUES (?1, ?1, ?2)",
+                                        params![tag_uid, t],
+                                    )?;
+                                    self.conn.execute(
+                                        "INSERT OR IGNORE INTO item_tags(item_uid, tag_uid) VALUES (?1, ?2)",
+                                        params![op.entity_uid, tag_uid],
+                                    )?;
+                                }
+                                Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "tags", &remote_lex)?;
+                                any_applied = true;
+                            }
+                        }
+                    }
+                    if any_applied {
+                        if let Some(u) = upd_at {
+                            self.conn.execute(
+                                "UPDATE items SET updated_at = CASE WHEN ?2 >= COALESCE(updated_at, '') THEN ?2 ELSE updated_at END WHERE uid = ?1",
+                                params![op.entity_uid, u],
+                            )?;
+                        }
+                        applied += 1;
                     }
                 }
             } else if op.entity_type == "list" {
@@ -6405,30 +6845,61 @@ impl Database {
                     }
                 }
             } else if op.entity_type == "checklist_replace" {
-                touched_item_uids.insert(op.entity_uid.clone());
                 if let Some(arr) = op.payload_json.get("items").and_then(|v| v.as_array()) {
-                    self.conn.execute("DELETE FROM checklist_items WHERE item_uid = ?1", [&op.entity_uid])?;
+                    let prev_chk_rem: Vec<(String, bool, Option<String>)> = {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT id, completed, reminder_at FROM checklist_items WHERE item_uid = ?1 ORDER BY id ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map([&op.entity_uid], |r| {
+                                Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        rows
+                    };
+                    let mut parsed_items: Vec<ChecklistItem> = Vec::with_capacity(arr.len());
                     for val in arr {
                         if let Ok(c) = serde_json::from_value::<ChecklistItem>(val.clone()) {
-                            self.conn.execute(
-                                "INSERT INTO checklist_items(id, item_uid, title, completed, sort_order, completed_at, reminder_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                params![c.id, op.entity_uid, c.title, if c.completed { 1 } else { 0 }, c.sort_order, c.completed_at, c.reminder_at],
-                            )?;
+                            parsed_items.push(c);
                         }
+                    }
+                    let mut next_chk_rem: Vec<(String, bool, Option<String>)> = parsed_items
+                        .iter()
+                        .map(|c| (c.id.clone(), c.completed, c.reminder_at.clone()))
+                        .collect();
+                    next_chk_rem.sort_by(|a, b| a.0.cmp(&b.0));
+
+                    self.conn.execute("DELETE FROM checklist_items WHERE item_uid = ?1", [&op.entity_uid])?;
+                    for c in parsed_items {
+                        self.conn.execute(
+                            "INSERT INTO checklist_items(id, item_uid, title, completed, sort_order, completed_at, reminder_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![c.id, op.entity_uid, c.title, if c.completed { 1 } else { 0 }, c.sort_order, c.completed_at, c.reminder_at],
+                        )?;
+                    }
+                    if prev_chk_rem != next_chk_rem {
+                        touched_item_uids.insert(op.entity_uid.clone());
                     }
                     applied += 1;
                 }
             } else if op.entity_type == "checklist_item" {
-                if let Some(item_uid) = op.payload_json.get("item_uid").and_then(|v| v.as_str()) {
-                    touched_item_uids.insert(item_uid.to_string());
-                }
                 if op.op_kind == OpKind::Delete {
                     if let Some(item_uid) = op.payload_json.get("item_uid").and_then(|v| v.as_str()) {
+                        let had_rem: Option<Option<String>> = self
+                            .conn
+                            .query_row(
+                                "SELECT reminder_at FROM checklist_items WHERE item_uid = ?1 AND id = ?2",
+                                params![item_uid, op.entity_uid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
                         self.conn.execute(
                             "DELETE FROM checklist_items WHERE item_uid = ?1 AND id = ?2",
                             params![item_uid, op.entity_uid],
                         )?;
+                        if had_rem.flatten().is_some() {
+                            touched_item_uids.insert(item_uid.to_string());
+                        }
                         applied += 1;
                     }
                 } else if let (Some(item_uid), Some(title)) = (
@@ -6439,16 +6910,31 @@ impl Database {
                     let sort_order = op.payload_json.get("sort_order").and_then(|v| v.as_i64()).unwrap_or(0);
                     let completed_at = op.payload_json.get("completed_at").and_then(|v| v.as_str());
                     let reminder_at = op.payload_json.get("reminder_at").and_then(|v| v.as_str());
+                    let prev_chk: Option<(bool, Option<String>)> = self
+                        .conn
+                        .query_row(
+                            "SELECT completed, reminder_at FROM checklist_items WHERE item_uid = ?1 AND id = ?2",
+                            params![item_uid, op.entity_uid],
+                            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+                        )
+                        .optional()?;
                     self.conn.execute(
                         "INSERT INTO checklist_items(id, item_uid, title, completed, sort_order, completed_at, reminder_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                          ON CONFLICT(item_uid, id) DO UPDATE SET title=excluded.title, completed=excluded.completed, sort_order=excluded.sort_order, completed_at=excluded.completed_at, reminder_at=excluded.reminder_at",
                         params![op.entity_uid, item_uid, title, if completed { 1 } else { 0 }, sort_order, completed_at, reminder_at],
                     )?;
+                    let rem_changed = prev_chk.as_ref().map(|(c, r)| *c != completed || r.as_deref() != reminder_at).unwrap_or(reminder_at.is_some());
+                    if rem_changed {
+                        touched_item_uids.insert(item_uid.to_string());
+                    }
                     applied += 1;
                 }
             } else if op.entity_type == "attachment" {
-                if let (Some(item_uid), Some(file_type)) = (
+                if op.op_kind == OpKind::Delete {
+                    self.conn.execute("DELETE FROM attachments WHERE id = ?1", [&op.entity_uid])?;
+                    applied += 1;
+                } else if let (Some(item_uid), Some(file_type)) = (
                     op.payload_json.get("item_uid").and_then(|v| v.as_str()),
                     op.payload_json.get("file_type").and_then(|v| v.as_str()),
                 ) {
@@ -6745,6 +7231,29 @@ impl Database {
     }
 
     pub fn export_sync_snapshot_gz(&self) -> Result<(Vec<u8>, SyncSnapshotStats)> {
+        Self::export_sync_snapshot_conn(&self.conn, 0)
+    }
+
+    /// Exports a consistent snapshot AND reads local `sync_last_seq` atomically in one read transaction (BL-158).
+    pub fn export_sync_snapshot_gz_with_seq(&mut self) -> Result<(Vec<u8>, SyncSnapshotStats, i64)> {
+        let tx = self.conn.transaction()?;
+        let base_seq: i64 = tx
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'sync_last_seq'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let (gz_bytes, mut stats) = Self::export_sync_snapshot_conn(&tx, base_seq)?;
+        tx.commit()?;
+        stats.server_seq = base_seq;
+        Ok((gz_bytes, stats, base_seq))
+    }
+
+    fn export_sync_snapshot_conn(conn: &Connection, server_seq: i64) -> Result<(Vec<u8>, SyncSnapshotStats)> {
         #[derive(Serialize, Deserialize)]
         struct SnapshotFocusLog {
             id: String,
@@ -6782,7 +7291,7 @@ impl Database {
         }
 
         let lists: Vec<ListRecord> = {
-            let mut s = self.conn.prepare(
+            let mut s = conn.prepare(
                 "SELECT uid, source, source_id, name, kind, color, view_mode, archived, sort_order,
                         icon, folder_name, COALESCE(smart_list_visibility, 'all'), COALESCE(ai_protected, 0)
                  FROM lists",
@@ -6809,7 +7318,7 @@ impl Database {
         };
 
         let sections: Vec<SectionRecord> = {
-            let mut s = self.conn.prepare("SELECT uid, list_uid, name, sort_order FROM sections")?;
+            let mut s = conn.prepare("SELECT uid, list_uid, name, sort_order FROM sections")?;
             let x = s.query_map([], |r| {
                 Ok(SectionRecord {
                     schema_version: 2,
@@ -6823,7 +7332,7 @@ impl Database {
         };
 
         let tags: Vec<TagRecord> = {
-            let mut s = self.conn.prepare("SELECT uid, name, label, parent_uid, color, sort_order, pinned, COALESCE(ai_protected, 0) FROM tags")?;
+            let mut s = conn.prepare("SELECT uid, name, label, parent_uid, color, sort_order, pinned, COALESCE(ai_protected, 0) FROM tags")?;
             let x = s.query_map([], |r| {
                 Ok(TagRecord {
                     schema_version: 2,
@@ -6842,7 +7351,7 @@ impl Database {
 
         let mut chk_map: HashMap<String, Vec<ChecklistItem>> = HashMap::new();
         {
-            let mut s = self.conn.prepare("SELECT item_uid, id, title, completed, sort_order, completed_at, reminder_at FROM checklist_items ORDER BY sort_order ASC")?;
+            let mut s = conn.prepare("SELECT item_uid, id, title, completed, sort_order, completed_at, reminder_at FROM checklist_items ORDER BY sort_order ASC")?;
             let rows = s.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -6865,7 +7374,7 @@ impl Database {
 
         let mut att_map: HashMap<String, Vec<AttachmentRef>> = HashMap::new();
         {
-            let mut s = self.conn.prepare("SELECT item_uid, id, ref_id, file_name, file_type, size_bytes, sha256, vault_rel_path, available FROM attachments")?;
+            let mut s = conn.prepare("SELECT item_uid, id, ref_id, file_name, file_type, size_bytes, sha256, vault_rel_path, available FROM attachments")?;
             let rows = s.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -6888,7 +7397,7 @@ impl Database {
         }
 
         let mut items: Vec<ItemRecord> = {
-            let mut s = self.conn.prepare(
+            let mut s = conn.prepare(
                 "SELECT uid, source, source_id, kind, status, title, desc_text, content, content_sha256,
                         list_uid, list_name, section_uid, section_name, parent_uid, children_uids_json,
                         priority, pinned, tags_json, start_at, due_at, all_day, timezone,
@@ -6953,7 +7462,7 @@ impl Database {
         }
 
         let habit_sections: Vec<HabitSectionRecord> = {
-            let mut s = self.conn.prepare("SELECT uid, raw_name, name, sort_order FROM habit_sections")?;
+            let mut s = conn.prepare("SELECT uid, raw_name, name, sort_order FROM habit_sections")?;
             let x = s.query_map([], |r| {
                 Ok(HabitSectionRecord {
                     schema_version: 2,
@@ -6967,7 +7476,7 @@ impl Database {
         };
 
         let habits: Vec<HabitRecord> = {
-            let mut s = self.conn.prepare(
+            let mut s = conn.prepare(
                 "SELECT uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at,
                         icon, color, start_date, target_days, COALESCE(auto_journal, 0)
                  FROM habits",
@@ -7001,7 +7510,7 @@ impl Database {
         };
 
         let habit_checkins: Vec<HabitCheckinRecord> = {
-            let mut s = self.conn.prepare("SELECT uid, habit_uid, stamp, value, goal, status, checkin_at, op_at FROM habit_checkins")?;
+            let mut s = conn.prepare("SELECT uid, habit_uid, stamp, value, goal, status, checkin_at, op_at FROM habit_checkins")?;
             let x = s.query_map([], |r| {
                 Ok(HabitCheckinRecord {
                     schema_version: 2,
@@ -7018,13 +7527,12 @@ impl Database {
             x
         };
 
-        let focus_baseline: (i64, i64) = self
-            .conn
+        let focus_baseline: (i64, i64) = conn
             .query_row("SELECT total_count, total_minutes FROM focus_stats_baseline WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap_or((0, 0));
 
         let focus_sessions: Vec<SnapshotFocusLog> = {
-            let mut s = self.conn.prepare("SELECT id, item_uid, started_at, ended_at, duration_sec, mode FROM focus_sessions_log WHERE completed = 1")?;
+            let mut s = conn.prepare("SELECT id, item_uid, started_at, ended_at, duration_sec, mode FROM focus_sessions_log WHERE completed = 1")?;
             let x = s.query_map([], |r| {
                 Ok(SnapshotFocusLog {
                     id: r.get(0)?,
@@ -7039,7 +7547,7 @@ impl Database {
         };
 
         let app_settings: Vec<(String, String)> = {
-            let mut s = self.conn.prepare("SELECT key, value FROM app_settings")?;
+            let mut s = conn.prepare("SELECT key, value FROM app_settings")?;
             let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.filter_map(|res| {
                 res.ok()
@@ -7069,11 +7577,11 @@ impl Database {
             habit_checkins: habit_checkins.len(),
             focus_sessions: focus_sessions.len(),
             compressed_bytes: 0,
-            server_seq: 0,
+            server_seq,
         };
 
         let habit_journal: Vec<HabitJournalEntryDto> = {
-            let mut s = self.conn.prepare("SELECT uid, habit_uid, stamp, mood, note, created_at, updated_at FROM habit_journal")?;
+            let mut s = conn.prepare("SELECT uid, habit_uid, stamp, mood, note, created_at, updated_at FROM habit_journal")?;
             let x = s.query_map([], |r| {
                 Ok(HabitJournalEntryDto {
                     uid: r.get(0)?,
@@ -7087,17 +7595,102 @@ impl Database {
             })?.collect::<std::result::Result<Vec<_>, _>>()?;
             x
         };
-        let custom_filters = self.list_custom_filters()?;
-        let task_templates = self.list_task_templates()?;
-        let window_groups = self.list_window_groups()?;
-        let stats_reports = self.list_stats_reports(200)?;
-        let snap_ai_lim = self
-            .get_app_prefs()
+        let custom_filters: Vec<CustomFilterDto> = {
+            let mut s = conn.prepare(
+                "SELECT id, name, color, list_uids_json, tags_json, priorities_json, date_scope, only_with_attachments, kind
+                 FROM custom_filters ORDER BY name ASC",
+            )?;
+            let x = s
+                .query_map([], |r| {
+                    Ok(CustomFilterDto {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        color: r.get(2)?,
+                        list_uids: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                        tags: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                        priorities: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                        date_scope: r.get(6)?,
+                        only_with_attachments: r.get::<_, i64>(7)? != 0,
+                        kind: r.get(8)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        let task_templates: Vec<TaskTemplateDto> = {
+            let mut s = conn.prepare(
+                "SELECT id, title, content, priority, tags_json, checklist_json, created_at, updated_at
+                 FROM task_templates ORDER BY updated_at DESC",
+            )?;
+            let x = s
+                .query_map([], |r| {
+                    let tags_raw: String = r.get(4)?;
+                    let chk_raw: String = r.get(5)?;
+                    Ok(TaskTemplateDto {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        content: r.get(2)?,
+                        priority: r.get(3)?,
+                        tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                        checklist: serde_json::from_str(&chk_raw).unwrap_or_default(),
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        let window_groups: Vec<WindowGroupDto> = {
+            let mut s = conn.prepare(
+                "SELECT id, name, hotkey, sort_order, windows_json, created_at, updated_at
+                 FROM window_groups ORDER BY sort_order ASC, name ASC",
+            )?;
+            let x = s
+                .query_map([], |r| {
+                    let raw_win: String = r.get(4)?;
+                    let windows = serde_json::from_str(&raw_win).unwrap_or_default();
+                    Ok(WindowGroupDto {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        hotkey: r.get(2)?,
+                        sort_order: r.get(3)?,
+                        windows,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        let stats_reports: Vec<StatsReportDto> = {
+            let mut s = conn.prepare(
+                "SELECT id, period_key, scope, title, summary_json, markdown, created_at
+                 FROM stats_reports ORDER BY created_at DESC LIMIT 200",
+            )?;
+            let x = s
+                .query_map([], |r| {
+                    Ok(StatsReportDto {
+                        id: r.get(0)?,
+                        period_key: r.get(1)?,
+                        scope: r.get(2)?,
+                        title: r.get(3)?,
+                        summary_json: r.get(4)?,
+                        markdown: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        let snap_ai_lim: i64 = conn
+            .query_row("SELECT value FROM app_settings WHERE key = 'app_prefs_v1'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<AppPrefsDto>(&raw).ok())
             .map(|p| p.ai.history_limit)
             .unwrap_or(20)
             .clamp(5, 50) as i64;
         let agent_runs: Vec<serde_json::Value> = {
-            let mut s = self.conn.prepare(
+            let mut s = conn.prepare(
                 "SELECT id, provider, model_id, session_id, prompt, summary, status,
                         ops_applied, ops_blocked, created_at, rolled_back_at, diff_json,
                         COALESCE(scope, 'all'), scope_id, changeset_json,
@@ -7223,7 +7816,10 @@ impl Database {
              DELETE FROM custom_filters;
              DELETE FROM task_templates;
              DELETE FROM window_groups;
-             DELETE FROM stats_reports;",
+             DELETE FROM stats_reports;
+             DELETE FROM sync_item_field_hlc;
+             DELETE FROM sync_entity_hlc;
+             DELETE FROM op_log;",
         )?;
 
         {
@@ -7487,7 +8083,37 @@ impl Database {
 
     /// Pure transactional reminder queue rebuild for a single item (task-level + uncompleted checklist items).
     /// Intentionally emits NO `op_log` entries — safe inside local mutations and remote sync replay.
+    /// Preserves already-handled (`fired`/`dismissed`) occurrences within the 5-min window and active `snoozed_until` rows (BL-161).
     fn rebuild_pending_reminders_for_item_tx(tx: &Connection, item_uid: &str) -> Result<()> {
+        let now_z = Self::fmt_utc_z(Utc::now());
+        let mut active_snoozes: HashMap<(Option<String>, String), String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT checklist_id, trigger_at, snoozed_until FROM reminder_queue
+                 WHERE item_uid = ?1 AND status = 'pending' AND snoozed_until IS NOT NULL AND snoozed_until > ?2",
+            )?;
+            let rows = stmt.query_map(params![item_uid, &now_z], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (cid, trig, snz) = row?;
+                active_snoozes.insert((cid, trig), snz);
+            }
+        }
+        let mut handled: HashSet<(Option<String>, String)> = HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT checklist_id, trigger_at FROM reminder_queue
+                 WHERE item_uid = ?1 AND (status = 'fired' OR (status = 'dismissed' AND trigger_at <= ?2))",
+            )?;
+            let rows = stmt.query_map(params![item_uid, &now_z], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (cid, trig) = row?;
+                handled.insert((cid, trig));
+            }
+        }
         tx.execute(
             "DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'",
             [item_uid],
@@ -7535,9 +8161,15 @@ impl Database {
                     tz,
                 ) {
                     if fire_dt > cutoff {
+                        let trig_z = Self::fmt_utc_z(fire_dt);
+                        let key = (None, trig_z.clone());
+                        if handled.contains(&key) {
+                            continue;
+                        }
+                        let snz = active_snoozes.get(&key).map(String::as_str);
                         tx.execute(
-                            "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, NULL, ?2, 'pending')",
-                            params![item_uid, Self::fmt_utc_z(fire_dt)],
+                            "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?1, NULL, ?2, ?3, 'pending')",
+                            params![item_uid, trig_z, snz],
                         )?;
                     }
                 }
@@ -7558,9 +8190,15 @@ impl Database {
             if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
                 let utc_dt = dt.with_timezone(&Utc);
                 if utc_dt > cutoff {
+                    let trig_z = Self::fmt_utc_z(utc_dt);
+                    let key = (Some(cid.clone()), trig_z.clone());
+                    if handled.contains(&key) {
+                        continue;
+                    }
+                    let snz = active_snoozes.get(&key).map(String::as_str);
                     tx.execute(
-                        "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, status) VALUES (?1, ?2, ?3, 'pending')",
-                        params![item_uid, cid, Self::fmt_utc_z(utc_dt)],
+                        "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?1, ?2, ?3, ?4, 'pending')",
+                        params![item_uid, cid, trig_z, snz],
                     )?;
                 }
             }
@@ -7611,14 +8249,93 @@ impl Database {
                 serde_json::to_string(payload_json)?,
             ],
         )?;
-        tx.execute(
-            "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
-                hlc_lex = excluded.hlc_lex
-             WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
-            params![entity_type, entity_uid, hlc_lex],
-        )?;
+        if entity_type == "item" {
+            for group in Self::item_field_groups_for_op(op_kind, payload_json) {
+                Self::set_item_field_hlc_conn(tx, entity_uid, group, &hlc_lex)?;
+            }
+            if op_kind == OpKind::Upsert {
+                tx.execute(
+                    "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
+                        hlc_lex = excluded.hlc_lex
+                     WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
+                    params![entity_type, entity_uid, hlc_lex],
+                )?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
+                    hlc_lex = excluded.hlc_lex
+                 WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
+                params![entity_type, entity_uid, hlc_lex],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Creates a consistent, standalone, WAL-free SQLite backup using `VACUUM INTO` and verifies `PRAGMA integrity_check` (BL-163).
+    pub fn backup_to_file(&self, dest: impl AsRef<Path>) -> Result<()> {
+        let dest = dest.as_ref();
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_name = format!(
+            "{}.tmp.{}.db",
+            dest.file_name().and_then(|s| s.to_str()).unwrap_or("backup"),
+            Uuid::now_v7().simple()
+        );
+        let tmp_path = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+        if tmp_path.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        let tmp_str = tmp_path
+            .to_str()
+            .context("backup temp path is not valid UTF-8")?;
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [tmp_str]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).context("VACUUM INTO backup failed");
+        }
+        // Verify backup integrity before promoting
+        let check_res: std::result::Result<String, _> = rusqlite::Connection::open_with_flags(
+            &tmp_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)));
+        match check_res {
+            Ok(msg) if msg.eq_ignore_ascii_case("ok") => {}
+            Ok(msg) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                anyhow::bail!("SQLite backup integrity_check failed: {msg}");
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).context("failed to verify SQLite backup integrity");
+            }
+        }
+        if dest.exists() {
+            let bak = dest.with_extension(format!("bak.old.{}", Uuid::now_v7().simple()));
+            if let Err(e) = std::fs::rename(dest, &bak) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).context("cannot move previous backup aside");
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, dest) {
+                let _ = std::fs::rename(&bak, dest);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).context("failed to promote SQLite backup");
+            }
+            let _ = std::fs::remove_file(&bak);
+        } else if let Err(e) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).context("failed to promote SQLite backup");
+        }
         Ok(())
     }
 
@@ -8126,10 +8843,16 @@ impl Database {
             let match_expr = tokens.join(" AND ");
             let sql = format!(
                 "SELECT i.uid, i.title,
-                        snippet(items_fts, 3, '[', ']', '…', 12) AS snip,
+                        snippet(items_fts, -1, '[', ']', '…', 12) AS snip,
                         i.status, i.kind, i.list_uid,
                         COALESCE(i.list_name, (SELECT name FROM lists l WHERE l.uid = i.list_uid)),
-                        i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day
+                        i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day,
+                        i.completed_at, i.created_at,
+                        (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid) AS chk_total,
+                        (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid AND c.completed = 1) AS chk_done,
+                        (SELECT COUNT(*) FROM items sub WHERE sub.parent_uid = i.uid AND sub.status != 'trashed') AS sub_total,
+                        (SELECT COUNT(*) FROM items sub WHERE sub.parent_uid = i.uid AND sub.status = 'completed') AS sub_done,
+                        (SELECT COUNT(*) FROM attachments a WHERE a.item_uid = i.uid) AS att_cnt
                  FROM items_fts
                  JOIN items i ON i.rowid = items_fts.rowid
                  WHERE items_fts MATCH ?1 AND {where_extra}
@@ -8156,6 +8879,13 @@ impl Database {
                         tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
                         parent_uid: r.get(11)?,
                         all_day: r.get::<_, i64>(12).unwrap_or(0) != 0,
+                        completed_at: r.get(13)?,
+                        created_at: r.get(14)?,
+                        checklist_total: r.get(15).unwrap_or(0),
+                        checklist_done: r.get(16).unwrap_or(0),
+                        subtask_total: r.get(17).unwrap_or(0),
+                        subtask_done: r.get(18).unwrap_or(0),
+                        attachment_count: r.get(19).unwrap_or(0),
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -8165,7 +8895,13 @@ impl Database {
                 "SELECT i.uid, i.title, COALESCE(i.desc_text, ''),
                         i.status, i.kind, i.list_uid,
                         COALESCE(i.list_name, (SELECT name FROM lists l WHERE l.uid = i.list_uid)),
-                        i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day
+                        i.due_at, i.priority, i.pinned, i.tags_json, i.parent_uid, i.all_day,
+                        i.completed_at, i.created_at,
+                        (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid) AS chk_total,
+                        (SELECT COUNT(*) FROM checklist_items c WHERE c.item_uid = i.uid AND c.completed = 1) AS chk_done,
+                        (SELECT COUNT(*) FROM items sub WHERE sub.parent_uid = i.uid AND sub.status != 'trashed') AS sub_total,
+                        (SELECT COUNT(*) FROM items sub WHERE sub.parent_uid = i.uid AND sub.status = 'completed') AS sub_done,
+                        (SELECT COUNT(*) FROM attachments a WHERE a.item_uid = i.uid) AS att_cnt
                  FROM items i
                  WHERE {where_extra}
                  ORDER BY i.pinned DESC, i.updated_at DESC
@@ -8190,6 +8926,13 @@ impl Database {
                         tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
                         parent_uid: r.get(11)?,
                         all_day: r.get::<_, i64>(12).unwrap_or(0) != 0,
+                        completed_at: r.get(13)?,
+                        created_at: r.get(14)?,
+                        checklist_total: r.get(15).unwrap_or(0),
+                        checklist_done: r.get(16).unwrap_or(0),
+                        subtask_total: r.get(17).unwrap_or(0),
+                        subtask_done: r.get(18).unwrap_or(0),
+                        attachment_count: r.get(19).unwrap_or(0),
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -11231,6 +11974,526 @@ mod tests {
             |r| r.get(0),
         ).unwrap();
         assert!(op_count >= 1);
+    }
+
+    #[test]
+    fn bl157_offline_disjoint_patch_and_upsert_convergence() {
+        let mut dev_a = Database::open_in_memory("dev-a-157").unwrap();
+        let mut dev_b = Database::open_in_memory("dev-b-157").unwrap();
+        dev_a.ensure_default_inbox().unwrap();
+        dev_b.ensure_default_inbox().unwrap();
+
+        // Seed shared base task
+        dev_a.upsert_item(UpsertItemInput {
+            uid: Some("conv-1".into()),
+            kind: Some("task".into()),
+            title: "Original title".into(),
+            desc: None,
+            content: Some("Body".into()),
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        let base_ops: Vec<SyncOp> = dev_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        dev_a.mark_ops_synced(i64::MAX).unwrap();
+        dev_b.apply_remote_ops(&base_ops).unwrap();
+
+        // Offline concurrent edits: A edits title/core (older HLC), B patches priority & tags (newer HLC)
+        dev_a.upsert_item(UpsertItemInput {
+            uid: Some("conv-1".into()),
+            kind: Some("task".into()),
+            title: "Edited title on A".into(),
+            desc: None,
+            content: Some("Body A".into()),
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        let p_hlc = dev_b.next_hlc();
+        {
+            let tx = dev_b.conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE items SET priority = ?2 WHERE uid = ?1",
+                params!["conv-1", priority_to_int("high")],
+            ).unwrap();
+            Database::append_op_tx(
+                &tx,
+                &p_hlc,
+                "item",
+                "conv-1",
+                OpKind::Patch,
+                &serde_json::json!({ "priority": "high" }),
+            ).unwrap();
+            tx.commit().unwrap();
+        }
+        dev_b.persist_hlc().unwrap();
+        dev_b.set_item_tags("conv-1", vec!["sync".into()]).unwrap();
+
+        let ops_a: Vec<SyncOp> = dev_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        let ops_b: Vec<SyncOp> = dev_b.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+
+        // Cross-apply: both replicas must keep title="Edited title on A", priority="high", tags=["sync"]
+        dev_a.apply_remote_ops(&ops_b).unwrap();
+        dev_b.apply_remote_ops(&ops_a).unwrap();
+
+        let da = dev_a.get_item_detail("conv-1").unwrap().unwrap();
+        let db_det = dev_b.get_item_detail("conv-1").unwrap().unwrap();
+        assert_eq!(da.title, "Edited title on A");
+        assert_eq!(db_det.title, "Edited title on A");
+        assert_eq!(da.priority, "high");
+        assert_eq!(db_det.priority, "high");
+        assert_eq!(da.tags, vec!["sync".to_string()]);
+        assert_eq!(db_det.tags, vec!["sync".to_string()]);
+        // Content SHA-256 recomputed on B after core upsert replay
+        let sha_b: Option<String> = dev_b
+            .conn
+            .query_row("SELECT content_sha256 FROM items WHERE uid = 'conv-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sha_b.is_some());
+    }
+
+    #[test]
+    fn bl159_drain_native_pending_actions_recurrence_and_cancel() {
+        let mut db = Database::open_in_memory("bl159-native").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let due = (Utc::now() + Duration::days(1)).to_rfc3339();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("rec-159".into()),
+            kind: Some("task".into()),
+            title: "Daily habit task".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: None,
+            due_at: Some(due.clone()),
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: Some("RRULE:FREQ=DAILY".into()),
+            reminders: Some(vec!["PT0M".into()]),
+        }).unwrap();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("can-159".into()),
+            kind: Some("task".into()),
+            title: "Cancel me".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        db.mark_ops_synced(i64::MAX).unwrap();
+
+        db.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS native_pending_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                item_uid TEXT NOT NULL,
+                payload TEXT,
+                created_at TEXT NOT NULL
+            );",
+        ).unwrap();
+        let now_s = Utc::now().to_rfc3339();
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', 'rec-159', NULL, ?1)",
+            [&now_s],
+        ).unwrap();
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('cancel', 'can-159', NULL, ?1)",
+            [&now_s],
+        ).unwrap();
+
+        let processed = db.drain_native_pending_actions().unwrap();
+        assert_eq!(processed, 2);
+
+        // Recurring task rolled forward (still open, due_at advanced)
+        let rec = db.get_item_detail("rec-159").unwrap().unwrap();
+        assert_eq!(rec.status, "open");
+        assert_ne!(rec.due_at.as_deref(), Some(due.as_str()));
+
+        // Cancel action updated status + wrote op_log entry
+        let can = db.get_item_detail("can-159").unwrap().unwrap();
+        assert_eq!(can.status, "cancelled");
+        let ops = db.pending_ops(50).unwrap();
+        assert!(ops.iter().any(|(_, op)| op.entity_uid == "rec-159"));
+        assert!(ops.iter().any(|(_, op)| op.entity_uid == "can-159"));
+        let leftover: i64 = db.conn.query_row("SELECT COUNT(*) FROM native_pending_actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn bl160_peer_replay_reorder_attachment_delete_and_ai_rollback() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_bl160_{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut peer_a = Database::open_in_memory("peer-a-160").unwrap();
+        let mut peer_b = Database::open_in_memory("peer-b-160").unwrap();
+        peer_a.ensure_default_inbox().unwrap();
+        peer_b.ensure_default_inbox().unwrap();
+
+        peer_a.upsert_item(UpsertItemInput {
+            uid: Some("t-160".into()),
+            kind: Some("task".into()),
+            title: "Sync me".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        peer_a.reorder_item("t-160", 777, None, None).unwrap();
+        let det_att = peer_a.attach_bytes_to_item("t-160", "note.txt", b"hello-160", &tmp).unwrap().unwrap();
+        let att_id = det_att.attachments[0].id.clone();
+
+        let ops1: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_a.mark_ops_synced(i64::MAX).unwrap();
+        peer_b.apply_remote_ops(&ops1).unwrap();
+        assert_eq!(peer_b.get_item_detail("t-160").unwrap().unwrap().sort_order.as_deref(), Some("777"));
+        assert_eq!(peer_b.get_item_detail("t-160").unwrap().unwrap().attachments.len(), 1);
+
+        // Delete attachment on A -> replay on B removes it
+        peer_a.delete_attachment("t-160", &att_id, &tmp).unwrap();
+        let ops2: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_a.mark_ops_synced(i64::MAX).unwrap();
+        peer_b.apply_remote_ops(&ops2).unwrap();
+        assert!(peer_b.get_item_detail("t-160").unwrap().unwrap().attachments.is_empty());
+
+        // AI changeset creates a task & list -> rollback emits compensating op_log tombstones replayed on B
+        let cs = AiChangeSetDto {
+            summary: "Create AI task".into(),
+            ops: vec![AiProposalOpDto {
+                op: "create_task".into(),
+                title: Some("AI Ephemeral".into()),
+                list_uid: Some("inbox".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let applied = crate::ai::apply_changeset(&mut peer_a, Some("run-160"), "test", "m", None, "go", &cs).unwrap();
+        let ai_task_uid = applied.affected_uids[0].clone();
+        let ops3: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_a.mark_ops_synced(i64::MAX).unwrap();
+        peer_b.apply_remote_ops(&ops3).unwrap();
+        assert!(peer_b.get_item_detail(&ai_task_uid).unwrap().is_some());
+
+        crate::ai::rollback_agent_run(&mut peer_a, "run-160").unwrap();
+        assert!(peer_a.get_item_detail(&ai_task_uid).unwrap().is_none());
+        let ops4: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_b.apply_remote_ops(&ops4).unwrap();
+        assert!(peer_b.get_item_detail(&ai_task_uid).unwrap().is_none(), "rollback tombstone must remove AI-created task on peer B");
+
+        // Replaying older ops3 after hard_delete tombstone must NOT resurrect ai_task_uid
+        peer_b.apply_remote_ops(&ops3).unwrap();
+        assert!(peer_b.get_item_detail(&ai_task_uid).unwrap().is_none(), "stale upsert must never resurrect hard-deleted item");
+
+        // Regression test: AI rollback of completed->open item must emit status Patch with HLC > Upsert HLC
+        peer_a.upsert_item(UpsertItemInput {
+            uid: Some("done-160".into()),
+            kind: Some("task".into()),
+            title: "Completed before AI".into(),
+            desc: None,
+            content: Some("Done".into()),
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        peer_a.toggle_complete("done-160").unwrap();
+        let init_ops: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_a.mark_ops_synced(i64::MAX).unwrap();
+        peer_b.apply_remote_ops(&init_ops).unwrap();
+        assert_eq!(peer_b.get_item_detail("done-160").unwrap().unwrap().status, "completed");
+
+        let cs_reopen = AiChangeSetDto {
+            summary: "Reopen task".into(),
+            ops: vec![AiProposalOpDto {
+                op: "reopen_task".into(),
+                uid: Some("done-160".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::ai::apply_changeset(&mut peer_a, Some("run-160-b"), "test", "m", None, "reopen", &cs_reopen).unwrap();
+        let reopen_ops: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_a.mark_ops_synced(i64::MAX).unwrap();
+        peer_b.apply_remote_ops(&reopen_ops).unwrap();
+        assert_eq!(peer_b.get_item_detail("done-160").unwrap().unwrap().status, "open");
+
+        crate::ai::rollback_agent_run(&mut peer_a, "run-160-b").unwrap();
+        assert_eq!(peer_a.get_item_detail("done-160").unwrap().unwrap().status, "completed");
+        let rb_ops: Vec<SyncOp> = peer_a.pending_ops(50).unwrap().into_iter().map(|(_, op)| op).collect();
+        peer_b.apply_remote_ops(&rb_ops).unwrap();
+        assert_eq!(peer_b.get_item_detail("done-160").unwrap().unwrap().status, "completed", "peer B must converge to completed after rollback");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bl161_non_schedule_edit_preserves_fired_and_snoozed_reminders() {
+        let mut db = Database::open_in_memory("bl161-rem").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let future_due = (Utc::now() + Duration::hours(3)).to_rfc3339();
+        let future_snooze = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("rem-161".into()),
+            kind: Some("task".into()),
+            title: "Meeting".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("medium".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: None,
+            due_at: Some(future_due.clone()),
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: None,
+            reminders: Some(vec!["PT0M".into()]),
+        }).unwrap();
+
+        // Mark existing reminder as fired + snoozed
+        db.conn.execute(
+            "UPDATE reminder_queue SET status = 'fired', snoozed_until = ?1 WHERE item_uid = 'rem-161'",
+            [&future_snooze],
+        ).unwrap();
+
+        // Non-schedule edit (title change only) must NOT reset fired reminder or wipe snoozed_until
+        db.upsert_item(UpsertItemInput {
+            uid: Some("rem-161".into()),
+            kind: Some("task".into()),
+            title: "Meeting (Updated Title)".into(),
+            desc: Some("Notes".into()),
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("high".into()),
+            pinned: Some(true),
+            tags: vec!["work".into()],
+            start_at: None,
+            due_at: Some(future_due),
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: None,
+            reminders: Some(vec!["PT0M".into()]),
+        }).unwrap();
+
+        let (st, snz): (String, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT status, snoozed_until FROM reminder_queue WHERE item_uid = 'rem-161'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "fired");
+        assert_eq!(snz.as_deref(), Some(future_snooze.as_str()));
+
+        let pending_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM reminder_queue WHERE item_uid = 'rem-161' AND status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_cnt, 0, "must not duplicate pending reminder for fired slot");
+    }
+
+    #[test]
+    fn bl155_search_fts_returns_enriched_metadata_and_snippet() {
+        let mut db = Database::open_in_memory("bl155-fts").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let tmp = std::env::temp_dir().join(format!("ticklite_bl155_{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        db.upsert_item(UpsertItemInput {
+            uid: Some("fts-155".into()),
+            kind: Some("task".into()),
+            title: "Quantum report".into(),
+            desc: Some("UniqueDescToken inside summary".into()),
+            content: Some("Deep analysis notes".into()),
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("high".into()),
+            pinned: Some(true),
+            tags: vec!["q4".into()],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        let det = db.add_checklist_item("fts-155", "Step 1").unwrap().unwrap();
+        db.toggle_checklist_item("fts-155", &det.checklist[0].id).unwrap();
+        db.add_checklist_item("fts-155", "Step 2").unwrap();
+        db.create_subtask("fts-155", "Sub 1").unwrap();
+        db.attach_bytes_to_item("fts-155", "data.csv", b"a,b\n1,2\n", &tmp).unwrap();
+
+        let res = db.search_fts("UniqueDescToken", true, 20).unwrap();
+        assert_eq!(res.items.len(), 1);
+        let hit = &res.items[0];
+        assert_eq!(hit.uid, "fts-155");
+        assert_eq!(hit.checklist_total, 2);
+        assert_eq!(hit.checklist_done, 1);
+        assert_eq!(hit.subtask_total, 1);
+        assert_eq!(hit.attachment_count, 1);
+        assert!(hit.created_at.is_some());
+        assert!(hit.snippet.contains("UniqueDescToken"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bl163_portable_roundtrip_and_full_backup_restore_and_wal_backup() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_bl163_{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_db_path = tmp.join("src.db");
+        let att_dir = tmp.join("attachments");
+        std::fs::create_dir_all(&att_dir).unwrap();
+
+        let mut src = Database::open(&src_db_path, "src-163").unwrap();
+        src.ensure_default_inbox().unwrap();
+        let l = src.create_list("Protected List", Some("#22c55e"), Some("task")).unwrap();
+        src.set_entity_ai_protected("list", &l.uid, true).unwrap();
+        let t = src.create_tag("ShieldTag", Some("#f59e0b"), None).unwrap();
+        src.set_entity_ai_protected("tag", &t.uid, true).unwrap();
+        src.upsert_item(UpsertItemInput {
+            uid: Some("item-163".into()),
+            kind: Some("task".into()),
+            title: "Backup item".into(),
+            desc: None,
+            content: Some("Important payload".into()),
+            list_uid: l.uid.clone(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("high".into()),
+            pinned: Some(false),
+            tags: vec!["ShieldTag".into()],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        src.set_entity_ai_protected("item", "item-163", true).unwrap();
+        src.save_habit_full(&HabitSaveInputDto {
+            uid: None,
+            name: "Journal Habit".into(),
+            icon: Some("📓".into()),
+            color: Some("#3b82f6".into()),
+            section_name: None,
+            habit_type: Some("boolean".into()),
+            goal: 1.0,
+            step: 1.0,
+            unit: Some("check".into()),
+            repeat_rrule: Some("RRULE:FREQ=DAILY".into()),
+            start_date: Some("2026-12-01".into()),
+            target_days: Some(30),
+            reminders: vec![],
+            encouragement: Some("Keep going".into()),
+            auto_journal: true,
+        }).unwrap();
+        src.attach_bytes_to_item("item-163", "spec.bin", b"binary-blob-163", &tmp).unwrap();
+
+        // 1) Portable Vault v2 export/import preserves ai_protected & habit fields
+        let ndjson = tmp.join("entities.ndjson");
+        src.export_portable_ndjson(&ndjson).unwrap();
+        let mut dst_p = Database::open_in_memory("dst-portable").unwrap();
+        dst_p.import_portable_ndjson(&ndjson).unwrap();
+        let dst_item = dst_p.get_item_detail("item-163").unwrap().unwrap();
+        assert!(dst_item.ai_protected);
+        let dst_habits = dst_p.list_habits().unwrap();
+        assert_eq!(dst_habits.len(), 1);
+        assert_eq!(dst_habits[0].icon.as_deref(), Some("📓"));
+        assert_eq!(dst_habits[0].color.as_deref(), Some("#3b82f6"));
+        assert_eq!(dst_habits[0].target_days, Some(30));
+        assert!(dst_habits[0].auto_journal);
+        let dst_lists = dst_p.get_sidebar_counts(None).unwrap().lists;
+        assert!(dst_lists.iter().any(|x| x.uid == l.uid && x.ai_protected));
+        let dst_tags = dst_p.get_sidebar_counts(None).unwrap().tags;
+        assert!(dst_tags.iter().any(|x| x.uid == t.uid && x.ai_protected));
+
+        // 2) Online WAL-safe backup_to_file
+        let wal_bak = tmp.join("online_backup.db");
+        src.backup_to_file(&wal_bak).unwrap();
+        let integrity: String = Connection::open(&wal_bak)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity.to_lowercase(), "ok");
+
+        // 3) Full .tlbackup archive export & restore (DB + attachment blob)
+        let archive = tmp.join("full.tlbackup");
+        let exp_sum = src.export_full_backup_archive(&att_dir, &archive).unwrap();
+        assert_eq!(exp_sum.blob_count, 1);
+        assert!(archive.is_file());
+
+        let rest_db_path = tmp.join("restored.db");
+        let rest_att_dir = tmp.join("restored_attachments");
+        let rest_sum = Database::restore_full_backup_archive(&archive, &rest_db_path, &rest_att_dir).unwrap();
+        assert_eq!(rest_sum.blob_count, 1);
+        let rest_db = Database::open(&rest_db_path, "rest-163").unwrap();
+        assert_eq!(rest_db.get_item_detail("item-163").unwrap().unwrap().title, "Backup item");
+        let restored_files: Vec<_> = std::fs::read_dir(&rest_att_dir).unwrap().collect();
+        assert_eq!(restored_files.len(), 1);
+
+        drop(rest_db);
+        drop(src);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

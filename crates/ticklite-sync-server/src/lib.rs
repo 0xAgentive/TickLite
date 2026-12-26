@@ -1833,9 +1833,17 @@ async fn put_snapshot_handler(
     std::fs::rename(&tmp_path, snap_path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let conn = tenant.conn.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let snapshot_seq: i64 = conn
+    let max_seq: i64 = conn
         .query_row("SELECT COALESCE(MAX(seq), 0) FROM server_ops", [], |r| r.get(0))
         .unwrap_or(0);
+    // BL-158: Store uploader's atomic base_seq (clamped <= max_seq); legacy clients without header fall back to max_seq.
+    let snapshot_seq: i64 = headers
+        .get("x-base-seq")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .map(|v| v.min(max_seq))
+        .unwrap_or(max_seq);
     let device_id = headers
         .get("x-device-id")
         .and_then(|v| v.to_str().ok())
@@ -2982,6 +2990,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bl158_snapshot_base_seq_prevents_boundary_skip() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_bl158_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let state = AppState::open(
+            tmp.join("sync.db"),
+            tmp.join("blobs"),
+            Some(sha256_hex(b"tok-158")),
+        )
+        .unwrap();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        // Device A creates task 1 and syncs (server seq = 1)
+        let mut dev_a = ticklite_core::Database::open_in_memory("dev-a").unwrap();
+        dev_a.ensure_default_inbox().unwrap();
+        dev_a.upsert_item(ticklite_core::db::UpsertItemInput {
+            uid: Some("t-base".into()),
+            kind: Some("task".into()),
+            title: "Base task".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })
+        .unwrap();
+        ticklite_core::sync_client::run_sync_cycle(&mut dev_a, &base, "tok-158")
+            .await
+            .unwrap();
+
+        // Snapshot exported on A at base_seq = 1 BEFORE B pushes task 2
+        let (snap_bytes, snap_stats, base_seq) = dev_a.export_sync_snapshot_gz_with_seq().unwrap();
+        assert!(base_seq >= 1);
+        assert_eq!(snap_stats.server_seq, base_seq);
+
+        // Device B pushes concurrent op "t-tail" advancing server max_seq > base_seq
+        let mut dev_b = ticklite_core::Database::open_in_memory("dev-b").unwrap();
+        dev_b.ensure_default_inbox().unwrap();
+        dev_b.upsert_item(ticklite_core::db::UpsertItemInput {
+            uid: Some("t-tail".into()),
+            kind: Some("task".into()),
+            title: "Concurrent tail task".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })
+        .unwrap();
+        ticklite_core::sync_client::run_sync_cycle(&mut dev_b, &base, "tok-158")
+            .await
+            .unwrap();
+
+        // Device A uploads snapshot carrying x-base-seq = base_seq (stale relative to t-tail)
+        let uploaded = ticklite_core::sync_client::push_snapshot_bytes(
+            snap_bytes,
+            snap_stats,
+            dev_a.device_id(),
+            &base,
+            "tok-158",
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.server_seq, base_seq, "server must persist client x-base-seq instead of jumping to max_seq");
+
+        // Fresh Device C pulls snapshot, imports it, then runs delta pull tail
+        let mut dev_c = ticklite_core::Database::open_in_memory("dev-c").unwrap();
+        dev_c.ensure_default_inbox().unwrap();
+        let (pulled_bytes, _meta_seq) = ticklite_core::sync_client::fetch_snapshot_bytes(&base, "tok-158")
+            .await
+            .unwrap()
+            .expect("snapshot must exist");
+        dev_c.import_sync_snapshot_gz(&pulled_bytes).unwrap();
+        assert!(dev_c.get_item_detail("t-base").unwrap().is_some());
+        assert!(dev_c.get_item_detail("t-tail").unwrap().is_none(), "snapshot predates t-tail");
+
+        // Immediate delta sync must fetch t-tail (> base_seq) without skipping it
+        ticklite_core::sync_client::run_sync_cycle(&mut dev_c, &base, "tok-158")
+            .await
+            .unwrap();
+        assert!(dev_c.get_item_detail("t-tail").unwrap().is_some(), "tail op must converge after snapshot import");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
