@@ -3,6 +3,12 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-26
+
+### Fixed
+- **Atomic Native Action Drain & Post-Sync Reporting (`src-tauri/src/lib.rs`, `db.rs`, `App.svelte`):** wrapped each `native_pending_actions` claim+mutation in `BEGIN IMMEDIATE` to eliminate concurrent double-rollover races on recurring tasks, awaited `drainNativePendingActions()` before resume sync (with `console.warn` on error), treated unparseable `created_at` timestamps as stale (`unwrap_or(true)`), guarded deferred `cancel` to `status == 'open'`, logged follow-up sync errors via `diag::log_err`, merged follow-up `SyncRunReport` counters, and emitted `items:changed("native_actions")`.
+- **Android Background Reminder Durability & Partial-Patch Safety (`BackgroundReminderWorker.kt`, `ReminderScheduler.kt`, `ReminderActionReceiver.kt`):** added synchronous `SharedPreferences.commit()` ordering (metadata committed BEFORE SQLite `reminder_queue`/`bg_reminder_last_seq`), full per-page `stagedMeta` cache preserving `reminders`/`title`/`list_uid`/`all_day` across partial `Patch` ops for unsynced PC items, `op_kind == "delete"` check before field filtering, structured diagnostic logs for non-2xx HTTP / corrupt JSON / list lookup failures, automatic `BG_META_PREFS` pruning & logout wipe, and SQL-level `LIMIT` orphan filtering so stale rows cannot starve active reminders.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

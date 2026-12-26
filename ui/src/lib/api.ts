@@ -1967,7 +1967,7 @@ const previewDiagLogs: string[] = [
     event: "startup",
     message: "TickLite desktop backend starting",
     pid: 4812,
-    detail: { version: "0.7.0", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
+    detail: { version: "0.7.1", custom_protocol: true, data_dir: "%LOCALAPPDATA%\\TickLite" },
   }),
   JSON.stringify({
     ts: `${todayIso}T10:00:02Z`,
@@ -2089,11 +2089,11 @@ export const api = {
   async checkAppUpdate(): Promise<AppUpdateInfoDto> {
     if (!isTauriRuntime()) {
       return {
-        current_version: "0.7.0",
-        latest_version: "0.7.0",
+        current_version: "0.7.1",
+        latest_version: "0.7.1",
         update_available: false,
         release_url: "https://github.com/0xAgentive/TickLite/releases",
-        release_name: "v0.7.0",
+        release_name: "v0.7.1",
         release_notes: "",
         published_at: "",
         asset_name: null,
@@ -3333,7 +3333,7 @@ export const api = {
       return {
         format: "ticklite-settings",
         schema_version: 1,
-        app_version: "0.7.0",
+        app_version: "0.7.1",
         exported_at: new Date().toISOString(),
         includes_secrets: includeSecrets,
         sections: { app_prefs: previewPrefsCache },
@@ -3345,7 +3345,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.7.0",
+        app_version: "0.7.1",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],
@@ -3360,7 +3360,7 @@ export const api = {
     if (!isTauriRuntime()) {
       return {
         schema_version: 1,
-        app_version: "0.7.0",
+        app_version: "0.7.1",
         applied_sections: ["app_prefs"],
         ignored_sections: [],
         ignored_keys: [],

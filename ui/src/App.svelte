@@ -431,9 +431,9 @@
     };
     w.__tickliteOnResume = () => {
       document.documentElement.classList.remove("is-paused");
-      void api
-        .drainNativePendingActions()
-        .then(async (drained) => {
+      void (async () => {
+        try {
+          const drained = await api.drainNativePendingActions();
           if (drained > 0) {
             store.invalidateCache();
             const sel = store.selectedUid;
@@ -447,12 +447,14 @@
                 : Promise.resolve(),
             ]);
           }
-        })
-        .catch(() => {});
-      if (store.appPrefs.auto_sync && store.appPrefs.sync_interval_mode !== "manual_only") {
-        void store.runSyncNow(false);
-      }
-      void store.refreshSyncStatus();
+        } catch (err) {
+          console.warn("[resume] drainNativePendingActions failed:", err);
+        }
+        if (store.appPrefs.auto_sync && store.appPrefs.sync_interval_mode !== "manual_only") {
+          await store.runSyncNow(false);
+        }
+        await store.refreshSyncStatus();
+      })();
     };
     w.__tickliteOnQuickBallDismissed = () => {
       if (store.appPrefs.mobile_quick_ball) {

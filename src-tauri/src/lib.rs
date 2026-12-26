@@ -3517,22 +3517,37 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
     if let Err(e) = sync_db.drain_native_pending_actions() {
         diag::log_err("cmd.trigger_sync_now.drain_native", &e);
     }
-    let report = run_sync_cycle(&mut sync_db, &endpoint, &token)
+    let mut report = run_sync_cycle(&mut sync_db, &endpoint, &token)
         .await
         .map_err(|e| {
             diag::log_err("cmd.trigger_sync_now", &e);
             e.to_string()
         })?;
+    let mut post_drained = 0usize;
     if report.applied_ops > 0 {
         match sync_db.drain_native_pending_actions() {
             Ok(n) if n > 0 => {
-                let _ = run_sync_cycle(&mut sync_db, &endpoint, &token).await;
+                post_drained = n;
+                match run_sync_cycle(&mut sync_db, &endpoint, &token).await {
+                    Ok(rep2) => {
+                        report.pushed_ops += rep2.pushed_ops;
+                        report.pulled_ops += rep2.pulled_ops;
+                        report.applied_ops += rep2.applied_ops;
+                        report.server_seq = rep2.server_seq.max(report.server_seq);
+                    }
+                    Err(e) => {
+                        diag::log_err("cmd.trigger_sync_now.post_sync", &e);
+                    }
+                }
             }
             Ok(_) => {}
             Err(e) => {
                 diag::log_err("cmd.trigger_sync_now.drain_native_post", &e);
             }
         }
+    }
+    if post_drained > 0 {
+        emit_items_changed(&app, "native_actions");
     }
 
     // Best-effort incremental upload of unsynced local attachment blobs and stats reports

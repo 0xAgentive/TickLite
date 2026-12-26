@@ -73,13 +73,20 @@ class BackgroundReminderWorker(
 
     data class PulledReminderUpdate(
       val uid: String,
-      val hasTitle: Boolean,
-      val title: String,
-      val listUid: String,
-      val anchor: String?,
-      val allDay: Boolean,
+      val metaJson: JSONObject?,
       val triggers: List<String>
     )
+
+    val bgPrefs = context.getSharedPreferences(ReminderScheduler.BG_META_PREFS, Context.MODE_PRIVATE)
+    val stagedMeta = mutableMapOf<String, JSONObject>()
+    for ((k, v) in bgPrefs.all) {
+      val raw = v as? String ?: continue
+      try {
+        stagedMeta[k] = JSONObject(raw)
+      } catch (e: Throwable) {
+        ReminderScheduler.logDiag(context, "warn", "bg_meta_corrupt", "uid=$k err=${e.message ?: e.javaClass.simpleName}")
+      }
+    }
 
     var totalUpdated = 0
     for (page in 0 until maxPages) {
@@ -97,12 +104,20 @@ class BackgroundReminderWorker(
       var nextCursor = cursor
       val updates = mutableListOf<PulledReminderUpdate>()
       try {
-        if (conn.responseCode !in 200..299) break
+        val code = conn.responseCode
+        if (code !in 200..299) {
+          ReminderScheduler.logDiag(context, "warn", "bg_pull_http_err", "code=$code cursor=$cursor")
+          break
+        }
         val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
         val root = JSONObject(body)
         hasMore = root.optBoolean("has_more", false)
         nextCursor = root.optLong("server_seq", cursor)
-        val ops = root.optJSONArray("ops") ?: break
+        val ops = root.optJSONArray("ops")
+        if (ops == null) {
+          ReminderScheduler.logDiag(context, "warn", "bg_pull_bad_payload", "cursor=$cursor")
+          break
+        }
         pageOpsCount = ops.length()
         if (pageOpsCount == 0) break
 
@@ -111,25 +126,26 @@ class BackgroundReminderWorker(
           if (op.optString("entity_type") != "item") continue
           val uid = op.optString("entity_uid").trim()
           if (uid.isEmpty()) continue
+          val opKind = op.optString("op_kind", "upsert")
+          if (opKind == "delete") {
+            stagedMeta.remove(uid)
+            updates.add(PulledReminderUpdate(uid, null, emptyList()))
+            continue
+          }
           val payload = op.optJSONObject("payload_json") ?: continue
           val hasRem = payload.has("reminders")
           val hasDue = payload.has("due_at")
           val hasStart = payload.has("start_at")
           val hasStatus = payload.has("status")
-          if (!hasRem && !hasDue && !hasStart && !hasStatus) continue
-
-          val opKind = op.optString("op_kind", "upsert")
-          if (opKind == "delete") {
-            updates.add(PulledReminderUpdate(uid, false, "TickLite", "inbox", null, false, emptyList()))
-            continue
-          }
-          val status = if (hasStatus) payload.optString("status", "open") else "open"
           val hasTitle = payload.has("title") && !payload.isNull("title") && payload.optString("title", "").isNotBlank()
-          val title = if (hasTitle) payload.optString("title", "").trim() else "TickLite"
-          val listUid = payload.optString("list_uid", "inbox").trim().ifEmpty { "inbox" }
-          val allDay = payload.optBoolean("all_day", false)
+          val hasListUid = payload.has("list_uid") && !payload.isNull("list_uid") && payload.optString("list_uid", "").isNotBlank()
+          val hasAllDay = payload.has("all_day") && !payload.isNull("all_day")
+          if (!hasRem && !hasDue && !hasStart && !hasStatus && !hasTitle && !hasListUid && !hasAllDay) continue
+
+          val status = if (hasStatus) payload.optString("status", "open") else "open"
           if (hasStatus && status != "open") {
-            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, null, allDay, emptyList()))
+            stagedMeta.remove(uid)
+            updates.add(PulledReminderUpdate(uid, null, emptyList()))
             continue
           }
           // Explicit due_at: null clears reminders when start_at is absent or null
@@ -137,22 +153,35 @@ class BackgroundReminderWorker(
           val startVal = if (hasStart) payload.optString("start_at", "").takeIf { !payload.isNull("start_at") && it.isNotBlank() && it != "null" } else null
           val dueVal = if (hasDue) payload.optString("due_at", "").takeIf { !payload.isNull("due_at") && it.isNotBlank() && it != "null" } else null
           if (dueNull && startVal == null) {
-            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, null, allDay, emptyList()))
+            stagedMeta.remove(uid)
+            updates.add(PulledReminderUpdate(uid, null, emptyList()))
             continue
           }
 
           var anchor = startVal ?: dueVal
-          var effAllDay = allDay
+          var effTitle: String? = if (hasTitle) payload.optString("title", "").trim() else null
+          var effListUid: String? = if (hasListUid) payload.optString("list_uid", "").trim() else null
+          var effAllDay: Boolean? = if (hasAllDay) payload.optBoolean("all_day", false) else null
           var remArr = if (hasRem) payload.optJSONArray("reminders") else null
           if (hasRem && (payload.isNull("reminders") || (remArr != null && remArr.length() == 0))) {
-            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, anchor, effAllDay, emptyList()))
+            stagedMeta.remove(uid)
+            updates.add(PulledReminderUpdate(uid, null, emptyList()))
             continue
           }
-          // For partial Patch ops missing reminders/anchor, look up existing local item values.
-          if (remArr == null || anchor == null) {
+
+          // Prefer newer in-flight stagedMeta over pre-sync `items` for partial Patch ops.
+          val prevMeta = stagedMeta[uid]
+          if (prevMeta != null) {
+            if (anchor == null) anchor = prevMeta.optString("due_at", "").takeIf { it.isNotBlank() }
+            if (effAllDay == null && prevMeta.has("all_day")) effAllDay = prevMeta.optBoolean("all_day", false)
+            if (remArr == null) remArr = prevMeta.optJSONArray("reminders")
+            if (effTitle == null) effTitle = prevMeta.optString("title", "").trim().takeIf { it.isNotBlank() }
+            if (effListUid == null) effListUid = prevMeta.optString("list_uid", "").trim().takeIf { it.isNotBlank() }
+          }
+          if (remArr == null || anchor == null || effTitle == null || effListUid == null || effAllDay == null) {
             NativeDbExecutor.withReadOnlyDb(context) { db ->
               db.rawQuery(
-                "SELECT start_at, due_at, all_day, COALESCE(reminders_json, '[]') FROM items WHERE uid = ?",
+                "SELECT start_at, due_at, all_day, COALESCE(reminders_json, '[]'), title, list_uid FROM items WHERE uid = ?",
                 arrayOf(uid)
               ).use { c ->
                 if (c.moveToFirst()) {
@@ -160,27 +189,66 @@ class BackgroundReminderWorker(
                     anchor = c.getString(0)?.takeIf { it.isNotBlank() }
                       ?: c.getString(1)?.takeIf { it.isNotBlank() }
                   }
-                  if (!payload.has("all_day")) {
-                    effAllDay = c.getInt(2) != 0
-                  }
+                  if (effAllDay == null) effAllDay = c.getInt(2) != 0
                   if (remArr == null) {
                     val rawJson = c.getString(3)
                     remArr = try { org.json.JSONArray(rawJson) } catch (_: Throwable) { null }
                   }
+                  if (effTitle == null) effTitle = c.getString(4)?.trim()?.takeIf { it.isNotBlank() }
+                  if (effListUid == null) effListUid = c.getString(5)?.trim()?.takeIf { it.isNotBlank() }
                 }
               }
             }
           }
-          val resolvedAnchor = anchor ?: continue
-          val arr = remArr ?: continue
-          val trigs = mutableListOf<String>()
-          for (j in 0 until arr.length()) {
-            val tr = arr.optString(j, "").trim()
-            if (tr.isNotEmpty()) {
-              computeTriggerUtcZ(tr, resolvedAnchor, effAllDay, cutoffMs)?.let { trigs.add(it) }
+
+          val finalTitle = effTitle ?: "TickLite"
+          val finalListUid = effListUid ?: "inbox"
+          val finalAllDay = effAllDay ?: false
+          val finalReminders = org.json.JSONArray()
+          remArr?.let { arr ->
+            for (j in 0 until arr.length()) {
+              val tr = arr.optString(j, "").trim()
+              if (tr.isNotEmpty()) finalReminders.put(tr)
             }
           }
-          updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, resolvedAnchor, effAllDay, trigs))
+
+          val resolvedAnchor = anchor
+          if (resolvedAnchor == null || finalReminders.length() == 0) {
+            // Still update stagedMeta fields if this is a title/list patch on an existing cached item.
+            if (prevMeta != null && (hasTitle || hasListUid || hasAllDay)) {
+              val merged = JSONObject().apply {
+                put("title", finalTitle)
+                put("list_uid", finalListUid)
+                if (prevMeta.has("due_at")) put("due_at", prevMeta.optString("due_at"))
+                put("all_day", finalAllDay)
+                prevMeta.optJSONArray("reminders")?.let { put("reminders", it) }
+              }
+              stagedMeta[uid] = merged
+              updates.add(PulledReminderUpdate(uid, merged, emptyList()))
+            }
+            continue
+          }
+
+          val trigs = mutableListOf<String>()
+          for (j in 0 until finalReminders.length()) {
+            val tr = finalReminders.optString(j, "").trim()
+            if (tr.isNotEmpty()) {
+              computeTriggerUtcZ(tr, resolvedAnchor, finalAllDay, cutoffMs)?.let { trigs.add(it) }
+            }
+          }
+          val metaObj = JSONObject().apply {
+            put("title", finalTitle)
+            put("list_uid", finalListUid)
+            put("due_at", resolvedAnchor)
+            put("all_day", finalAllDay)
+            put("reminders", finalReminders)
+          }
+          if (trigs.isNotEmpty()) {
+            stagedMeta[uid] = metaObj
+          } else {
+            stagedMeta.remove(uid)
+          }
+          updates.add(PulledReminderUpdate(uid, if (trigs.isNotEmpty()) metaObj else null, trigs))
         }
       } catch (e: Throwable) {
         ReminderScheduler.logDiag(context, "warn", "bg_pull_err", e.message ?: "error")
@@ -190,10 +258,28 @@ class BackgroundReminderWorker(
       }
 
       if (updates.isNotEmpty() || nextCursor > prevCursor) {
+        // Durability ordering (P1-4): compute final per-uid metadata state on this page and
+        // synchronously commit new/updated BG_META_PREFS BEFORE advancing SQLite cursor.
+        val finalMetaByUid = linkedMapOf<String, JSONObject?>()
+        for (u in updates) {
+          finalMetaByUid[u.uid] = u.metaJson
+        }
+        val upserts = finalMetaByUid.entries.filter { it.value != null }
+        if (upserts.isNotEmpty()) {
+          val preEd = bgPrefs.edit()
+          for ((uid, meta) in upserts) {
+            preEd.putString(uid, meta!!.toString())
+          }
+          if (!preEd.commit()) {
+            ReminderScheduler.logDiag(context, "warn", "bg_meta_commit_failed", "cursor=$prevCursor")
+            break
+          }
+        }
+
         // NEVER write to `items` here: Android's system SQLite lacks FTS5 and triggers `items_fts_ai`.
-        // Metadata for not-yet-synced PC items lives in SharedPreferences(BG_META_PREFS).
+        val queueUpdates = updates.filter { !(it.metaJson != null && it.triggers.isEmpty()) }
         val committed = NativeDbExecutor.withReadWriteTx(context) { rw ->
-          for (u in updates) {
+          for (u in queueUpdates) {
             // BL-161 parity: preserve active snoozed_until and never re-queue fired or past-dismissed slots.
             val activeSnoozes = mutableMapOf<String, String>()
             rw.rawQuery(
@@ -235,30 +321,16 @@ class BackgroundReminderWorker(
           ReminderScheduler.logDiag(context, "warn", "bg_pull_tx_failed", "cursor stayed at $prevCursor")
           break
         }
-        val bgPrefs = context.getSharedPreferences(ReminderScheduler.BG_META_PREFS, Context.MODE_PRIVATE)
-        val editor = bgPrefs.edit()
-        for (u in updates) {
-          if (u.triggers.isNotEmpty()) {
-            val prevMeta = bgPrefs.getString(u.uid, null)?.let {
-              try { JSONObject(it) } catch (_: Throwable) { null }
-            }
-            val effectiveTitle = when {
-              u.hasTitle -> u.title
-              prevMeta != null && prevMeta.optString("title", "").isNotBlank() -> prevMeta.optString("title")
-              else -> u.title
-            }
-            val meta = JSONObject().apply {
-              put("title", effectiveTitle)
-              put("list_uid", u.listUid)
-              if (u.anchor != null) put("due_at", u.anchor)
-              put("all_day", u.allDay)
-            }
-            editor.putString(u.uid, meta.toString())
-          } else {
-            editor.remove(u.uid)
+
+        // Remove cleared/deleted metadata entries after SQLite commit succeeds.
+        val removals = finalMetaByUid.entries.filter { it.value == null }.map { it.key }
+        if (removals.isNotEmpty()) {
+          val postEd = bgPrefs.edit()
+          for (uid in removals) postEd.remove(uid)
+          if (!postEd.commit()) {
+            ReminderScheduler.logDiag(context, "warn", "bg_meta_remove_failed", "count=${removals.size}")
           }
         }
-        editor.apply()
         totalUpdated += updates.size
         if (nextCursor > prevCursor) {
           cursor = nextCursor

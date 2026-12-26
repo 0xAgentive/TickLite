@@ -80,14 +80,74 @@ object ReminderScheduler {
 
   fun readBgMeta(context: Context, itemUid: String): JSONObject? {
     if (itemUid.isBlank()) return null
-    val raw = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
-      .getString(itemUid, null)
-      ?: return null
+    val prefs = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
+    val raw = prefs.getString(itemUid, null) ?: return null
     return try {
       JSONObject(raw)
-    } catch (_: Throwable) {
+    } catch (e: Throwable) {
+      logDiag(context, "warn", "bg_meta_corrupt", "uid=$itemUid err=${e.message ?: e.javaClass.simpleName}")
+      prefs.edit().remove(itemUid).commit()
       null
     }
+  }
+
+  private fun loadValidBgMeta(context: Context, db: SQLiteDatabase): Map<String, JSONObject> {
+    val prefs = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
+    if (prefs.all.isEmpty()) return emptyMap()
+    val hasToken = try {
+      db.rawQuery("SELECT value FROM app_settings WHERE key = 'sync_token' LIMIT 1", emptyArray()).use { c ->
+        c.moveToFirst() && !c.getString(0).isNullOrBlank()
+      }
+    } catch (e: Throwable) {
+      logDiag(context, "warn", "bg_meta_token_check_failed", e.message ?: "error")
+      true
+    }
+    if (!hasToken) {
+      prefs.edit().clear().commit()
+      return emptyMap()
+    }
+    val valid = mutableMapOf<String, JSONObject>()
+    val allKeys = prefs.all.keys.toList()
+    for (uid in allKeys) {
+      readBgMeta(context, uid)?.let { valid[uid] = it }
+    }
+    if (valid.isEmpty()) return emptyMap()
+
+    val toPrune = mutableSetOf<String>()
+    val chunked = valid.keys.toList().chunked(200)
+    for (chunk in chunked) {
+      val ph = chunk.joinToString(",") { "?" }
+      val args = chunk.toTypedArray()
+      try {
+        // Any item now synced into `items` no longer needs BG_META_PREFS fallback.
+        db.rawQuery("SELECT uid FROM items WHERE uid IN ($ph)", args).use { c ->
+          while (c.moveToNext()) toPrune.add(c.getString(0))
+        }
+        // Keep entries with pending reminders OR recently fired reminders (48h) so notification Snooze works.
+        val firedKeepIso = formatUtcIso(System.currentTimeMillis() - DUE_LOOKBACK_MS)
+        val withActive = mutableSetOf<String>()
+        db.rawQuery(
+          "SELECT DISTINCT item_uid FROM reminder_queue WHERE (status = 'pending' OR (status = 'fired' AND REPLACE(COALESCE(snoozed_until, trigger_at), '+00:00', 'Z') >= ?)) AND item_uid IN ($ph)",
+          arrayOf(firedKeepIso, *args)
+        ).use { c ->
+          while (c.moveToNext()) withActive.add(c.getString(0))
+        }
+        for (uid in chunk) {
+          if (!withActive.contains(uid)) toPrune.add(uid)
+        }
+      } catch (e: Throwable) {
+        logDiag(context, "warn", "bg_meta_prune_failed", e.message ?: "error")
+      }
+    }
+    if (toPrune.isNotEmpty()) {
+      val ed = prefs.edit()
+      for (uid in toPrune) {
+        ed.remove(uid)
+        valid.remove(uid)
+      }
+      ed.commit()
+    }
+    return valid
   }
 
   private fun parseLanguage(prefs: JSONObject?): String {
@@ -330,8 +390,18 @@ object ReminderScheduler {
       saveFiredMap(prefs, firedMap)
     }
 
-    val bgPrefs = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
     val nextTriggerMs: Long? = NativeDbExecutor.withReadOnlyDb(context) { db ->
+      val bgMetaMap = loadValidBgMeta(context, db)
+      val bgKeys = bgMetaMap.keys.take(200)
+      val itemFilterSql = if (bgKeys.isEmpty()) {
+        "AND i.uid IS NOT NULL"
+      } else {
+        "AND (i.uid IS NOT NULL OR rq.item_uid IN (${bgKeys.joinToString(",") { "?" }}))"
+      }
+      val nextArgs = mutableListOf<String>().apply {
+        addAll(bgKeys)
+        add(nowIso)
+      }.toTypedArray()
       var candidate: Long? = null
       db.rawQuery(
         """
@@ -341,17 +411,18 @@ object ReminderScheduler {
         LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
         WHERE rq.status = 'pending'
           AND COALESCE(i.status, 'open') = 'open'
+          $itemFilterSql
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') > ?
         ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') ASC
         LIMIT 25
         """.trimIndent(),
-        arrayOf(nowIso)
+        nextArgs
       ).use { c ->
         while (c.moveToNext()) {
           val remId = c.getLong(0)
           val itemUid = c.getString(1) ?: ""
-          if (c.isNull(3) && !bgPrefs.contains(itemUid)) continue
+          if (c.isNull(3) && !bgMetaMap.containsKey(itemUid)) continue
           val trigMs = parseIsoMillis(c.getString(2)) ?: continue
           if (trigMs <= nowMs) continue
           val key = "$remId:$trigMs"
@@ -484,6 +555,18 @@ object ReminderScheduler {
     val firedIds = mutableListOf<Long>()
 
     NativeDbExecutor.withReadOnlyDb(context) { db ->
+      val bgMetaMap = loadValidBgMeta(context, db)
+      val bgKeys = bgMetaMap.keys.take(200)
+      val itemFilterSql = if (bgKeys.isEmpty()) {
+        "AND i.uid IS NOT NULL"
+      } else {
+        "AND (i.uid IS NOT NULL OR rq.item_uid IN (${bgKeys.joinToString(",") { "?" }}))"
+      }
+      val fireArgs = mutableListOf<String>().apply {
+        addAll(bgKeys)
+        add(nowIso)
+        add(minus48hIso)
+      }.toTypedArray()
       db.rawQuery(
         """
         SELECT rq.id, rq.item_uid, i.title, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z'),
@@ -495,20 +578,21 @@ object ReminderScheduler {
         LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
         WHERE rq.status = 'pending'
           AND COALESCE(i.status, 'open') = 'open'
+          $itemFilterSql
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') <= ?
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') >= ?
         ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') DESC
         LIMIT 30
         """.trimIndent(),
-        arrayOf(nowIso, minus48hIso)
+        fireArgs
       ).use { c ->
         val nm = NotificationManagerCompat.from(context)
         while (c.moveToNext()) {
           val remId = c.getLong(0)
           val itemUid = c.getString(1) ?: ""
           val itemMissing = c.isNull(6)
-          val bgMeta = if (itemMissing) readBgMeta(context, itemUid) else null
+          val bgMeta = if (itemMissing) bgMetaMap[itemUid] else null
           if (itemMissing && bgMeta == null) continue
           val rawTitle = if (itemMissing) {
             bgMeta?.optString("title", "")?.takeIf { it.isNotBlank() } ?: fallbackTitle
@@ -528,7 +612,9 @@ object ReminderScheduler {
                 db.rawQuery("SELECT name FROM lists WHERE uid = ? LIMIT 1", arrayOf(luid)).use { lc ->
                   if (lc.moveToFirst()) listName = lc.getString(0)
                 }
-              } catch (_: Throwable) {}
+              } catch (e: Throwable) {
+                logDiag(context, "warn", "bg_list_lookup_failed", e.message ?: "error")
+              }
             }
           }
           val timeFmt = timeFormatter.format(Instant.ofEpochMilli(trigMs))

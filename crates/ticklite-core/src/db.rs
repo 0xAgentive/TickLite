@@ -5572,41 +5572,62 @@ impl Database {
         let mut processed = 0usize;
         let stale_cutoff = Utc::now() - Duration::days(7);
         for (row_id, action, item_uid, created_at) in pending {
-            if (action == "complete" || action == "cancel") && !item_uid.trim().is_empty() {
-                let status_opt: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT status FROM items WHERE uid = ?1",
-                        [&item_uid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if let Some(cur_status) = status_opt {
-                    if action == "complete" {
-                        // Delegate to toggle_complete when open so repeat_rrule rolls over and rebuilds reminders.
-                        if cur_status == "open" {
-                            let _ = self.toggle_complete(&item_uid)?;
-                            processed += 1;
+            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let step_res: Result<bool> = (|| {
+                if (action == "complete" || action == "cancel") && !item_uid.trim().is_empty() {
+                    let status_opt: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT status FROM items WHERE uid = ?1",
+                            [&item_uid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    if let Some(cur_status) = status_opt {
+                        // Atomically claim row inside BEGIN IMMEDIATE so concurrent drains cannot double-roll.
+                        let claimed = self
+                            .conn
+                            .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                        if claimed == 0 {
+                            return Ok(false);
                         }
+                        if cur_status == "open" {
+                            if action == "complete" {
+                                let _ = self.toggle_complete(&item_uid)?;
+                            } else {
+                                let _ = self.set_item_status(&item_uid, "cancelled")?;
+                            }
+                            return Ok(true);
+                        }
+                        Ok(false)
                     } else {
-                        let _ = self.set_item_status(&item_uid, "cancelled")?;
-                        processed += 1;
+                        // Item not yet pulled by Rust sync; keep fresh actions queued, treat unparseable timestamps as stale.
+                        let is_stale = chrono::DateTime::parse_from_rfc3339(&created_at)
+                            .map(|dt| dt.with_timezone(&Utc) < stale_cutoff)
+                            .unwrap_or(true);
+                        if is_stale {
+                            self.conn
+                                .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                        }
+                        Ok(false)
                     }
+                } else {
                     self.conn
                         .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
-                } else {
-                    // Item not yet pulled by Rust sync; keep fresh actions queued until post-sync drain.
-                    let is_stale = chrono::DateTime::parse_from_rfc3339(&created_at)
-                        .map(|dt| dt.with_timezone(&Utc) < stale_cutoff)
-                        .unwrap_or(false);
-                    if is_stale {
-                        self.conn
-                            .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                    Ok(false)
+                }
+            })();
+            match step_res {
+                Ok(did_process) => {
+                    self.conn.execute_batch("COMMIT;")?;
+                    if did_process {
+                        processed += 1;
                     }
                 }
-            } else {
-                self.conn
-                    .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
             }
         }
         Ok(processed)
@@ -11096,18 +11117,39 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap();
         assert_eq!(payload["status"], "completed");
 
-        // Test cancel action + mobile prefs backward-compatible deserialization
+        // Test cancel action on an open item + mobile prefs backward-compatible deserialization
+        let item2 = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("nat_2".into()),
+                kind: Some("task".into()),
+                title: "Native cancel test".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
         db.conn
             .execute(
                 "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('cancel', ?1, '', '2026-12-20T07:00:00Z')",
-                [&item.uid],
+                [&item2.uid],
             )
             .unwrap();
         let drained2 = db.drain_native_pending_actions().unwrap();
         assert_eq!(drained2, 1);
         let status2: String = db
             .conn
-            .query_row("SELECT status FROM items WHERE uid = ?1", [&item.uid], |r| r.get(0))
+            .query_row("SELECT status FROM items WHERE uid = ?1", [&item2.uid], |r| r.get(0))
             .unwrap();
         assert_eq!(status2, "cancelled");
 
@@ -12228,6 +12270,48 @@ mod tests {
         assert_eq!(leftover, 0);
         let ops = db.pending_ops(20).unwrap();
         assert!(ops.iter().any(|(_, op)| op.entity_uid == "future-pc-159"));
+
+        // Corrupt created_at on missing item is cleaned as stale; deferred cancel on completed item is a no-op.
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', 'corrupt-ts-159', NULL, 'not-a-date')",
+            [],
+        ).unwrap();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("done-159".into()),
+            kind: Some("task".into()),
+            title: "Already done".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        }).unwrap();
+        db.toggle_complete("done-159").unwrap();
+        db.mark_ops_synced(i64::MAX).unwrap();
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('cancel', 'done-159', NULL, ?1)",
+            [&now_s],
+        ).unwrap();
+        let processed3 = db.drain_native_pending_actions().unwrap();
+        assert_eq!(processed3, 0);
+        assert_eq!(db.get_item_detail("done-159").unwrap().unwrap().status, "completed");
+        let leftover2: i64 = db.conn.query_row("SELECT COUNT(*) FROM native_pending_actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(leftover2, 0);
+        assert!(db.pending_ops(10).unwrap().is_empty());
+
+        // Re-running drain on an empty queue never double-rolls the recurring task.
+        let processed4 = db.drain_native_pending_actions().unwrap();
+        assert_eq!(processed4, 0);
+        assert_eq!(db.get_item_detail("future-pc-159").unwrap().unwrap().due_at, item.due_at);
     }
 
     #[test]

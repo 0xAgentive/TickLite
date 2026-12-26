@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
-let appVersion = "0.7.0";
+let appVersion = "0.7.1";
 try {
   const conf = JSON.parse(
     readFileSync(resolve(__dirname, "../src-tauri/tauri.conf.json"), "utf8"),

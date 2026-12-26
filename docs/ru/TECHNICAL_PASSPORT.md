@@ -2,8 +2,8 @@
 
 # TickLite — Полный технический паспорт системы
 
-> **Статус документа:** актуально по состоянию кода на релиз `v0.7.0` (2026-12-26).  
-> **Версия workspace / Tauri:** `0.7.0` (`app.ticklite.client`).  
+> **Статус документа:** актуально по состоянию кода на релиз `v0.7.1` (2026-12-26).  
+> **Версия workspace / Tauri:** `0.7.1` (`app.ticklite.client`).  
 > **См. также:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---

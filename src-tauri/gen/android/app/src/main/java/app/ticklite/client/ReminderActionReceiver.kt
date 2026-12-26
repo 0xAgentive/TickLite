@@ -115,6 +115,14 @@ class ReminderActionReceiver : BroadcastReceiver() {
           }
         }
 
+        if (action == ReminderScheduler.ACTION_COMPLETE_TASK || action == ReminderScheduler.ACTION_WONT_DO) {
+          if (itemUid.isNotBlank()) {
+            appCtx.getSharedPreferences(ReminderScheduler.BG_META_PREFS, Context.MODE_PRIVATE)
+              .edit()
+              .remove(itemUid)
+              .commit()
+          }
+        }
         ReminderScheduler.scheduleNextAlarm(appCtx)
         TodayWidgetProvider.refreshAllSync(appCtx)
       } finally {
