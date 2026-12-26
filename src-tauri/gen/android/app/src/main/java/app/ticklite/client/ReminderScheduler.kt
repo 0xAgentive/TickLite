@@ -32,6 +32,7 @@ import java.util.Locale
 object ReminderScheduler {
   const val CHANNEL_ID = "ticklite_reminders"
   const val PREFS_NAME = "ticklite_reminders_fired"
+  const val BG_META_PREFS = "ticklite_bg_reminder_meta"
   const val KEY_FIRED = "fired_ids"
 
   const val ACTION_ALARM_FIRE = "app.ticklite.client.ACTION_REMINDER_ALARM"
@@ -76,6 +77,18 @@ object ReminderScheduler {
   )
 
   fun resolveDbFile(context: Context): File = NativeDbExecutor.resolveDbFile(context)
+
+  fun readBgMeta(context: Context, itemUid: String): JSONObject? {
+    if (itemUid.isBlank()) return null
+    val raw = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
+      .getString(itemUid, null)
+      ?: return null
+    return try {
+      JSONObject(raw)
+    } catch (_: Throwable) {
+      null
+    }
+  }
 
   private fun parseLanguage(prefs: JSONObject?): String {
     val raw = prefs?.optString("language", "ru")?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -317,16 +330,17 @@ object ReminderScheduler {
       saveFiredMap(prefs, firedMap)
     }
 
+    val bgPrefs = context.getSharedPreferences(BG_META_PREFS, Context.MODE_PRIVATE)
     val nextTriggerMs: Long? = NativeDbExecutor.withReadOnlyDb(context) { db ->
       var candidate: Long? = null
       db.rawQuery(
         """
-        SELECT rq.id, rq.item_uid, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z')
+        SELECT rq.id, rq.item_uid, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z'), i.uid
         FROM reminder_queue rq
-        JOIN items i ON i.uid = rq.item_uid
+        LEFT JOIN items i ON i.uid = rq.item_uid
         LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
         WHERE rq.status = 'pending'
-          AND i.status = 'open'
+          AND COALESCE(i.status, 'open') = 'open'
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') > ?
         ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') ASC
@@ -336,6 +350,8 @@ object ReminderScheduler {
       ).use { c ->
         while (c.moveToNext()) {
           val remId = c.getLong(0)
+          val itemUid = c.getString(1) ?: ""
+          if (c.isNull(3) && !bgPrefs.contains(itemUid)) continue
           val trigMs = parseIsoMillis(c.getString(2)) ?: continue
           if (trigMs <= nowMs) continue
           val key = "$remId:$trigMs"
@@ -472,12 +488,13 @@ object ReminderScheduler {
         """
         SELECT rq.id, rq.item_uid, i.title, REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z'),
                COALESCE(NULLIF(TRIM(i.content), ''), NULLIF(TRIM(i.desc_text), '')),
-               COALESCE(i.list_name, (SELECT l2.name FROM lists l2 WHERE l2.uid = i.list_uid))
+               COALESCE(i.list_name, (SELECT l2.name FROM lists l2 WHERE l2.uid = i.list_uid)),
+               i.uid
         FROM reminder_queue rq
-        JOIN items i ON i.uid = rq.item_uid
+        LEFT JOIN items i ON i.uid = rq.item_uid
         LEFT JOIN checklist_items ci ON ci.item_uid = rq.item_uid AND ci.id = rq.checklist_id
         WHERE rq.status = 'pending'
-          AND i.status = 'open'
+          AND COALESCE(i.status, 'open') = 'open'
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') <= ?
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') >= ?
@@ -490,13 +507,30 @@ object ReminderScheduler {
         while (c.moveToNext()) {
           val remId = c.getLong(0)
           val itemUid = c.getString(1) ?: ""
-          val rawTitle = c.getString(2)?.takeIf { it.isNotBlank() } ?: fallbackTitle
+          val itemMissing = c.isNull(6)
+          val bgMeta = if (itemMissing) readBgMeta(context, itemUid) else null
+          if (itemMissing && bgMeta == null) continue
+          val rawTitle = if (itemMissing) {
+            bgMeta?.optString("title", "")?.takeIf { it.isNotBlank() } ?: fallbackTitle
+          } else {
+            c.getString(2)?.takeIf { it.isNotBlank() } ?: fallbackTitle
+          }
           val trigMs = parseIsoMillis(c.getString(3)) ?: continue
           if (trigMs > nowMs || (nowMs - trigMs) > DUE_LOOKBACK_MS) continue
           val key = "$remId:$trigMs"
           if (firedMap.has(key)) continue
-          val desc = c.getString(4)
-          val listName = c.getString(5)
+          val desc = if (itemMissing) null else c.getString(4)
+          var listName = if (itemMissing) null else c.getString(5)
+          if (itemMissing && listName.isNullOrBlank()) {
+            val luid = bgMeta?.optString("list_uid", "")?.trim().orEmpty()
+            if (luid.isNotEmpty()) {
+              try {
+                db.rawQuery("SELECT name FROM lists WHERE uid = ? LIMIT 1", arrayOf(luid)).use { lc ->
+                  if (lc.moveToFirst()) listName = lc.getString(0)
+                }
+              } catch (_: Throwable) {}
+            }
+          }
           val timeFmt = timeFormatter.format(Instant.ofEpochMilli(trigMs))
           val (title, summary, bigText) = if (hideDetails) {
             Triple(maskedTitle, "$maskedBody · $timeFmt", "$maskedBody · $timeFmt")

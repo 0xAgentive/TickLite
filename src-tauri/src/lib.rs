@@ -3523,6 +3523,17 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
             diag::log_err("cmd.trigger_sync_now", &e);
             e.to_string()
         })?;
+    if report.applied_ops > 0 {
+        match sync_db.drain_native_pending_actions() {
+            Ok(n) if n > 0 => {
+                let _ = run_sync_cycle(&mut sync_db, &endpoint, &token).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                diag::log_err("cmd.trigger_sync_now.drain_native_post", &e);
+            }
+        }
+    }
 
     // Best-effort incremental upload of unsynced local attachment blobs and stats reports
     let mut synced_shas: std::collections::HashSet<String> =

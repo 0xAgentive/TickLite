@@ -5570,7 +5570,8 @@ impl Database {
             return Ok(0);
         }
         let mut processed = 0usize;
-        for (row_id, action, item_uid, _created_at) in pending {
+        let stale_cutoff = Utc::now() - Duration::days(7);
+        for (row_id, action, item_uid, created_at) in pending {
             if (action == "complete" || action == "cancel") && !item_uid.trim().is_empty() {
                 let status_opt: Option<String> = self
                     .conn
@@ -5591,9 +5592,18 @@ impl Database {
                         let _ = self.set_item_status(&item_uid, "cancelled")?;
                         processed += 1;
                     }
+                    self.conn
+                        .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                } else {
+                    // Item not yet pulled by Rust sync; keep fresh actions queued until post-sync drain.
+                    let is_stale = chrono::DateTime::parse_from_rfc3339(&created_at)
+                        .map(|dt| dt.with_timezone(&Utc) < stale_cutoff)
+                        .unwrap_or(false);
+                    if is_stale {
+                        self.conn
+                            .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
+                    }
                 }
-                self.conn
-                    .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
             } else {
                 self.conn
                     .execute("DELETE FROM native_pending_actions WHERE id = ?1", [row_id])?;
@@ -12150,6 +12160,74 @@ mod tests {
         assert!(ops.iter().any(|(_, op)| op.entity_uid == "can-159"));
         let leftover: i64 = db.conn.query_row("SELECT COUNT(*) FROM native_pending_actions", [], |r| r.get(0)).unwrap();
         assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn bl159_drain_native_pending_actions_defers_until_item_synced() {
+        let mut db = Database::open_in_memory("bl159-defer").unwrap();
+        db.ensure_default_inbox().unwrap();
+        db.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS native_pending_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                item_uid TEXT NOT NULL,
+                payload TEXT,
+                created_at TEXT NOT NULL
+            );",
+        ).unwrap();
+        let now_s = Utc::now().to_rfc3339();
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', 'future-pc-159', NULL, ?1)",
+            [&now_s],
+        ).unwrap();
+        let old_s = (Utc::now() - Duration::days(10)).to_rfc3339();
+        db.conn.execute(
+            "INSERT INTO native_pending_actions(action, item_uid, payload, created_at) VALUES ('complete', 'stale-missing-159', NULL, ?1)",
+            [&old_s],
+        ).unwrap();
+
+        // First drain before sync arrives: fresh action stays queued, >7d stale orphan is cleaned.
+        let processed1 = db.drain_native_pending_actions().unwrap();
+        assert_eq!(processed1, 0);
+        let remaining: Vec<String> = {
+            let mut stmt = db.conn.prepare("SELECT item_uid FROM native_pending_actions ORDER BY id ASC").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(remaining, vec!["future-pc-159".to_string()]);
+
+        // Now sync delivers the recurring item.
+        let due = (Utc::now() + Duration::days(1)).to_rfc3339();
+        db.upsert_item(UpsertItemInput {
+            uid: Some("future-pc-159".into()),
+            kind: Some("task".into()),
+            title: "PC created recurring".into(),
+            desc: None,
+            content: None,
+            list_uid: "inbox".into(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("low".into()),
+            pinned: Some(false),
+            tags: vec![],
+            start_at: None,
+            due_at: Some(due.clone()),
+            all_day: Some(false),
+            timezone: Some("UTC".into()),
+            repeat_rrule: Some("RRULE:FREQ=DAILY".into()),
+            reminders: Some(vec!["PT0M".into()]),
+        }).unwrap();
+        db.mark_ops_synced(i64::MAX).unwrap();
+
+        // Post-sync drain processes it, rolls due_at forward, writes op_log, and clears queue.
+        let processed2 = db.drain_native_pending_actions().unwrap();
+        assert_eq!(processed2, 1);
+        let item = db.get_item_detail("future-pc-159").unwrap().unwrap();
+        assert_eq!(item.status, "open");
+        assert_ne!(item.due_at.as_deref(), Some(due.as_str()));
+        let leftover: i64 = db.conn.query_row("SELECT COUNT(*) FROM native_pending_actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(leftover, 0);
+        let ops = db.pending_ops(20).unwrap();
+        assert!(ops.iter().any(|(_, op)| op.entity_uid == "future-pc-159"));
     }
 
     #[test]

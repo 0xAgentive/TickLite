@@ -73,6 +73,7 @@ class BackgroundReminderWorker(
 
     data class PulledReminderUpdate(
       val uid: String,
+      val hasTitle: Boolean,
       val title: String,
       val listUid: String,
       val anchor: String?,
@@ -119,15 +120,16 @@ class BackgroundReminderWorker(
 
           val opKind = op.optString("op_kind", "upsert")
           if (opKind == "delete") {
-            updates.add(PulledReminderUpdate(uid, "TickLite", "inbox", null, false, emptyList()))
+            updates.add(PulledReminderUpdate(uid, false, "TickLite", "inbox", null, false, emptyList()))
             continue
           }
           val status = if (hasStatus) payload.optString("status", "open") else "open"
-          val title = payload.optString("title", "").trim().ifEmpty { "TickLite" }
+          val hasTitle = payload.has("title") && !payload.isNull("title") && payload.optString("title", "").isNotBlank()
+          val title = if (hasTitle) payload.optString("title", "").trim() else "TickLite"
           val listUid = payload.optString("list_uid", "inbox").trim().ifEmpty { "inbox" }
           val allDay = payload.optBoolean("all_day", false)
           if (hasStatus && status != "open") {
-            updates.add(PulledReminderUpdate(uid, title, listUid, null, allDay, emptyList()))
+            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, null, allDay, emptyList()))
             continue
           }
           // Explicit due_at: null clears reminders when start_at is absent or null
@@ -135,7 +137,7 @@ class BackgroundReminderWorker(
           val startVal = if (hasStart) payload.optString("start_at", "").takeIf { !payload.isNull("start_at") && it.isNotBlank() && it != "null" } else null
           val dueVal = if (hasDue) payload.optString("due_at", "").takeIf { !payload.isNull("due_at") && it.isNotBlank() && it != "null" } else null
           if (dueNull && startVal == null) {
-            updates.add(PulledReminderUpdate(uid, title, listUid, null, allDay, emptyList()))
+            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, null, allDay, emptyList()))
             continue
           }
 
@@ -143,7 +145,7 @@ class BackgroundReminderWorker(
           var effAllDay = allDay
           var remArr = if (hasRem) payload.optJSONArray("reminders") else null
           if (hasRem && (payload.isNull("reminders") || (remArr != null && remArr.length() == 0))) {
-            updates.add(PulledReminderUpdate(uid, title, listUid, anchor, effAllDay, emptyList()))
+            updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, anchor, effAllDay, emptyList()))
             continue
           }
           // For partial Patch ops missing reminders/anchor, look up existing local item values.
@@ -178,7 +180,7 @@ class BackgroundReminderWorker(
               computeTriggerUtcZ(tr, resolvedAnchor, effAllDay, cutoffMs)?.let { trigs.add(it) }
             }
           }
-          updates.add(PulledReminderUpdate(uid, title, listUid, resolvedAnchor, effAllDay, trigs))
+          updates.add(PulledReminderUpdate(uid, hasTitle, title, listUid, resolvedAnchor, effAllDay, trigs))
         }
       } catch (e: Throwable) {
         ReminderScheduler.logDiag(context, "warn", "bg_pull_err", e.message ?: "error")
@@ -188,15 +190,10 @@ class BackgroundReminderWorker(
       }
 
       if (updates.isNotEmpty() || nextCursor > prevCursor) {
-        NativeDbExecutor.withReadWriteTx(context) { rw ->
+        // NEVER write to `items` here: Android's system SQLite lacks FTS5 and triggers `items_fts_ai`.
+        // Metadata for not-yet-synced PC items lives in SharedPreferences(BG_META_PREFS).
+        val committed = NativeDbExecutor.withReadWriteTx(context) { rw ->
           for (u in updates) {
-            if (u.triggers.isNotEmpty()) {
-              // Ensure brand-new PC-created tasks exist locally so ReminderScheduler's JOIN items succeeds.
-              rw.execSQL(
-                "INSERT OR IGNORE INTO items(uid, kind, status, title, list_uid, due_at, all_day, updated_at) VALUES (?, 'task', 'open', ?, ?, ?, ?, ?)",
-                arrayOf<Any?>(u.uid, u.title, u.listUid, u.anchor, if (u.allDay) 1 else 0, nowIso)
-              )
-            }
             // BL-161 parity: preserve active snoozed_until and never re-queue fired or past-dismissed slots.
             val activeSnoozes = mutableMapOf<String, String>()
             rw.rawQuery(
@@ -232,7 +229,36 @@ class BackgroundReminderWorker(
               arrayOf<Any>(nextCursor.toString())
             )
           }
+          true
+        } == true
+        if (!committed) {
+          ReminderScheduler.logDiag(context, "warn", "bg_pull_tx_failed", "cursor stayed at $prevCursor")
+          break
         }
+        val bgPrefs = context.getSharedPreferences(ReminderScheduler.BG_META_PREFS, Context.MODE_PRIVATE)
+        val editor = bgPrefs.edit()
+        for (u in updates) {
+          if (u.triggers.isNotEmpty()) {
+            val prevMeta = bgPrefs.getString(u.uid, null)?.let {
+              try { JSONObject(it) } catch (_: Throwable) { null }
+            }
+            val effectiveTitle = when {
+              u.hasTitle -> u.title
+              prevMeta != null && prevMeta.optString("title", "").isNotBlank() -> prevMeta.optString("title")
+              else -> u.title
+            }
+            val meta = JSONObject().apply {
+              put("title", effectiveTitle)
+              put("list_uid", u.listUid)
+              if (u.anchor != null) put("due_at", u.anchor)
+              put("all_day", u.allDay)
+            }
+            editor.putString(u.uid, meta.toString())
+          } else {
+            editor.remove(u.uid)
+          }
+        }
+        editor.apply()
         totalUpdated += updates.size
         if (nextCursor > prevCursor) {
           cursor = nextCursor
