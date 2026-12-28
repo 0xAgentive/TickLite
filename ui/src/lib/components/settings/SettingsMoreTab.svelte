@@ -3,6 +3,7 @@
     api,
     defaultAppPrefs,
     type AppPrefsDto,
+    type JediMigrationHintDto,
     type MobileShortcutId,
     type MobileSwipeActionId,
   } from "../../api";
@@ -51,6 +52,53 @@
   let quickBallRunning = $state<boolean | null>(null);
   let canDrawOverlays = $state<boolean | null>(null);
   let quickBallOpacityDraft = $state<number>(store.appPrefs.mobile_quick_ball_opacity ?? 85);
+  let jediMigrationHint = $state<JediMigrationHintDto | null>(null);
+  let jediBusy = $state(false);
+
+  $effect(() => {
+    if (store.appPrefs.jedi_migration_prompt_dismissed) {
+      jediMigrationHint = null;
+      return;
+    }
+    void api.detectJediMigrationHint().then((hint) => {
+      jediMigrationHint = hint.has_suggestions ? hint : null;
+    }).catch((err) => {
+      console.warn("[jedi] detectJediMigrationHint failed:", err);
+    });
+  });
+
+  async function installJediTemplatesNow() {
+    jediBusy = true;
+    try {
+      const lang = store.appPrefs.language === "en" ? "en" : "ru";
+      const n = await api.installJediTemplates(lang);
+      await store.refreshTemplates();
+      store.showToast(t("jediTemplatesInstalled").replace("{n}", String(n)));
+    } catch (err) {
+      store.showToast(String(err));
+    } finally {
+      jediBusy = false;
+    }
+  }
+
+  async function applyJediMigrationNow() {
+    jediBusy = true;
+    try {
+      const res = await api.applyJediMigrationHint(true, true);
+      await store.saveAppPrefs({ jedi_migration_prompt_dismissed: true });
+      jediMigrationHint = null;
+      await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+      store.showToast(
+        isEn()
+          ? `Updated ${res.updated_lists} list(s), ${res.updated_items} task(s)`
+          : `Обновлено списков: ${res.updated_lists}, задач: ${res.updated_items}`,
+      );
+    } catch (err) {
+      store.showToast(String(err));
+    } finally {
+      jediBusy = false;
+    }
+  }
 
   $effect(() => {
     quickBallOpacityDraft = store.appPrefs.mobile_quick_ball_opacity ?? 85;
@@ -415,6 +463,119 @@
           {#if active}<Icon name="check" size={14} color="var(--accent-text)" />{/if}
         </button>
       {/each}
+    </div>
+  </div>
+{/if}
+
+<div class="st-subhead" data-setting-id="jedi_edition" class:setting-pulse={highlightedSettingId === "jedi_edition"}>{t("jediEdition")}</div>
+<div class="st-group">
+  <div class="st-row">
+    <div>
+      <div class="st-row-lbl">{t("jediEdition")}</div>
+      <div class="st-note">
+        {isEn()
+          ? "Calm Monkey View, Top-3 anchor, Experiment Diary, and noise-free stats."
+          : "Спокойный Monkey View, якорь Топ-3, Дневник экспериментов и статистика без шума."}
+      </div>
+    </div>
+    <select
+      class="st-select"
+      value={store.appPrefs.jedi_mode ?? "off"}
+      onchange={(e) => {
+        const mode = (e.currentTarget as HTMLSelectElement).value as "off" | "calm_start" | "full" | "custom";
+        void store.applyJediPreset(mode);
+      }}
+    >
+      <option value="off">{t("jediModeOff")}</option>
+      <option value="calm_start">{t("jediModeCalm")}</option>
+      <option value="full">{t("jediModeFull")}</option>
+      <option value="custom">{t("jediModeCustom")}</option>
+    </select>
+  </div>
+
+  {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Must Today limit" : "Лимит «Надо сегодня»"}</span>
+      <input
+        class="st-num"
+        type="number"
+        min="1"
+        max="10"
+        value={store.appPrefs.jedi_must_today_limit ?? 3}
+        onchange={(e) => void store.saveAppPrefs({ jedi_must_today_limit: Math.max(1, Math.min(10, Number((e.currentTarget as HTMLInputElement).value) || 3)) })}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Hide project parents in Today" : "Скрывать родителя-проект в «Сегодня»"}</span>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={store.appPrefs.jedi_hide_parents_in_monkey_view !== false}
+        onchange={(e) => void store.saveAppPrefs({ jedi_hide_parents_in_monkey_view: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Zero-Badge sidebar counts" : "Скрывать лишние счётчики в сайдбаре"}</span>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={store.appPrefs.jedi_hide_sidebar_counts !== false}
+        onchange={(e) => void store.saveAppPrefs({ jedi_hide_sidebar_counts: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{t("jediVacationMode")}</span>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={Boolean(store.appPrefs.jedi_vacation_mode)}
+        onchange={async (e) => {
+          await store.saveAppPrefs({ jedi_vacation_mode: (e.currentTarget as HTMLInputElement).checked });
+          await store.refreshJediState();
+          await store.refreshAfterMutation(store.selectedUid, false, true);
+        }}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Hide achievement score in Statistics" : "Скрывать «Очки достижений» в Статистике"}</span>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={store.appPrefs.jedi_hide_achievement_score !== false}
+        onchange={(e) => void store.saveAppPrefs({ jedi_hide_achievement_score: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{t("jediInstallTemplates")}</span>
+      <button type="button" class="btn sm" disabled={jediBusy} onclick={() => void installJediTemplatesNow()}>
+        {t("create")}
+      </button>
+    </div>
+  {/if}
+</div>
+
+{#if jediMigrationHint && (store.appPrefs.jedi_mode ?? "off") !== "off" && !store.appPrefs.jedi_migration_prompt_dismissed}
+  <div class="st-card" style="margin-top:8px;border-color:var(--accent-border);">
+    <div class="card-title">{t("jediMigrationTitle")}</div>
+    <div class="st-note">
+      {#if jediMigrationHint.incubator_list_uids.length > 0 || jediMigrationHint.waiting_list_uids.length > 0 || jediMigrationHint.people_list_uids.length > 0 || jediMigrationHint.green_tag_count > 0}
+        {isEn()
+          ? `Lists: ${jediMigrationHint.incubator_list_uids.length + jediMigrationHint.waiting_list_uids.length + jediMigrationHint.people_list_uids.length} · #green tasks: ${jediMigrationHint.green_tag_count}`
+          : `Списков: ${jediMigrationHint.incubator_list_uids.length + jediMigrationHint.waiting_list_uids.length + jediMigrationHint.people_list_uids.length} · задач с #зеленые: ${jediMigrationHint.green_tag_count}`}
+      {/if}
+    </div>
+    <div class="btn-row end">
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => {
+          jediMigrationHint = null;
+          void store.saveAppPrefs({ jedi_migration_prompt_dismissed: true });
+        }}
+      >{t("jediMigrationDismiss")}</button>
+      <button type="button" class="btn sm primary" disabled={jediBusy} onclick={() => void applyJediMigrationNow()}>
+        {t("jediMigrationApply")}
+      </button>
     </div>
   </div>
 {/if}

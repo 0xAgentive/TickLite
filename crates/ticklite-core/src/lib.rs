@@ -3,6 +3,7 @@ pub mod db;
 pub mod focus;
 #[cfg(feature = "sync-http")]
 pub mod integrations;
+pub mod jedi;
 pub mod mcp;
 pub mod models;
 pub mod recurrence;

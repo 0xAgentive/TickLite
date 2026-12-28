@@ -50,6 +50,7 @@ pub fn build_changeset_json_schema() -> Value {
                 "update_habit",
                 "checkin_habit",
                 "update_focus_config",
+                "update_list_meta",
                 "create_filter",
                 "create_template"
             ]
@@ -59,13 +60,14 @@ pub fn build_changeset_json_schema() -> Value {
         "uid", "habit_uid", "title", "name", "content", "desc", "description", "note",
         "list_uid", "list_name", "section_uid", "section_name", "parent_uid",
         "start_at", "due_at", "repeat_rrule", "color", "unit", "goal_unit",
-        "day_key", "status", "date_scope",
+        "day_key", "status", "date_scope", "reason", "jedi_box", "list_role", "smart_list_visibility",
     ] {
         op_props.insert(str_key.into(), json!({ "type": ["string", "null"] }));
     }
     for bool_key in [
         "pinned", "clear_due", "all_day", "clear_repeat", "archived",
         "auto_start_break", "auto_start_pomo", "pink_noise_enabled",
+        "is_green", "is_project", "mark_rephrased", "is_work_scope",
     ] {
         op_props.insert(bool_key.into(), json!({ "type": ["boolean", "null"] }));
     }
@@ -74,7 +76,7 @@ pub fn build_changeset_json_schema() -> Value {
     }
     for int_key in [
         "target_days", "pomo_minutes", "short_break_minutes",
-        "long_break_minutes", "long_break_interval", "daily_goal",
+        "long_break_minutes", "long_break_interval", "daily_goal", "defer_until",
     ] {
         op_props.insert(int_key.into(), json!({ "type": ["integer", "null"] }));
     }
@@ -164,6 +166,12 @@ pub fn build_context_payload(
     };
 
     let limit = max_items.clamp(1, 50);
+    let jedi_mode = db
+        .get_app_prefs()
+        .map(|p| p.jedi_mode)
+        .unwrap_or_else(|_| "off".into());
+    let jedi_active = jedi_mode != "off";
+    let now_ms = Utc::now().timestamp_millis();
     let mut task_entries: Vec<Value> = Vec::new();
     let mut list_sections: Option<Vec<Value>> = None;
 
@@ -222,6 +230,31 @@ pub fn build_context_payload(
         }
         if is_prot {
             obj.insert("ai_protected".into(), json!(true));
+        }
+        if jedi_active {
+            if let Some(jb) = &detail.jedi_box {
+                obj.insert("jedi_box".into(), json!(jb));
+            }
+            if detail.is_green {
+                obj.insert("is_green".into(), json!(true));
+            }
+            if detail.is_project || detail.subtasks.iter().any(|s| s.status == "open" && s.kind != "note") {
+                obj.insert("is_project".into(), json!(true));
+            }
+            let age_d = crate::jedi::age_days_from_created(detail.created_at.as_deref(), None);
+            obj.insert("age_days".into(), json!(age_d));
+            let banner_blind = matches!(
+                detail.jedi_box.as_deref(),
+                Some("must_today")
+            ) || (detail.jedi_box.is_none() && (scope == "today" || scope == "overdue"));
+            let is_blind = banner_blind
+                && detail
+                    .last_rephrased_at
+                    .map(|ts| now_ms.saturating_sub(ts) >= 24 * 3600 * 1000)
+                    .unwrap_or(true);
+            if is_blind {
+                obj.insert("is_banner_blind".into(), json!(true));
+            }
         }
         let body = detail
             .content
@@ -286,6 +319,7 @@ pub fn build_context_payload(
                 "today" => SmartView::Today,
                 "tomorrow" => SmartView::Tomorrow,
                 "next7_days" => SmartView::Next7Days,
+                "projects" => SmartView::Projects,
                 "notes" => SmartView::Notes,
                 "list" => {
                     let uid = scope_id
@@ -348,6 +382,28 @@ pub fn build_context_payload(
             if prot {
                 obj.insert("prot".into(), json!(true));
             }
+            if jedi_active {
+                if let Some(jb) = &it.jedi_box {
+                    obj.insert("jedi_box".into(), json!(jb));
+                }
+                if it.is_green {
+                    obj.insert("is_green".into(), json!(true));
+                }
+                if it.is_project || it.subtask_active > 0 {
+                    obj.insert("is_project".into(), json!(true));
+                }
+                let age_d = crate::jedi::age_days_from_created(it.created_at.as_deref(), None);
+                obj.insert("age_days".into(), json!(age_d));
+                let is_blind = (matches!(it.jedi_box.as_deref(), Some("must_today"))
+                    || (it.jedi_box.is_none() && (scope == "today" || scope == "overdue")))
+                    && it
+                        .last_rephrased_at
+                        .map(|ts| now_ms.saturating_sub(ts) >= 24 * 3600 * 1000)
+                        .unwrap_or(true);
+                if is_blind {
+                    obj.insert("is_banner_blind".into(), json!(true));
+                }
+            }
             task_entries.push(Value::Object(obj));
             if task_entries.len() >= limit {
                 break;
@@ -364,6 +420,47 @@ pub fn build_context_payload(
     }
     root.insert("tags".into(), json!(visible_tags));
     root.insert("items".into(), json!(task_entries));
+    if jedi_active {
+        root.insert("jedi_mode".into(), json!(jedi_mode));
+        if let Ok(jm) = crate::jedi::compute_jedi_metrics(db, None) {
+            root.insert("historical_median".into(), json!(jm.median_30d));
+            root.insert("task_days".into(), json!(jm.task_days));
+        }
+        let wishlist_opt: Option<(String, String, Option<String>)> = db
+            .conn
+            .query_row(
+                "SELECT i.uid, i.title, COALESCE(i.content, i.desc_text)
+                 FROM items i
+                 JOIN item_tags it ON it.item_uid = i.uid
+                 LEFT JOIN lists l ON l.uid = i.list_uid
+                 WHERE i.status = 'open'
+                   AND LOWER(it.tag_uid) IN ('хотелки', 'wishlist')
+                   AND (
+                       ?1 = 0
+                       OR (
+                           COALESCE(i.ai_protected, 0) = 0
+                           AND COALESCE(l.ai_protected, 0) = 0
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_tags it2
+                               JOIN tags t2 ON t2.uid = it2.tag_uid
+                               WHERE it2.item_uid = i.uid AND COALESCE(t2.ai_protected, 0) = 1
+                           )
+                       )
+                   )
+                 ORDER BY i.updated_at DESC
+                 LIMIT 1",
+                [if exclude_protected { 1 } else { 0 }],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((w_uid, w_title, w_body)) = wishlist_opt {
+            let trimmed = truncate_str(w_body.as_deref().unwrap_or("").trim(), 2000);
+            root.insert(
+                "wishlist_note".into(),
+                json!({ "uid": w_uid, "title": w_title, "content": trimmed }),
+            );
+        }
+    }
 
     match scope {
         "calendar" => {
@@ -487,6 +584,16 @@ pub fn build_agent_prompt(
     context_json: &Value,
     custom_system_prompt: Option<&str>,
 ) -> String {
+    build_agent_prompt_with_jedi(user_prompt, context_json, custom_system_prompt, "off", "all")
+}
+
+pub fn build_agent_prompt_with_jedi(
+    user_prompt: &str,
+    context_json: &Value,
+    custom_system_prompt: Option<&str>,
+    jedi_mode: &str,
+    scope: &str,
+) -> String {
     // Compact JSON saves ~35% tokens compared to pretty-printed indentation.
     let ctx_str = serde_json::to_string(context_json).unwrap_or_else(|_| "{}".into());
     let custom_block = custom_system_prompt
@@ -494,16 +601,22 @@ pub fn build_agent_prompt(
         .filter(|s| !s.is_empty())
         .map(|s| format!("\n\nПЕРСОНАЛЬНЫЙ СТИЛЬ/СИСТЕМНЫЙ ПРОМПТ ВЛАДЕЛЬЦА (учитывай при формулировках и решениях, строго соблюдая JSON-схему и правила безопасности):\n{s}"))
         .unwrap_or_default();
+    let jedi_block = if jedi_mode != "off" {
+        let (_skill_name, skill_md) = crate::jedi::select_jedi_skill(scope, user_prompt);
+        format!("\n\n{}\n\n{}\n", crate::jedi::PROMPT_CORE_JEDI, skill_md)
+    } else {
+        String::new()
+    };
 
     format!(
-        "Ты встроенный AI-ассистент TickLite. Верни JSON {{\"summary\":...,\"reasoning\":...,\"advisory_markdown\":...,\"insights\":[...],\"follow_ups\":[...],\"ops\":[...]}} на языке пользователя.\n\
+        "Ты встроенный AI-ассистент TickLite. Верни JSON {{\"summary\":...,\"reasoning\":...,\"advisory_markdown\":...,\"insights\":[...],\"follow_ups\":[...],\"ops\":[...]}} на языке пользователя.{jedi_block}\n\
 ПРАВИЛА:\n\
-1. Delete/Trash запрещены ядром; для неактуальных задач допустим только cancel_task.\n\
+1. Delete/Trash запрещены ядром; для неактуальных задач допустим только cancel_task (можно передать reason).\n\
 2. Запрещено изменять сущности с ai_protected/prot=true.\n\
 3. Для существующих объектов передавай точные uid/habit_uid/list_uid из контекста. При замене чек-листа (set_checklist/split_checklist, checklist_mode:\"replace\") не удаляй нужные пункты без причины, убирай явные дубли.\n\
 4. Для аналитических/рекомендательных вопросов можно вернуть ops:[] с содержательным advisory_markdown (Markdown), 2-5 insights и 2-4 follow_ups, либо совместить анализ с конкретными ops.\n\
 5. НЕ вызывай внешние инструменты, MCP-серверы, команды терминала или веб-поиск — все нужные данные уже переданы в КОНТЕКСТ ниже; сразу верни один JSON-объект.\n\
-Операции: create_task, create_subtask(parent_uid), update_task, move_task, set_priority, pin_task(pinned), set_schedule(start_at,due_at,clear_due,all_day,repeat_rrule,clear_repeat,reminders), batch_reschedule(item_uids,due_at,start_at,all_day,clear_due), add_tag, remove_tag, split_checklist, set_checklist(checklist,checklist_mode), complete_task, reopen_task, cancel_task, create_list, create_section(list_uid,section_name), create_tag, pin_tag(pinned), create_habit(title,goal,unit,repeat_rrule), update_habit(habit_uid,name,description,goal_value,goal_unit,target_days,reminder_times,section_name,repeat_rrule,archived), checkin_habit(habit_uid,day_key,value,status,note), update_focus_config(pomo_minutes,short_break_minutes,long_break_minutes,long_break_interval,daily_goal,auto_start_break,auto_start_pomo,pink_noise_enabled), create_filter(title,date_scope), create_template(title,checklist).{custom_block}\n\n\
+Операции: create_task, create_subtask(parent_uid), update_task(jedi_box,is_green,is_project,defer_until,mark_rephrased), move_task, set_priority, pin_task(pinned), set_schedule(start_at,due_at,clear_due,all_day,repeat_rrule,clear_repeat,reminders), batch_reschedule(item_uids,due_at,start_at,all_day,clear_due), add_tag, remove_tag, split_checklist, set_checklist(checklist,checklist_mode), complete_task, reopen_task, cancel_task(reason), create_list, create_section(list_uid,section_name), update_list_meta(list_uid,list_role,smart_list_visibility,is_work_scope), create_tag, pin_tag(pinned), create_habit(title,goal,unit,repeat_rrule), update_habit(habit_uid,name,description,goal_value,goal_unit,target_days,reminder_times,section_name,repeat_rrule,archived), checkin_habit(habit_uid,day_key,value,status,note), update_focus_config(pomo_minutes,short_break_minutes,long_break_minutes,long_break_interval,daily_goal,auto_start_break,auto_start_pomo,pink_noise_enabled), create_filter(title,date_scope), create_template(title,checklist).{custom_block}\n\n\
 ЗАПРОС:\n{user_prompt}\n\n\
 КОНТЕКСТ:\n{ctx_str}"
     )
@@ -608,6 +721,7 @@ fn is_supported_op(op_norm: &str) -> bool {
             | "update_habit"
             | "checkin_habit"
             | "update_focus_config"
+            | "update_list_meta"
             | "create_filter"
             | "create_template"
     )
@@ -1298,6 +1412,65 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                     "medium".to_string(),
                 )
             }
+            "update_list_meta" => {
+                let Some(target_list) = resolve_list_uid(db, op.list_uid.as_deref(), op.list_name.as_deref()) else {
+                    allowed_count = allowed_count.saturating_sub(1);
+                    blocked_count += 1;
+                    ops_diff.push(AiDiffOpDto {
+                        index: idx,
+                        op: op.op.clone(),
+                        target_uid: op.list_uid.clone(),
+                        target_title: op.list_name.clone().unwrap_or_else(|| "Список".into()),
+                        risk: "blocked".into(),
+                        allowed: false,
+                        block_reason: Some("Целевой список не найден в базе данных.".into()),
+                        before: String::new(),
+                        after: String::new(),
+                        changed_fields: Vec::new(),
+                        detail_lines: Vec::new(),
+                    });
+                    continue;
+                };
+                let (lname, cur_role, cur_vis, cur_ws): (String, String, String, bool) = db
+                    .conn
+                    .query_row(
+                        "SELECT name, COALESCE(list_role, 'standard'), COALESCE(smart_list_visibility, 'all'), COALESCE(is_work_scope, 0) FROM lists WHERE uid = ?1",
+                        [&target_list],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+                    )
+                    .unwrap_or_else(|_| (target_list.clone(), "standard".into(), "all".into(), false));
+                let mut fields = Vec::new();
+                let mut before_parts = Vec::new();
+                let mut after_parts = Vec::new();
+                if let Some(lr) = &op.list_role {
+                    if lr != &cur_role {
+                        before_parts.push(format!("Роль: {cur_role}"));
+                        after_parts.push(format!("Роль: {lr}"));
+                        fields.push("list_role".into());
+                    }
+                }
+                if let Some(sv) = &op.smart_list_visibility {
+                    if sv != &cur_vis {
+                        before_parts.push(format!("Видимость: {cur_vis}"));
+                        after_parts.push(format!("Видимость: {sv}"));
+                        fields.push("smart_list_visibility".into());
+                    }
+                }
+                if let Some(ws) = op.is_work_scope {
+                    if ws != cur_ws {
+                        before_parts.push(format!("Рабочий: {cur_ws}"));
+                        after_parts.push(format!("Рабочий: {ws}"));
+                        fields.push("is_work_scope".into());
+                    }
+                }
+                (
+                    lname,
+                    if before_parts.is_empty() { "Без изменений".into() } else { before_parts.join(" · ") },
+                    if after_parts.is_empty() { "Без изменений".into() } else { after_parts.join(" · ") },
+                    fields,
+                    "low".to_string(),
+                )
+            }
             "create_filter" => {
                 let name = op.title.clone().unwrap_or_else(|| "Умный фильтр".into());
                 (
@@ -1418,12 +1591,46 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                     }
                     fields.push("checklist".into());
                 }
+                if let Some(jb) = &op.jedi_box {
+                    if d.jedi_box.as_deref() != Some(jb.as_str()) {
+                        before_parts.push(format!("Коробочка: {}", d.jedi_box.as_deref().unwrap_or("auto")));
+                        after_parts.push(format!("Коробочка: {jb}"));
+                        fields.push("jedi_box".into());
+                    }
+                }
+                if let Some(ig) = op.is_green {
+                    if ig != d.is_green {
+                        before_parts.push(format!("Зелёная: {}", d.is_green));
+                        after_parts.push(format!("Зелёная: {ig}"));
+                        fields.push("is_green".into());
+                    }
+                }
+                if let Some(ip) = op.is_project {
+                    if ip != d.is_project {
+                        before_parts.push(format!("Проект: {}", d.is_project));
+                        after_parts.push(format!("Проект: {ip}"));
+                        fields.push("is_project".into());
+                    }
+                }
+                if let Some(du) = op.defer_until {
+                    if d.defer_until != Some(du) {
+                        before_parts.push(format!("Скрыто до: {:?}", d.defer_until));
+                        after_parts.push(format!("Скрыто до: {du}"));
+                        fields.push("defer_until".into());
+                    }
+                }
+                if op.mark_rephrased == Some(true) {
+                    fields.push("last_rephrased_at".into());
+                }
                 if matches!(op_norm.as_str(), "complete_task" | "reopen_task" | "cancel_task") {
                     let next_st = match op_norm.as_str() {
                         "complete_task" => "completed",
                         "cancel_task" => "cancelled",
                         _ => "open",
                     };
+                    if let Some(reason) = op.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                        detail_lines.push(format!("Причина: {}", reason.trim()));
+                    }
                     before_parts.push(format!("Статус: {}", d.status));
                     after_parts.push(format!("Статус: {next_st}"));
                     fields.push("status".into());
@@ -1506,11 +1713,20 @@ struct PreApplyHabitCheckinSnapshot {
     prev_row: Option<(String, f64, f64, i64, String, String)>, // uid, value, goal, status, checkin_at, op_at
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreApplyListMetaSnapshot {
+    uid: String,
+    list_role: String,
+    smart_list_visibility: String,
+    is_work_scope: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct RunRollbackSnapshot {
     items: Vec<PreApplyItemSnapshot>,
     created_list_uids: Vec<String>,
+    updated_lists: Vec<PreApplyListMetaSnapshot>,
     created_section_uids: Vec<String>,
     created_tag_uids: Vec<String>,
     toggled_tag_pins: Vec<(String, bool)>,
@@ -1644,6 +1860,26 @@ fn apply_changeset_inner(
                         })
                         .collect();
                     db.set_checklist(&created.uid, &chk_items)?;
+                }
+                if op.jedi_box.is_some()
+                    || op.is_green.is_some()
+                    || op.is_project.is_some()
+                    || op.defer_until.is_some()
+                    || op.mark_rephrased == Some(true)
+                {
+                    let jb_ovr = op.jedi_box.as_deref().map(|s| {
+                        if s.trim().is_empty() || s == "auto" { None } else { Some(s) }
+                    });
+                    let du_ovr = op.defer_until.map(Some);
+                    let _ = db.set_item_jedi_fields(
+                        &created.uid,
+                        jb_ovr,
+                        op.is_green,
+                        op.is_project,
+                        du_ovr,
+                        None,
+                        op.mark_rephrased == Some(true),
+                    )?;
                 }
                 if seen_uids.insert(created.uid.clone()) {
                     snap.items.push(PreApplyItemSnapshot {
@@ -1793,6 +2029,25 @@ fn apply_changeset_inner(
                     db.set_checklist(uid, &next_chk)?;
                 }
 
+                if op.jedi_box.is_some()
+                    || op.is_green.is_some()
+                    || op.is_project.is_some()
+                    || op.defer_until.is_some()
+                    || op.mark_rephrased == Some(true)
+                {
+                    let jb_ovr = op.jedi_box.as_deref().map(|s| if s.trim().is_empty() || s == "auto" { None } else { Some(s) });
+                    let du_ovr = op.defer_until.map(Some);
+                    let _ = db.set_item_jedi_fields(
+                        uid,
+                        jb_ovr,
+                        op.is_green,
+                        op.is_project,
+                        du_ovr,
+                        None,
+                        op.mark_rephrased == Some(true),
+                    )?;
+                }
+
                 if let Some(sid) = session_id {
                     let _ = db.set_item_ai_session(uid, Some(sid));
                 }
@@ -1816,6 +2071,16 @@ fn apply_changeset_inner(
                     _ => "open",
                 };
                 db.set_item_status(uid, target_st)?;
+                if op_norm == "cancel_task" {
+                    if let Some(reason) = op.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let _ = crate::db::Database::record_activity_conn(
+                            &db.conn,
+                            uid,
+                            "ai_cancel_reason",
+                            Some(reason),
+                        );
+                    }
+                }
                 affected_uids.push(uid.to_string());
                 applied_count += 1;
             }
@@ -1949,6 +2214,8 @@ fn apply_changeset_inner(
                         .or_else(|| op.desc.clone())
                         .or_else(|| existing.encouragement.clone()),
                     auto_journal: existing.auto_journal,
+                    jedi_kind: existing.jedi_kind.clone(),
+                    input_mode: existing.input_mode.clone(),
                 })?;
                 if let Some(arch) = op.archived {
                     let _ = db.archive_habit(&updated.uid, arch)?;
@@ -2068,6 +2335,37 @@ fn apply_changeset_inner(
                     affected_uids.push(existing.uid);
                     applied_count += 1;
                 }
+            }
+            "update_list_meta" => {
+                let target_list = resolve_list_uid(db, op.list_uid.as_deref(), op.list_name.as_deref())
+                    .ok_or_else(|| anyhow!("List disappeared before update_list_meta"))?;
+                if let Some(reason) = check_protection(db, None, None, op) {
+                    return Err(anyhow!("Защита щита AI сработала при записи списка: {reason}"));
+                }
+                if !snap.updated_lists.iter().any(|l| l.uid == target_list) {
+                    let (cur_role, cur_vis, cur_ws): (String, String, bool) = db
+                        .conn
+                        .query_row(
+                            "SELECT COALESCE(list_role, 'standard'), COALESCE(smart_list_visibility, 'all'), COALESCE(is_work_scope, 0) FROM lists WHERE uid = ?1",
+                            [&target_list],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                        )
+                        .unwrap_or_else(|_| ("standard".into(), "all".into(), false));
+                    snap.updated_lists.push(PreApplyListMetaSnapshot {
+                        uid: target_list.clone(),
+                        list_role: cur_role,
+                        smart_list_visibility: cur_vis,
+                        is_work_scope: cur_ws,
+                    });
+                }
+                db.update_list_jedi_meta(
+                    &target_list,
+                    op.list_role.as_deref(),
+                    op.smart_list_visibility.as_deref(),
+                    op.is_work_scope,
+                )?;
+                affected_uids.push(target_list);
+                applied_count += 1;
             }
             "create_filter" => {
                 let name = op.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Фильтр");
@@ -2309,9 +2607,28 @@ fn rollback_agent_run_inner(
                 db.set_item_status(&detail.uid, "open")?;
             }
             db.set_checklist(&detail.uid, &detail.checklist)?;
+            let _ = db.set_item_jedi_fields(
+                &detail.uid,
+                Some(detail.jedi_box.as_deref()),
+                Some(detail.is_green),
+                Some(detail.is_project),
+                Some(detail.defer_until),
+                Some(&detail.repeat_mode),
+                false,
+            )?;
             let _ = db.set_item_ai_session(&detail.uid, detail.ai_session_id.as_deref());
             restored_uids.push(detail.uid.clone());
         }
+    }
+
+    for lsnap in &snap.updated_lists {
+        let _ = db.update_list_jedi_meta(
+            &lsnap.uid,
+            Some(&lsnap.list_role),
+            Some(&lsnap.smart_list_visibility),
+            Some(lsnap.is_work_scope),
+        )?;
+        restored_uids.push(lsnap.uid.clone());
     }
 
     for tid in &snap.created_template_ids {

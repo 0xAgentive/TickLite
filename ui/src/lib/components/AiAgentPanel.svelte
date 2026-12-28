@@ -1062,6 +1062,164 @@
           ];
     }
 
+    if (selectedScope === "inbox" && (store.appPrefs.jedi_mode ?? "off") !== "off") {
+      return en
+        ? [
+            {
+              icon: "inbox",
+              label: "Inbox Digester (1→N)",
+              sub: "Turn vague captures into physical steps or incubator notes",
+              prompt:
+                "Digest Inbox using Jedi rules: split multi-item captures into crisp physical steps (10-15 min verbs), route non-urgent ideas to Incubator (move_task), and propose cancel_task only for obsolete noise.",
+            },
+            {
+              icon: "tag",
+              label: "Clean & tag Inbox",
+              sub: "Assign list roles, #tags, and realistic boxes",
+              prompt:
+                "Organize Inbox items by list role, tags, and jedi_box (must_today / can_week / later). Never delete items; use cancel_task with reason if obsolete.",
+            },
+          ]
+        : [
+            {
+              icon: "inbox",
+              label: "Разобрать Входящие (1→N)",
+              sub: "Физические шаги на 10–15 мин, идеи — в Инкубатор",
+              prompt:
+                "Разбери Входящие по джедайским правилам: формулируй заголовки как понятный физический шаг на 10–15 мин, необязательные идеи отправляй в Инкубатор, а явно неактуальное помечай cancel_task с reason.",
+            },
+            {
+              icon: "tag",
+              label: "Разместить по коробкам и #меткам",
+              sub: "Распределить по ролям списков и jedi_box без перегруза",
+              prompt:
+                "Разложи записи Входящих по ролям списков и коробкам (must_today / can_week / later), не удаляя ничего и не перегружая Сегодня.",
+            },
+          ];
+    }
+
+    if (selectedScope === "notes" && (store.appPrefs.jedi_mode ?? "off") !== "off") {
+      return en
+        ? [
+            {
+              icon: "note",
+              label: "Thinking Note: extract next steps",
+              sub: "Turn prose into crisp checklist or future tasks",
+              prompt:
+                "Read these notes carefully (Jedi Thinking Note): preserve every URL and path, summarize key insights in advisory_markdown, and propose concrete 10-min next steps only if actionable.",
+            },
+            {
+              icon: "tag",
+              label: "Structure & tag notes",
+              sub: "Organize headings and context #tags",
+              prompt:
+                "Improve Markdown structure of notes via update_task and assign consistent #tags without losing original facts.",
+            },
+          ]
+        : [
+            {
+              icon: "note",
+              label: "Мыслетопливная заметка → шаги",
+              sub: "Вытянуть только реальные действия, оставив текст целым",
+              prompt:
+                "Разбери заметку в джедайском стиле: сохрани все ссылки и пути, подведи суть в advisory_markdown и предложи 10-минутные первые шаги только там, где реально нужно действие.",
+            },
+            {
+              icon: "tag",
+              label: "Структурировать и разметить",
+              sub: "Заголовки и контекстные #метки без потери фактов",
+              prompt:
+                "Упорядочь структуру заметки через update_task и расставь #метки без потери исходных данных.",
+            },
+          ];
+    }
+
+    if ((selectedScope === "today" || selectedScope === "task") && (store.appPrefs.jedi_mode ?? "off") !== "off") {
+      return en
+        ? [
+            {
+              icon: "sparkles",
+              label: "Monkey & Radish rewrite (3 options)",
+              sub: "Rewrite vague wording into 10-15 min physical steps",
+              prompt:
+                "Apply Jedi Monkey & Radish rules: spot vague/trap verbs, propose 3 concrete 10-15 min physical step titles in advisory_markdown and update_task for the clearest one. Keep Today <= historical median.",
+            },
+            {
+              icon: "sun",
+              label: "Top-3 calm anchor",
+              sub: "Pick max 3 must-today tasks including 1 green task",
+              prompt:
+                "Pick at most 3 Must Today tasks (prioritizing 1 green task for the morning). Do not overload Today; suggest moving secondary items to can_week or later.",
+            },
+            {
+              icon: "ban",
+              label: "Kano pruning",
+              sub: "Propose cancel_task (with reason) for stale noise",
+              prompt:
+                "Find stale, low-value tasks and propose cancel_task with a short reason instead of deleting anything.",
+            },
+          ]
+        : [
+            {
+              icon: "sparkles",
+              label: "Редиска → 3 простых шага",
+              sub: "Переписать размытую задачу в действие на 10–15 мин",
+              prompt:
+                "Примени джедайские правила Обезьянки и Редиски: найди размытые глаголы-ловушки, предложи 3 конкретных физических действия на 10–15 минут в advisory_markdown и обновление через update_task. Не перегружай Сегодня выше медианы.",
+            },
+            {
+              icon: "sun",
+              label: "Спокойный якорь Топ-3",
+              sub: "Выбрать не более 3 задач в «Надо», включая 1 🟢 зелёную",
+              prompt:
+                "Выбери максимум 3 задачи в «Надо сегодня» (включая 1 зелёную на утро), а второстепенное предложи перенести в «На неделе» или «Позже».",
+            },
+            {
+              icon: "ban",
+              label: "Прополка по Кано (отмена шума)",
+              sub: "Предложить cancel_task с reason без удалений",
+              prompt:
+                "Выдели устаревшие или низкоценные задачи и предложи cancel_task с коротким reason (без удалений).",
+            },
+          ];
+    }
+
+    if ((selectedScope === "list" || selectedScope === "tag" || selectedScope === "projects") && (store.appPrefs.jedi_mode ?? "off") !== "off") {
+      return en
+        ? [
+            {
+              icon: "ban",
+              label: "Kano pruning (-10%)",
+              sub: "Safely forgive obsolete items via cancel_task with reason",
+              prompt:
+                "Perform gentle Kano pruning on this scope: propose cancel_task (with reason) for stale low-value items and highlight projects lacking a step this week.",
+            },
+            {
+              icon: "subtask",
+              label: "Find next step for projects",
+              sub: "Ensure every active project has 1 concrete weekly step",
+              prompt:
+                "Check projects in this scope: propose 1 small physical next step (create_subtask or update_task) for any project missing a weekly step.",
+            },
+          ]
+        : [
+            {
+              icon: "ban",
+              label: "Прополка по Кано (-10%)",
+              sub: "Мягко простить устаревшее через cancel_task с reason",
+              prompt:
+                "Проведи бережную прополку по Кано: предложи cancel_task с коротким reason для устаревшего шума и отметь проекты без шага на эту неделю.",
+            },
+            {
+              icon: "subtask",
+              label: "Найти следующий шаг проекта",
+              sub: "По 1 простому действию на эту неделю для каждого проекта",
+              prompt:
+                "Проверь проекты в этой области и предложи по 1 простому физическому шагу (create_subtask или update_task) там, где его нет на этой неделе.",
+            },
+          ];
+    }
+
     if (selectedScope === "list" || selectedScope === "tag") {
       return en
         ? [
@@ -1187,6 +1345,7 @@
     if (v.kind === "tomorrow") return "tomorrow";
     if (v.kind === "next7_days") return "next7_days";
     if (v.kind === "notes") return "notes";
+    if (v.kind === "projects") return "projects";
     if (v.kind === "list") return "list";
     if (v.kind === "tag") return "tag";
     if (v.kind === "filter" && store.customFilters.find((f) => f.id === v.id)?.date_scope === "overdue") {
@@ -1211,6 +1370,9 @@
     list.push({ value: "habits", label: en ? "Habits & Streaks" : "Привычки и серии" });
     list.push({ value: "statistics", label: en ? "Statistics & Analytics" : "Статистика и аналитика" });
     list.push({ value: "notes", label: en ? "Notes" : "Заметки" });
+    if (store.currentView.kind === "projects") {
+      list.push({ value: "projects", label: t("jediProjects") });
+    }
     if (store.currentView.kind === "list") {
       list.push({ value: "list", label: `${en ? "List" : "Список"}: ${store.viewTitle()}` });
     }

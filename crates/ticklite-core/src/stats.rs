@@ -482,9 +482,12 @@ pub fn compute_statistics_bundle(
         }
     }
 
-    // Habits aggregation
+    // Habits aggregation (Amendment #6: exclude vaccine & indicator from classic completion %)
     let habits_list = db.list_habits()?;
-    let active_habits_count = habits_list.iter().filter(|h| h.status == "active").count() as i64;
+    let active_habits_count = habits_list
+        .iter()
+        .filter(|h| h.status == "active" && crate::jedi::is_classic_habit_kind(&h.jedi_kind))
+        .count() as i64;
     let total_habit_checkins_all: i64 = db
         .conn
         .query_row("SELECT COUNT(*) FROM habit_checkins", [], |r| r.get(0))
@@ -493,6 +496,10 @@ pub fn compute_statistics_bundle(
     let from_stamp = from_date.format("%Y%m%d").to_string().parse::<i64>().unwrap_or(0);
     let to_stamp = to_date.format("%Y%m%d").to_string().parse::<i64>().unwrap_or(99999999);
     let heat_from_stamp = heat_start.format("%Y%m%d").to_string().parse::<i64>().unwrap_or(0);
+    let habit_kind_map: HashMap<String, &str> = habits_list
+        .iter()
+        .map(|h| (h.uid.clone(), h.jedi_kind.as_str()))
+        .collect();
 
     let mut habit_period_cnt: HashMap<String, i64> = HashMap::new();
     let mut habit_all_stamps: HashMap<String, Vec<i64>> = HashMap::new();
@@ -509,12 +516,13 @@ pub fn compute_statistics_bundle(
         })?;
         for r in rows {
             let (h_uid, st, val, goal) = r?;
-            if val >= goal && val > 0.0 {
+            let jkind = habit_kind_map.get(&h_uid).copied().unwrap_or("practice");
+            if crate::jedi::is_habit_day_recorded(jkind, val, goal) {
                 habit_all_stamps.entry(h_uid.clone()).or_default().push(st);
                 if st >= from_stamp && st <= to_stamp {
                     *habit_period_cnt.entry(h_uid).or_default() += 1;
                 }
-                if st >= heat_from_stamp {
+                if st >= heat_from_stamp && crate::jedi::is_classic_habit_kind(jkind) {
                     let y = (st / 10000) as i32;
                     let m = ((st / 100) % 100) as u32;
                     let d = (st % 100) as u32;
@@ -530,7 +538,8 @@ pub fn compute_statistics_bundle(
     let mut period_total_checkins = 0i64;
     for h in &habits_list {
         let p_cnt = habit_period_cnt.get(&h.uid).copied().unwrap_or(0);
-        if h.status == "active" {
+        let is_classic = crate::jedi::is_classic_habit_kind(&h.jedi_kind);
+        if h.status == "active" && is_classic {
             period_total_checkins += p_cnt;
         }
         let mut best_streak = h.current_streak;
@@ -948,8 +957,8 @@ pub fn compute_statistics_bundle(
         for h in habits_list.iter().filter(|h| h.status == "active") {
             let (val, goal) = day_habit_vals.get(&h.uid).copied().unwrap_or((0.0, h.goal));
             let eff_goal = if goal > 0.0 { goal } else { h.goal.max(1.0) };
-            let done = val >= eff_goal && val > 0.0;
-            if done {
+            let done = crate::jedi::is_habit_day_recorded(&h.jedi_kind, val, eff_goal);
+            if done && crate::jedi::is_classic_habit_kind(&h.jedi_kind) {
                 day_habits_done += 1;
             }
             day_habits.push(StatsDayHabitDto {

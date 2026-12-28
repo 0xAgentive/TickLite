@@ -42,6 +42,8 @@ export interface ListDto {
   sort_order: string | null;
   open_count: number;
   ai_protected?: boolean;
+  list_role?: "standard" | "incubator" | "waiting" | "people_agenda" | string;
+  is_work_scope?: boolean;
 }
 
 export interface ListSaveInputDto {
@@ -53,6 +55,8 @@ export interface ListSaveInputDto {
   view_mode?: "list" | "kanban" | "timeline" | null;
   folder_name?: string | null;
   smart_list_visibility: "all" | "hide";
+  list_role?: "standard" | "incubator" | "waiting" | "people_agenda" | string;
+  is_work_scope?: boolean;
 }
 
 export interface TagDto {
@@ -109,12 +113,19 @@ export interface ItemSummaryDto {
   checklist_done: number;
   subtask_total: number;
   subtask_done: number;
+  subtask_active?: number;
   attachment_count: number;
   focus_sessions: number;
   sort_order: string | null;
   created_at: string | null;
   completed_at: string | null;
   ai_protected?: boolean;
+  jedi_box?: "must_today" | "can_week" | "later" | string | null;
+  is_green?: boolean;
+  is_project?: boolean;
+  defer_until?: number | null;
+  last_rephrased_at?: number | null;
+  repeat_mode?: "calendar" | "after_completion" | string;
 }
 
 export interface ItemParentCrumbDto {
@@ -154,6 +165,12 @@ export interface ItemDetailDto {
   parent_chain?: ItemParentCrumbDto[];
   ai_protected?: boolean;
   ai_session_id?: string | null;
+  jedi_box?: "must_today" | "can_week" | "later" | string | null;
+  is_green?: boolean;
+  is_project?: boolean;
+  defer_until?: number | null;
+  last_rephrased_at?: number | null;
+  repeat_mode?: "calendar" | "after_completion" | string;
 }
 
 export interface SidebarCountsDto {
@@ -297,6 +314,8 @@ export interface HabitViewDto {
   target_days?: number | null;
   encouragement?: string | null;
   auto_journal?: boolean;
+  jedi_kind?: "practice" | "vaccine" | "indicator" | string;
+  input_mode?: "boolean" | "scale_1_10" | "number" | string;
 }
 
 export interface HabitSaveInputDto {
@@ -315,6 +334,8 @@ export interface HabitSaveInputDto {
   reminders: string[];
   encouragement?: string | null;
   auto_journal: boolean;
+  jedi_kind?: "practice" | "vaccine" | "indicator" | string;
+  input_mode?: "boolean" | "scale_1_10" | "number" | string;
 }
 
 export interface HabitJournalEntryDto {
@@ -845,7 +866,7 @@ export interface DefaultTaskPrefsDto {
   default_tag: string | null;
   default_list_uid: string | null;
   insert_position: "top" | "bottom";
-  overdue_position: "top" | "bottom";
+  overdue_position: "top" | "bottom" | "tails_collapsed";
   reminder_presets: string[];
   recent_custom_reminders?: string[];
   auto_complete_on_checklist_done?: "prompt" | "auto" | "off";
@@ -1048,6 +1069,15 @@ export interface AiProposalOpDto {
   auto_start_break?: boolean | null;
   auto_start_pomo?: boolean | null;
   pink_noise_enabled?: boolean | null;
+  reason?: string | null;
+  jedi_box?: string | null;
+  is_green?: boolean | null;
+  is_project?: boolean | null;
+  defer_until?: number | null;
+  mark_rephrased?: boolean | null;
+  list_role?: string | null;
+  smart_list_visibility?: string | null;
+  is_work_scope?: boolean | null;
   date_scope?: string | null;
 }
 
@@ -1301,6 +1331,14 @@ export interface AppPrefsDto {
   popout_toolbar_actions?: string[];
   window_dock_actions?: string[];
   show_completed_global?: boolean;
+  jedi_mode?: "off" | "calm_start" | "full" | "custom" | string;
+  jedi_must_today_limit?: number;
+  jedi_hide_parents_in_monkey_view?: boolean;
+  jedi_hide_sidebar_counts?: boolean;
+  jedi_vacation_mode?: boolean;
+  jedi_quiet_alarms?: boolean;
+  jedi_hide_achievement_score?: boolean;
+  jedi_migration_prompt_dismissed?: boolean;
 }
 
 export const DEFAULT_POPOUT_TOOLBAR_ACTIONS: string[] = [
@@ -1554,6 +1592,7 @@ export type SmartView =
   | { kind: "tomorrow" }
   | { kind: "next7_days" }
   | { kind: "all_open" }
+  | { kind: "projects" }
   | { kind: "notes" }
   | { kind: "completed" }
   | { kind: "cancelled" }
@@ -1718,6 +1757,14 @@ export function defaultAppPrefs(): AppPrefsDto {
     popout_toolbar_actions: [...DEFAULT_POPOUT_TOOLBAR_ACTIONS],
     window_dock_actions: [...DEFAULT_WINDOW_DOCK_ACTIONS],
     show_completed_global: false,
+    jedi_mode: "off",
+    jedi_must_today_limit: 3,
+    jedi_hide_parents_in_monkey_view: true,
+    jedi_hide_sidebar_counts: true,
+    jedi_vacation_mode: false,
+    jedi_quiet_alarms: true,
+    jedi_hide_achievement_score: true,
+    jedi_migration_prompt_dismissed: false,
   };
 }
 
@@ -3688,6 +3735,16 @@ export const api = {
       workingDir: workingDir ?? null,
     });
   },
+  moveItemJediBox,
+  setItemJediFlags,
+  getJediMetrics,
+  getJediReflection,
+  saveJediReflection,
+  getJediLibrary,
+  installJediTemplates,
+  detectJediMigrationHint,
+  applyJediMigrationHint,
+  createWaitingFollowupTask,
 };
 
 let previewHabitsCache: HabitViewDto[] = [
@@ -4072,3 +4129,200 @@ let previewTelegramPrefs: TelegramPrefsDto = {
   template: "{emoji} TickLite: {event} ({duration})\n📌 {task}",
   event_templates: {},
 };
+
+// ---------------------------------------------------------------------------
+// Jedi Edition DTOs & API Wrappers
+// ---------------------------------------------------------------------------
+
+export interface JediDailyReflectionDto {
+  day_key: string;
+  gratitude_yesterday: string;
+  morning_freshness: number | null;
+  subjective_minute_sec: number | null;
+  inbox_zero_reached: boolean;
+  no_list_day: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface JediPruneCandidateDto {
+  uid: string;
+  title: string;
+  list_name: string | null;
+  age_days: number;
+  is_green: boolean;
+  priority: string;
+  jedi_box: string | null;
+}
+
+export interface JediCompletedTodayItemDto {
+  uid: string;
+  title: string;
+  completed_at: string | null;
+  is_green: boolean;
+}
+
+export interface JediMetricsDto {
+  median_30d: number;
+  active_days_count: number;
+  task_days: number;
+  must_today_count: number;
+  can_week_count: number;
+  tails_count: number;
+  later_count: number;
+  active_projects_count: number;
+  completed_today_count: number;
+  green_completed_today_count: number;
+  completed_today_items: JediCompletedTodayItemDto[];
+  backlog_age_profile: { d0_3: number; d4_7: number; d8_30: number; d30_plus: number };
+  inbox_days: { count: number; linear: number; taguchi: number; last_inbox_zero_day: string | null };
+  net_delta_7d: { created_7d: number; completed_7d: number; cancelled_7d: number; net_delta: number };
+  oldest_prune_candidates: JediPruneCandidateDto[];
+}
+
+export interface JediPracticeItemDto {
+  id: string;
+  level: number;
+  kind: "vaccine" | "indicator" | "practice" | string;
+  input_mode: "boolean" | "scale_1_10" | "number" | string;
+  title: string;
+  why: string;
+}
+
+export interface JediLibraryDto {
+  practices: JediPracticeItemDto[];
+  daily_thoughts: string[];
+}
+
+export interface JediMigrationHintDto {
+  has_suggestions: boolean;
+  incubator_list_uids: string[];
+  waiting_list_uids: string[];
+  people_list_uids: string[];
+  green_tag_count: number;
+}
+
+export interface JediMigrationApplyResultDto {
+  updated_lists: number;
+  updated_items: number;
+}
+
+export interface JediTodayAnchorDto {
+  is_no_list_day: boolean;
+  must_today_count: number;
+  historical_median: number;
+  tasks: Array<{ id: string; title: string; is_green: boolean; priority: string; age_days: number }>;
+  formatted_anchor: string;
+}
+
+export async function moveItemJediBox(
+  uid: string,
+  targetBox: "must_today" | "can_week" | "later" | "auto",
+  deferUntilMs: number | null = null
+): Promise<ItemDetailDto | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<ItemDetailDto | null>("move_item_jedi_box", {
+    uid,
+    targetBox,
+    deferUntilMs,
+  });
+}
+
+export async function setItemJediFlags(args: {
+  uid: string;
+  jediBox?: string | null;
+  clearJediBox?: boolean;
+  isGreen?: boolean;
+  isProject?: boolean;
+  deferUntilMs?: number | null;
+  clearDeferUntil?: boolean;
+  repeatMode?: "calendar" | "after_completion";
+  markRephrased?: boolean;
+}): Promise<ItemDetailDto | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<ItemDetailDto | null>("set_item_jedi_flags", args);
+}
+
+export async function getJediMetrics(): Promise<JediMetricsDto> {
+  if (!isTauriRuntime()) {
+    return {
+      median_30d: 4,
+      active_days_count: 18,
+      task_days: 42,
+      must_today_count: 2,
+      can_week_count: 3,
+      tails_count: 1,
+      later_count: 4,
+      active_projects_count: 2,
+      completed_today_count: 1,
+      green_completed_today_count: 0,
+      completed_today_items: [
+        {
+          uid: "preview-done-1",
+          title: "Закрыть обзор дня",
+          completed_at: new Date().toISOString(),
+          is_green: true,
+        },
+      ],
+      backlog_age_profile: { d0_3: 3, d4_7: 2, d8_30: 3, d30_plus: 2 },
+      inbox_days: { count: 2, linear: 5, taguchi: 13, last_inbox_zero_day: null },
+      net_delta_7d: { created_7d: 8, completed_7d: 6, cancelled_7d: 1, net_delta: 1 },
+      oldest_prune_candidates: [],
+    };
+  }
+  return await invoke<JediMetricsDto>("get_jedi_metrics_cmd");
+}
+
+export async function getJediReflection(dayKey?: string): Promise<JediDailyReflectionDto> {
+  if (!isTauriRuntime()) {
+    return {
+      day_key: dayKey || new Date().toISOString().slice(0, 10),
+      gratitude_yesterday: "",
+      morning_freshness: null,
+      subjective_minute_sec: null,
+      inbox_zero_reached: false,
+      no_list_day: false,
+      created_at: 0,
+      updated_at: 0,
+    };
+  }
+  return await invoke<JediDailyReflectionDto>("get_jedi_reflection_cmd", { dayKey: dayKey ?? null });
+}
+
+export async function saveJediReflection(input: JediDailyReflectionDto): Promise<JediDailyReflectionDto> {
+  if (!isTauriRuntime()) return input;
+  return await invoke<JediDailyReflectionDto>("save_jedi_reflection_cmd", { input });
+}
+
+export async function getJediLibrary(lang: "ru" | "en" = "ru"): Promise<JediLibraryDto> {
+  if (!isTauriRuntime()) return { practices: [], daily_thoughts: [] };
+  return await invoke<JediLibraryDto>("get_jedi_library_cmd", { lang });
+}
+
+export async function installJediTemplates(lang?: "ru" | "en"): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return await invoke<number>("install_jedi_templates_cmd", { lang: lang ?? null });
+}
+
+export async function detectJediMigrationHint(): Promise<JediMigrationHintDto> {
+  if (!isTauriRuntime()) {
+    return { has_suggestions: false, incubator_list_uids: [], waiting_list_uids: [], people_list_uids: [], green_tag_count: 0 };
+  }
+  return await invoke<JediMigrationHintDto>("detect_jedi_migration_hint_cmd");
+}
+
+export async function applyJediMigrationHint(
+  applyLists: boolean,
+  migrateGreenTag: boolean
+): Promise<JediMigrationApplyResultDto> {
+  if (!isTauriRuntime()) return { updated_lists: 0, updated_items: 0 };
+  return await invoke<JediMigrationApplyResultDto>("apply_jedi_migration_hint_cmd", {
+    applyLists,
+    migrateGreenTag,
+  });
+}
+
+export async function createWaitingFollowupTask(sourceUid: string): Promise<ItemDetailDto | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<ItemDetailDto | null>("create_waiting_followup_task_cmd", { sourceUid });
+}

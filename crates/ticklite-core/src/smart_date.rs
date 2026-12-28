@@ -1,5 +1,4 @@
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
 use crate::recurrence::{clamp_ymd, parse_tz};
@@ -25,9 +24,11 @@ fn strip_punct(s: &str) -> &str {
 /// Deterministic RU/EN quick-add NLP parser replacing TickTick's opaque `SmartDateDLL.dll`.
 /// Extracts `#tags`, `!priority`, `~list`, RU/EN date & time expressions, relative offsets, and repeat phrases.
 pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&str>) -> ParsedQuickAdd {
-    let tz = parse_tz(timezone);
-    let local_now = now_utc.with_timezone(&tz);
-    let today = local_now.date_naive();
+    let eff_tz = timezone.map(str::trim).filter(|s| !s.is_empty());
+    let today = match eff_tz {
+        Some(t) => now_utc.with_timezone(&parse_tz(Some(t))).date_naive(),
+        None => now_utc.with_timezone(&Local).date_naive(),
+    };
 
     let mut tags: Vec<String> = Vec::new();
     let mut list_hint: Option<String> = None;
@@ -693,15 +694,15 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
     } else {
         match (date, time) {
             (Some(d), Some(t)) => {
-                let dt = local_to_utc_rfc3339(d, t, tz);
+                let dt = crate::jedi::civil_to_utc_rfc3339(d, t, eff_tz);
                 (Some(dt), false)
             }
             (Some(d), None) => {
-                let dt = local_to_utc_rfc3339(d, NaiveTime::from_hms_opt(0, 0, 0).unwrap(), tz);
+                let dt = crate::jedi::civil_to_utc_rfc3339(d, NaiveTime::from_hms_opt(0, 0, 0).unwrap(), eff_tz);
                 (Some(dt), true)
             }
             (None, Some(t)) => {
-                let dt = local_to_utc_rfc3339(today, t, tz);
+                let dt = crate::jedi::civil_to_utc_rfc3339(today, t, eff_tz);
                 (Some(dt), false)
             }
             (None, None) => (None, false),
@@ -723,14 +724,6 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
         list_hint,
         repeat_rrule,
         matched_text,
-    }
-}
-
-fn local_to_utc_rfc3339(d: NaiveDate, t: NaiveTime, tz: Tz) -> String {
-    let ndt = NaiveDateTime::new(d, t);
-    match tz.from_local_datetime(&ndt) {
-        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.with_timezone(&Utc).to_rfc3339(),
-        LocalResult::None => DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339(),
     }
 }
 

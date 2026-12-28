@@ -10,6 +10,7 @@
   } from "../api";
   import { localIsoDate } from "../dateFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
+  import { FATIGUE_GUIDE_EN, FATIGUE_GUIDE_RU } from "../jedi";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
@@ -24,7 +25,22 @@
   type PeriodKey = "day" | "week" | "month" | "year" | "all" | "custom";
 
   let subTab = $state<StatsTab>("overview");
-  let period = $state<PeriodKey>("month");
+  let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let hideAchieveScore = $derived(jediEnabled && store.appPrefs.jedi_hide_achievement_score !== false);
+  let period = $state<PeriodKey>((store.appPrefs.jedi_mode ?? "off") !== "off" ? "week" : "month");
+  let lastJediModeStats = (store.appPrefs.jedi_mode ?? "off");
+
+  $effect(() => {
+    const curMode = store.appPrefs.jedi_mode ?? "off";
+    if (curMode !== lastJediModeStats) {
+      if (lastJediModeStats === "off" && curMode !== "off") {
+        period = "week";
+      }
+      lastJediModeStats = curMode;
+    }
+  });
+  let fatigueModalOpen = $state(false);
+  let pruneModalOpen = $state(false);
   let customFrom = $state(localIsoDate(new Date(Date.now() - 29 * 86400_000)));
   let customTo = $state(localIsoDate());
   let loading = $state(false);
@@ -841,13 +857,15 @@
               </span>
             </div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-lbl">{t("completionRate")}</div>
-            <div class="kpi-val tabular">{b.overview.period_completion_rate_pct.toFixed(1)}%</div>
-            <div class="kpi-sub tabular">
-              {t("today")}: {b.overview.today_completed}
+          {#if !jediEnabled}
+            <div class="kpi-card">
+              <div class="kpi-lbl">{t("completionRate")}</div>
+              <div class="kpi-val tabular">{b.overview.period_completion_rate_pct.toFixed(1)}%</div>
+              <div class="kpi-sub tabular">
+                {t("today")}: {b.overview.today_completed}
+              </div>
             </div>
-          </div>
+          {/if}
           <div class="kpi-card">
             <div class="kpi-lbl">{t("focusTimePomo")}</div>
             <div class="kpi-val tabular">{fmtHm(b.overview.period_focus_minutes)}</div>
@@ -855,21 +873,90 @@
               {b.overview.period_pomo_count} {t("pomoCountSuffix")} · <span class="delta" class:pos={focusD.positive}>{focusD.text}</span>
             </div>
           </div>
-          <div class="kpi-card accent-card">
-            <div class="kpi-lbl">{t("achievementScore")}</div>
-            <div class="kpi-val tabular">{b.overview.achievement_score.toLocaleString(localeCode())}</div>
-            <div class="kpi-sub tabular">
-              {b.overview.total_completed_all_time.toLocaleString(localeCode())} · {b.overview.days_active}{isEn() ? "d" : " дн"}
+          {#if !hideAchieveScore}
+            <div class="kpi-card accent-card">
+              <div class="kpi-lbl">{t("achievementScore")}</div>
+              <div class="kpi-val tabular">{b.overview.achievement_score.toLocaleString(localeCode())}</div>
+              <div class="kpi-sub tabular">
+                {b.overview.total_completed_all_time.toLocaleString(localeCode())} · {b.overview.days_active}{isEn() ? "d" : " дн"}
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        {#if jediEnabled && store.jediMetrics}
+          {@const jm = store.jediMetrics}
+          {@const nd = jm.net_delta_7d}
+          {@const ap = jm.backlog_age_profile}
+          {@const apMax = Math.max(1, ap.d0_3, ap.d4_7, ap.d8_30, ap.d30_plus)}
+          {@const ndMax = Math.max(1, nd.created_7d, nd.completed_7d + nd.cancelled_7d)}
+          <div class="jedi-stats-grid">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>{t("jediNetDeltaTitle")}</h3>
+                <span class="kpi-hint tabular">{nd.net_delta > 0 ? `+${nd.net_delta}` : nd.net_delta}</span>
+              </div>
+              <svg viewBox="0 0 220 56" class="jedi-mini-svg">
+                <text x="0" y="16" class="axis-txt">{isEn() ? "In" : "Приток"}</text>
+                <rect x="56" y="6" width={Math.max(4, Math.round((nd.created_7d / ndMax) * 124))} height="12" rx="4" fill="var(--warn)" />
+                <text x="188" y="16" class="axis-txt tabular">{nd.created_7d}</text>
+                <text x="0" y="42" class="axis-txt">{isEn() ? "Out" : "Отток"}</text>
+                <rect x="56" y="32" width={Math.max(4, Math.round(((nd.completed_7d + nd.cancelled_7d) / ndMax) * 124))} height="12" rx="4" fill="var(--ok)" />
+                <text x="188" y="42" class="axis-txt tabular">{nd.completed_7d + nd.cancelled_7d}</text>
+              </svg>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>{t("jediBacklogAgeTitle")}</h3>
+                <button type="button" class="act-btn" onclick={() => (pruneModalOpen = true)}>{t("jediPrune10Btn")}</button>
+              </div>
+              <div class="jedi-td-row tabular">{t("jediTaskDays")}: <strong>{jm.task_days}</strong></div>
+              <svg viewBox="0 0 220 52" class="jedi-mini-svg">
+                {#each [
+                  { lbl: "0–3д", val: ap.d0_3, x: 8, col: "var(--ok)" },
+                  { lbl: "4–7д", val: ap.d4_7, x: 60, col: "var(--accent)" },
+                  { lbl: "8–30д", val: ap.d8_30, x: 112, col: "var(--warn)" },
+                  { lbl: "30+д", val: ap.d30_plus, x: 164, col: "var(--danger)" },
+                ] as bar (bar.lbl)}
+                  {@const bh = bar.val > 0 ? Math.max(4, Math.round((bar.val / apMax) * 28)) : 2}
+                  <rect x={bar.x} y={32 - bh} width="38" height={bh} rx="3" fill={bar.col} />
+                  <text x={bar.x + 19} y="46" text-anchor="middle" class="axis-txt tabular">{bar.lbl} ({bar.val})</text>
+                {/each}
+              </svg>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>{t("jediInboxDaysTitle")}</h3>
+                <span class="kpi-hint tabular">{t("jediTaguchiLabel")}: {jm.inbox_days.taguchi}</span>
+              </div>
+              <svg viewBox="0 0 220 52" class="jedi-mini-svg">
+                <text x="0" y="18" class="axis-txt">{isEn() ? "Items" : "Записей"}</text>
+                <text x="80" y="18" class="axis-txt tabular">{jm.inbox_days.count}</text>
+                <text x="0" y="38" class="axis-txt">{isEn() ? "Linear" : "Линейные"}</text>
+                <text x="80" y="38" class="axis-txt tabular">{jm.inbox_days.linear}</text>
+                {#if jm.inbox_days.last_inbox_zero_day}
+                  <text x="128" y="28" class="axis-txt tabular">0: {jm.inbox_days.last_inbox_zero_day.slice(5)}</text>
+                {/if}
+              </svg>
             </div>
           </div>
-        </div>
+
+          <div class="jedi-noise-row">
+            <span class="jedi-noise-note">{t("jediNoiseFootnote")}</span>
+            <button type="button" class="act-btn" onclick={() => (fatigueModalOpen = true)}>
+              {t("jediFatigueGuideLink")}
+            </button>
+          </div>
+        {/if}
 
         <div class="alltime-strip">
           <div class="at-item"><span class="at-k">{t("totalTasksDb")}</span><strong class="tabular">{b.overview.total_items_all_time.toLocaleString(localeCode())}</strong></div>
           <div class="at-item"><span class="at-k">{t("listsCount")}</span><strong class="tabular">{b.overview.lists_count}</strong></div>
           <div class="at-item"><span class="at-k">{t("totalPomoAll")}</span><strong class="tabular">{b.overview.total_pomo_all_time.toLocaleString(localeCode())}</strong></div>
           <div class="at-item"><span class="at-k">{t("allTimeFocus")}</span><strong class="tabular">{fmtHm(b.overview.total_focus_minutes_all_time)}</strong></div>
-          <div class="at-item"><span class="at-k">{t("activeHabitsStat")}</span><strong class="tabular">{b.habits.active_count} ({b.habits.overall_rate_pct.toFixed(1)}%)</strong></div>
+          <div class="at-item"><span class="at-k">{t("activeHabitsStat")}</span><strong class="tabular">{jediEnabled ? b.habits.active_count : `${b.habits.active_count} (${b.habits.overall_rate_pct.toFixed(1)}%)`}</strong></div>
         </div>
 
         {#if period === "week" && b.week_detail}
@@ -1305,10 +1392,12 @@
             <div class="kpi-lbl">{isEn() ? "Check-ins this period" : "Чекинов за период"}</div>
             <div class="kpi-val tabular">{b.habits.period_total_checkins}</div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-lbl">{isEn() ? "Overall completion" : "Общее выполнение"}</div>
-            <div class="kpi-val tabular">{b.habits.overall_rate_pct.toFixed(1)}%</div>
-          </div>
+          {#if !jediEnabled}
+            <div class="kpi-card">
+              <div class="kpi-lbl">{isEn() ? "Overall completion" : "Общее выполнение"}</div>
+              <div class="kpi-val tabular">{b.habits.overall_rate_pct.toFixed(1)}%</div>
+            </div>
+          {/if}
         </div>
 
         <div class="panel-card">
@@ -1324,7 +1413,7 @@
                   <span class="ht-badge tabular">{isEn() ? `Check-ins: ${h.period_checkins} / total ${h.total_checkins}` : `Чекинов: ${h.period_checkins} / всего ${h.total_checkins}`}</span>
                   <span class="ht-streak tabular">{isEn() ? `Streak: ${h.current_streak} (best ${h.best_streak})` : `Серия: ${h.current_streak} (макс ${h.best_streak})`}</span>
                   <div class="ht-bar"><div class="ht-fill" style="width: {h.completion_rate_pct}%; background: {h.color || 'var(--accent)'};"></div></div>
-                  <span class="ht-pct tabular">{h.completion_rate_pct.toFixed(0)}%</span>
+                  {#if !jediEnabled}<span class="ht-pct tabular">{h.completion_rate_pct.toFixed(0)}%</span>{/if}
                 </div>
               {/each}
             </div>
@@ -1335,7 +1424,140 @@
   </div>
 </section>
 
+{#if fatigueModalOpen}
+  <div class="jedi-modal-backdrop" role="presentation" onclick={() => (fatigueModalOpen = false)}>
+    <div
+      class="jedi-modal hairline-panel"
+      role="dialog"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.key === "Escape" && (fatigueModalOpen = false)}
+    >
+      <div class="panel-head">
+        <h3>{t("jediFatigueGuideLink")}</h3>
+        <button type="button" class="act-btn" onclick={() => (fatigueModalOpen = false)}><Icon name="close" size={14} /></button>
+      </div>
+      <div class="jedi-guide-lines">
+        {#each isEn() ? FATIGUE_GUIDE_EN : FATIGUE_GUIDE_RU as line}
+          <p>{line}</p>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if pruneModalOpen}
+  <div class="jedi-modal-backdrop" role="presentation" onclick={() => (pruneModalOpen = false)}>
+    <div
+      class="jedi-modal hairline-panel"
+      role="dialog"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.key === "Escape" && (pruneModalOpen = false)}
+    >
+      <div class="panel-head">
+        <h3>{t("jediPrune10Btn")}</h3>
+        <button type="button" class="act-btn" onclick={() => (pruneModalOpen = false)}><Icon name="close" size={14} /></button>
+      </div>
+      <div class="jedi-prune-list">
+        {#each store.jediMetrics?.oldest_prune_candidates ?? [] as cand (cand.uid)}
+          <div class="jedi-prune-row">
+            <div class="jedi-prune-info">
+              <strong class="truncate">{cand.title}</strong>
+              <span class="kpi-hint tabular">{cand.age_days}{isEn() ? "d" : "д"}{cand.list_name ? ` · ${cand.list_name}` : ""}</span>
+            </div>
+            <div class="jedi-prune-acts">
+              <button
+                type="button"
+                class="act-btn"
+                onclick={async () => {
+                  try {
+                    await api.moveItemJediBox(cand.uid, "later");
+                    await store.refreshAfterMutation();
+                  } catch (err) {
+                    console.warn("[jedi] prune moveItemJediBox failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >{t("jediToLater")}</button>
+              <button
+                type="button"
+                class="act-btn"
+                onclick={async () => {
+                  try {
+                    await api.setItemStatus(cand.uid, "cancelled");
+                    await store.refreshAfterMutation();
+                  } catch (err) {
+                    console.warn("[jedi] prune setItemStatus failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >{t("jediForgiveWontDo")}</button>
+            </div>
+          </div>
+        {:else}
+          <div class="panel-empty">{isEn() ? "No old open tasks to prune." : "Нет старых задач для прореживания."}</div>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
+  .jedi-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .jedi-mini-svg { width: 100%; height: 56px; display: block; }
+  .jedi-td-row { font-size: 12px; color: var(--ink-secondary); margin-bottom: 4px; }
+  .jedi-noise-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .jedi-noise-note { font-size: 11.5px; color: var(--ink-muted); }
+  .jedi-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 8, 0.72);
+    display: grid;
+    place-items: center;
+    z-index: 240;
+  }
+  .jedi-modal {
+    width: min(560px, 94vw);
+    max-height: 82vh;
+    overflow-y: auto;
+    background: var(--bg-elevated);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .jedi-guide-lines p { margin: 0 0 8px; font-size: 13px; line-height: 1.48; color: var(--ink-secondary); }
+  .jedi-prune-list { display: flex; flex-direction: column; gap: 6px; }
+  .jedi-prune-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+  }
+  .jedi-prune-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .jedi-prune-acts { display: flex; gap: 6px; flex-shrink: 0; }
+  @media (max-width: 900px) {
+    .jedi-stats-grid { grid-template-columns: 1fr; }
+  }
   .mobile-menu-btn {
     display: none;
   }

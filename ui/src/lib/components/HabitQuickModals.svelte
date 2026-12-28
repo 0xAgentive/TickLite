@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, type HabitViewDto } from "../api";
   import { localDateStamp, localIsoDate } from "../dateFormat";
-  import { isEn } from "../i18n.svelte";
+  import { isEn, t } from "../i18n.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
 
@@ -34,6 +34,8 @@
   let fReminders = $state("");
   let fEncouragement = $state("");
   let fAutoJournal = $state(true);
+  let fJediKind = $state<"practice" | "vaccine" | "indicator">("practice");
+  let fInputMode = $state<"boolean" | "scale_1_10" | "number">("boolean");
 
   let jMood = $state("good");
   let jNote = $state("");
@@ -65,6 +67,8 @@
         fReminders = "";
         fEncouragement = editingHabit.encouragement || "";
         fAutoJournal = editingHabit.auto_journal !== false;
+        fJediKind = editingHabit.jedi_kind === "vaccine" || editingHabit.jedi_kind === "indicator" ? editingHabit.jedi_kind : "practice";
+        fInputMode = editingHabit.input_mode === "scale_1_10" || editingHabit.input_mode === "number" ? editingHabit.input_mode : "boolean";
       } else {
         fName = "";
         fIcon = "✨";
@@ -79,6 +83,8 @@
         fReminders = "";
         fEncouragement = "";
         fAutoJournal = true;
+        fJediKind = "practice";
+        fInputMode = "boolean";
       }
     }
   });
@@ -128,6 +134,8 @@
         .filter(Boolean),
       encouragement: fEncouragement.trim() || null,
       auto_journal: fAutoJournal,
+      jedi_kind: fJediKind,
+      input_mode: fInputMode,
     });
     await store.notifyMutated({ sync: true, invalidate: true, habits: true });
     editorOpen = false;
@@ -255,6 +263,27 @@
         <span>{isEn() ? "Habit journal (mood notes)" : "Журнал привычки (заметки настроения)"}</span>
         <input class="hm-chk" type="checkbox" bind:checked={fAutoJournal} />
       </label>
+
+      {#if (store.appPrefs.jedi_mode ?? "off") !== "off" || fJediKind !== "practice" || fInputMode !== "boolean"}
+        <div class="hm-grid">
+          <label>
+            <span>{isEn() ? "Experiment type" : "Тип в дневнике"}</span>
+            <select bind:value={fJediKind}>
+              <option value="practice">{isEn() ? "Practice" : "Практика"}</option>
+              <option value="vaccine">{isEn() ? "Vaccine" : "Вакцина"}</option>
+              <option value="indicator">{isEn() ? "Indicator" : "Индикатор"}</option>
+            </select>
+          </label>
+          <label>
+            <span>{isEn() ? "Input mode" : "Формат ввода"}</span>
+            <select bind:value={fInputMode}>
+              <option value="boolean">{isEn() ? "Yes / No" : "Да / Нет"}</option>
+              <option value="scale_1_10">{isEn() ? "Scale 1–10" : "Шкала 1–10"}</option>
+              <option value="number">{isEn() ? "Number" : "Число"}</option>
+            </select>
+          </label>
+        </div>
+      {/if}
 
       <div class="hm-acts">
         <button type="button" class="btn-sec" onclick={() => (editorOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>

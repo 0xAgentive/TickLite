@@ -13,7 +13,8 @@
   import Icon from "./Icon.svelte";
 
   let menuEl: HTMLDivElement | undefined = $state();
-  let subMode = $state<"main" | "move" | "tags" | "parent" | "focus" | "customDate" | "repeat" | "due" | "priority">("main");
+  let subMode = $state<"main" | "move" | "tags" | "parent" | "focus" | "customDate" | "repeat" | "due" | "priority" | "fairy">("main");
+  let fairyDateInput = $state("");
   let newSubtaskTitle = $state("");
   let addingSubtask = $state(false);
   let parentSearch = $state("");
@@ -341,6 +342,117 @@
           </button>
         </div>
 
+        {#if !isBulk && (store.appPrefs.jedi_mode ?? "off") !== "off" && item.kind !== "note"}
+          <div class="sep"></div>
+          <div class="bar-label"><span>{t("jediEdition")}</span></div>
+          <div class="jedi-box-strip">
+            <button
+              type="button"
+              class="strip-btn jedi-box-btn"
+              class:active={item.jedi_box === "must_today"}
+              onclick={async () => {
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  await api.moveItemJediBox(item.uid, "must_today");
+                  await store.refreshAfterMutation(ref);
+                } catch (err) {
+                  console.warn("[jedi] ctx move must_today failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToMust")}</button>
+            <button
+              type="button"
+              class="strip-btn jedi-box-btn"
+              class:active={item.jedi_box === "can_week"}
+              onclick={async () => {
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  await api.moveItemJediBox(item.uid, "can_week");
+                  await store.refreshAfterMutation(ref);
+                } catch (err) {
+                  console.warn("[jedi] ctx move can_week failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToWeek")}</button>
+            <button
+              type="button"
+              class="strip-btn jedi-box-btn"
+              class:active={item.jedi_box === "later"}
+              onclick={async () => {
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  await api.moveItemJediBox(item.uid, "later");
+                  await store.refreshAfterMutation(ref);
+                } catch (err) {
+                  console.warn("[jedi] ctx move later failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToLater")}</button>
+          </div>
+          <div class="ctx-item-wrap">
+            <button
+              type="button"
+              class="ctx-row"
+              onclick={() => {
+                const d = new Date(Date.now() + 7 * 86_400_000);
+                fairyDateInput = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+                subMode = "fairy";
+              }}
+            >
+              <span class="ctx-left"><span>🧚</span><span>{t("jediFairyHideUntil")}</span></span>
+              <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
+            </button>
+          </div>
+          <div class="ctx-item-wrap">
+            <button
+              type="button"
+              class="ctx-row"
+              onclick={async () => {
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  await api.setItemJediFlags({ uid: item.uid, isGreen: !item.is_green });
+                  await store.refreshAfterMutation(ref);
+                } catch (err) {
+                  console.warn("[jedi] ctx isGreen failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >
+              <span class="ctx-left"><span>{item.is_green ? "🟢" : "⚪"}</span><span>{t("jediGreenToggle")}</span></span>
+              {#if item.is_green}<span class="acc"><Icon name="check" size={13} /></span>{/if}
+            </button>
+          </div>
+          <div class="ctx-item-wrap">
+            <button
+              type="button"
+              class="ctx-row"
+              onclick={async () => {
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  const res = await api.createWaitingFollowupTask(item.uid);
+                  await store.refreshAfterMutation(ref);
+                  if (res) {
+                    store.showToast(isEn() ? "Follow-up added to Waiting-For" : "Контроль добавлен в «Долги»");
+                  }
+                } catch (err) {
+                  console.warn("[jedi] ctx followup failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >
+              <span class="ctx-left"><span>🤝</span><span class="truncate">{t("jediCreateWaitingFollowup")}</span></span>
+            </button>
+          </div>
+        {/if}
+
         <div class="sep"></div>
 
         {#if !isBulk}
@@ -593,12 +705,16 @@
           <RecurrencePicker
             value={item.repeat_rrule}
             baseDate={item.due_at}
-            onApply={async (nextRrule) => {
+            repeatMode={item.repeat_mode}
+            onApply={async (nextRrule, nextMode) => {
               const det = await api.getItemDetail(item.uid);
               close();
               if (det) {
                 const ref = refreshTargetUid(item.uid);
                 await api.upsertItem({ ...det, repeat_rrule: nextRrule });
+                if (nextRrule && nextMode) {
+                  await api.setItemJediFlags({ uid: item.uid, repeatMode: nextMode });
+                }
                 await store.refreshAfterMutation(ref);
                 store.showToast(
                   nextRrule
@@ -656,6 +772,54 @@
             <span class="ctx-left"><Icon name="flag" size={16} /><span>{t("priorityNone")}</span></span>
             {#if item.priority === "none"}<span class="acc"><Icon name="check" size={15} /></span>{/if}
           </button>
+        </div>
+
+      {:else if subMode === "fairy"}
+        <button class="back-btn" onclick={() => (subMode = "main")}>
+          <Icon name="chevron-left" size={14} /> {t("jediFairyHideUntil")}
+        </button>
+        <div class="custom-date-box">
+          <div class="btn-pair">
+            {#each [3, 7, 14] as d (d)}
+              <button
+                type="button"
+                class="mini-cancel"
+                onclick={async () => {
+                  const ref = refreshTargetUid(item.uid);
+                  close();
+                  try {
+                    await api.moveItemJediBox(item.uid, "later", Date.now() + d * 86_400_000);
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    console.warn("[jedi] ctx fairy preset failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >+{d}{isEn() ? "d" : "д"}</button>
+            {/each}
+          </div>
+          <input type="date" bind:value={fairyDateInput} />
+          <div class="btn-pair">
+            <button type="button" class="mini-cancel" onclick={() => (subMode = "main")}>{t("cancel")}</button>
+            <button
+              type="button"
+              class="mini-ok"
+              onclick={async () => {
+                if (!fairyDateInput) return;
+                const ms = new Date(`${fairyDateInput}T09:00:00`).getTime();
+                if (Number.isNaN(ms)) return;
+                const ref = refreshTargetUid(item.uid);
+                close();
+                try {
+                  await api.moveItemJediBox(item.uid, "later", ms);
+                  await store.refreshAfterMutation(ref);
+                } catch (err) {
+                  console.warn("[jedi] ctx fairy date failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("apply")}</button>
+          </div>
         </div>
 
       {:else if subMode === "parent"}
@@ -793,6 +957,19 @@
     grid-template-columns: repeat(7, 1fr);
     gap: 4px;
     padding: 2px 4px 4px;
+  }
+  .jedi-box-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 2px 4px 4px;
+  }
+  .jedi-box-btn {
+    font-size: 11px;
+    padding: 0 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .strip-cell {
     display: flex;

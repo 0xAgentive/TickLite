@@ -14,6 +14,7 @@
   import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
+  import { FLANEUR_TEMPLATE_EN, FLANEUR_TEMPLATE_RU, kanoEmoji } from "../jedi";
   import { store } from "../store.svelte";
   import EditorToolbar from "./EditorToolbar.svelte";
   import InlineMetaPicker from "./InlineMetaPicker.svelte";
@@ -2814,10 +2815,15 @@
               <RecurrencePicker
                 value={repeatDraft}
                 baseDate={dueDraft || det.due_at || null}
-                onApply={async (nextRrule) => {
+                repeatMode={det.repeat_mode}
+                onApply={async (nextRrule, nextMode) => {
                   repeatDraft = nextRrule;
                   scheduleSave(["repeat_rrule"]);
                   await flushPendingSave();
+                  if (nextRrule && nextMode) {
+                    await api.setItemJediFlags({ uid: det.uid, repeatMode: nextMode });
+                    await store.refreshAfterMutation(det.uid);
+                  }
                   if (!saveErrorMsg) {
                     store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
                   }
@@ -3025,6 +3031,122 @@
         {/each}
       </div>
     </div>
+
+    {#if (store.appPrefs.jedi_mode ?? "off") !== "off" && det.kind !== "note"}
+      <div class="jedi-detail-bar">
+        <div class="jedi-detail-boxes">
+          <button
+            type="button"
+            class="jedi-pill-btn"
+            class:active={det.jedi_box === "must_today"}
+            onclick={async () => {
+              try {
+                const updated = await api.moveItemJediBox(det.uid, "must_today");
+                applyDetailIfActive(det.uid, updated);
+                await store.refreshAfterMutation(det.uid);
+              } catch (err) {
+                console.warn("[jedi] moveItemJediBox failed:", err);
+                store.showToast(String(err));
+              }
+            }}
+          >{t("jediToMust")}</button>
+          <button
+            type="button"
+            class="jedi-pill-btn"
+            class:active={det.jedi_box === "can_week"}
+            onclick={async () => {
+              try {
+                const updated = await api.moveItemJediBox(det.uid, "can_week");
+                applyDetailIfActive(det.uid, updated);
+                await store.refreshAfterMutation(det.uid);
+              } catch (err) {
+                console.warn("[jedi] moveItemJediBox failed:", err);
+                store.showToast(String(err));
+              }
+            }}
+          >{t("jediToWeek")}</button>
+          <button
+            type="button"
+            class="jedi-pill-btn"
+            class:active={det.jedi_box === "later"}
+            onclick={async () => {
+              try {
+                const updated = await api.moveItemJediBox(det.uid, "later");
+                applyDetailIfActive(det.uid, updated);
+                await store.refreshAfterMutation(det.uid);
+              } catch (err) {
+                console.warn("[jedi] moveItemJediBox failed:", err);
+                store.showToast(String(err));
+              }
+            }}
+          >{t("jediToLater")}</button>
+          <button
+            type="button"
+            class="jedi-pill-btn"
+            title={t("jediFairyHideUntil")}
+            onclick={async () => {
+              try {
+                const updated = await api.moveItemJediBox(det.uid, "later", Date.now() + 7 * 86_400_000);
+                applyDetailIfActive(det.uid, updated);
+                await store.refreshAfterMutation(det.uid);
+                store.showToast(isEn() ? "Hidden for 7 days (Fairy)" : "Скрыто на 7 дней (Фея)");
+              } catch (err) {
+                console.warn("[jedi] moveItemJediBox fairy failed:", err);
+                store.showToast(String(err));
+              }
+            }}
+          >🧚 +7</button>
+        </div>
+        <button
+          type="button"
+          class="jedi-pill-btn"
+          class:active={Boolean(det.is_green)}
+          onclick={async () => {
+            try {
+              const updated = await api.setItemJediFlags({ uid: det.uid, isGreen: !det.is_green });
+              applyDetailIfActive(det.uid, updated);
+              await store.refreshAfterMutation(det.uid);
+            } catch (err) {
+              console.warn("[jedi] setItemJediFlags isGreen failed:", err);
+              store.showToast(String(err));
+            }
+          }}
+          title={t("jediGreenToggle")}
+        >{kanoEmoji(det.is_green, det.priority)} {isEn() ? "Green" : "Зелёная"}</button>
+        <button
+          type="button"
+          class="jedi-pill-btn"
+          class:active={Boolean(det.is_project)}
+          onclick={async () => {
+            try {
+              const updated = await api.setItemJediFlags({ uid: det.uid, isProject: !det.is_project });
+              applyDetailIfActive(det.uid, updated);
+              await store.refreshAfterMutation(det.uid);
+            } catch (err) {
+              console.warn("[jedi] setItemJediFlags isProject failed:", err);
+              store.showToast(String(err));
+            }
+          }}
+          title={t("jediProjectToggle")}
+        >📁 {isEn() ? "Project" : "Проект"}</button>
+        {#if det.is_project || det.subtasks.length > 0}
+          <button
+            type="button"
+            class="jedi-pill-btn"
+            onclick={() => {
+              const tpl = isEn() ? FLANEUR_TEMPLATE_EN : FLANEUR_TEMPLATE_RU;
+              const next = contentDraft.trim() ? `${contentDraft.trim()}\n\n${tpl}` : tpl;
+              contentDraft = next;
+              if (view) {
+                view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } });
+              }
+              scheduleSave(["content"]);
+              void flushPendingSave();
+            }}
+          >{t("jediFlaneurTemplate")}</button>
+        {/if}
+      </div>
+    {/if}
 
     {#each sectionOrder as secId (secId)}
       {#if secId === "notes"}
@@ -6177,5 +6299,37 @@
   }
   :global(html.is-mobile-ui) .sub-compact-row {
     min-height: 42px;
+  }
+  .jedi-detail-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 4px 0 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .jedi-detail-boxes {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .jedi-pill-btn {
+    padding: 3px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+  }
+  .jedi-pill-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .jedi-pill-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+    font-weight: 600;
   }
 </style>

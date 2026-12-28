@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { isEn } from "../i18n.svelte";
+  import { isEn, t } from "../i18n.svelte";
+  import { store } from "../store.svelte";
   import {
     buildRrule,
     formatRruleHuman,
@@ -12,12 +13,14 @@
   let {
     value = null,
     baseDate = null,
+    repeatMode,
     onApply,
     onClose,
   }: {
     value: string | null;
     baseDate?: string | null;
-    onApply: (rrule: string | null) => void;
+    repeatMode?: "calendar" | "after_completion" | string;
+    onApply: (rrule: string | null, mode?: "calendar" | "after_completion") => void;
     onClose: () => void;
   } = $props();
 
@@ -45,6 +48,17 @@
   let interval = $state(1);
   let selectedDays = $state<string[]>(["MO"]);
   let selectedMonthDays = $state<number[]>([]);
+  let localMode = $state<"calendar" | "after_completion">("calendar");
+
+  $effect(() => {
+    if (value) {
+      localMode = repeatMode === "after_completion" ? "after_completion" : "calendar";
+    } else if ((store.appPrefs.jedi_mode ?? "off") !== "off") {
+      localMode = "after_completion";
+    } else {
+      localMode = "calendar";
+    }
+  });
 
   $effect(() => {
     const p = parseRrule(value);
@@ -105,7 +119,7 @@
           class="rec-preset-btn"
           class:active={(value || null) === pr.rrule}
           onclick={() => {
-            onApply(pr.rrule);
+            onApply(pr.rrule, pr.rrule ? localMode : "calendar");
             onClose();
           }}
         >
@@ -185,7 +199,7 @@
           type="button"
           class="rec-btn ghost"
           onclick={() => {
-            onApply(null);
+            onApply(null, "calendar");
             onClose();
           }}
         >
@@ -195,13 +209,34 @@
           type="button"
           class="rec-btn primary"
           onclick={() => {
-            onApply(customRrule);
+            onApply(customRrule, localMode);
             onClose();
           }}
         >
           {isEn() ? "Apply" : "Применить"}
         </button>
       </div>
+    </div>
+  {/if}
+
+  {#if (store.appPrefs.jedi_mode ?? "off") !== "off" || localMode === "after_completion"}
+    <div class="rec-mode-row">
+      <button
+        type="button"
+        class="rec-mode-btn"
+        class:active={localMode === "after_completion"}
+        onclick={() => (localMode = "after_completion")}
+      >
+        {t("jediRepeatAfterCompletion")}
+      </button>
+      <button
+        type="button"
+        class="rec-mode-btn"
+        class:active={localMode === "calendar"}
+        onclick={() => (localMode = "calendar")}
+      >
+        {t("jediRepeatCalendar")}
+      </button>
     </div>
   {/if}
 
@@ -428,6 +463,27 @@
   }
   .rec-btn.primary:hover {
     background: var(--btn-primary-hover);
+  }
+  .rec-mode-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 6px;
+  }
+  .rec-mode-btn {
+    padding: 5px 6px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+  }
+  .rec-mode-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
   }
   .rec-syntax-hint {
     border-top: 1px solid var(--border-subtle);

@@ -91,15 +91,15 @@ fn main() -> Result<()> {
             let sv = parse_smart_view_str(kind, uid_opt)?;
             let db = Database::open(&db_path, "cli")?;
             if fmt == "md" {
-                println!("{}", db.format_view_markdown(&sv, kind, Some("Europe/Moscow"))?);
+                println!("{}", db.format_view_markdown(&sv, kind, None)?);
             } else {
-                let items = db.query_smart_view(&sv, limit, 0, Some("Europe/Moscow"))?;
+                let items = db.query_smart_view(&sv, limit, 0, None)?;
                 println!("{}", serde_json::to_string_pretty(&items)?);
             }
         }
         "lists" => {
             let db = Database::open(&db_path, "cli")?;
-            let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+            let sb = db.get_sidebar_counts(None)?;
             let sections = db.list_sections(None)?;
             if fmt == "md" {
                 for l in &sb.lists {
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
         }
         "tags" => {
             let db = Database::open(&db_path, "cli")?;
-            let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+            let sb = db.get_sidebar_counts(None)?;
             if fmt == "md" {
                 for tg in &sb.tags {
                     println!("- #{} (`{}`) — {}", tg.label, tg.uid, tg.open_count);
@@ -209,7 +209,7 @@ fn main() -> Result<()> {
         "eval-smart-date" => {
             let mut stdin_str = String::new();
             io::stdin().read_to_string(&mut stdin_str)?;
-            let parsed = parse_quick_add(stdin_str.trim(), Utc::now(), Some("Europe/Moscow"));
+            let parsed = parse_quick_add(stdin_str.trim(), Utc::now(), None);
             println!("{}", serde_json::to_string(&parsed)?);
         }
         "export-snapshot-gz" => {
@@ -238,7 +238,7 @@ fn main() -> Result<()> {
             let from_opt = flag_value(&args, "--from");
             let to_opt = flag_value(&args, "--to");
             let db = Database::open(&db_path, "cli")?;
-            let bundle = compute_statistics_bundle(&db, period, from_opt, to_opt, Some("Europe/Moscow"), true)?;
+            let bundle = compute_statistics_bundle(&db, period, from_opt, to_opt, None, true)?;
             if fmt == "md" {
                 println!("{}", render_statistics_markdown(&bundle));
             } else {

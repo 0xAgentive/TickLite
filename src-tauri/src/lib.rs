@@ -6,11 +6,15 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use ticklite_core::{
     ai::{
-        apply_changeset, build_agent_prompt, build_changeset_json_schema, build_context_payload,
+        apply_changeset, build_agent_prompt_with_jedi, build_changeset_json_schema, build_context_payload,
         dismiss_agent_run, estimate_tokens, list_agent_runs, preview_changeset,
         record_failed_agent_run, record_proposed_agent_run, rollback_agent_run,
     },
     db::{HabitMonthDetailDto, HabitViewDto, SaveIntegrationInput, SyncConfigDto, UpsertItemInput},
+    jedi::{
+        apply_jedi_migration_hint, compute_jedi_metrics, detect_jedi_migration_hint,
+        get_jedi_library, get_jedi_today_anchor, install_jedi_templates,
+    },
     integrations::{
         refresh_oauth_token, start_oauth_pkce_loopback, sync_gmail_tasks,
         sync_google_calendar_oauth, sync_google_two_way, sync_ics_calendar,
@@ -38,7 +42,8 @@ use ticklite_core::{
     FocusLogEntryDto, FocusSnapshot, FocusStateMachine, FocusTransition, FullBackupSummaryDto,
     HabitJournalEntryDto,
     HabitSaveInputDto, ImportSummary, IntegrationConnectionDto, ItemActivityDto, ItemDetailDto,
-    ItemSummaryDto, ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto,
+    ItemSummaryDto, JediDailyReflectionDto, JediLibraryDto, JediMetricsDto,
+    JediMigrationApplyResultDto, JediMigrationHintDto, JediTodayAnchorDto, ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto,
     PlatformCapabilitiesDto, RuntimePathsDto, SearchHistoryEntryDto, SearchResponseDto,
     SettingsBundleDto, SettingsImportReportDto, SidebarCountsDto, SmartRecogPrefsDto, SmartView,
     StatisticsBundleDto, StatsReportDto, SyncSnapshotStats, SystemMediaSnapshotDto, TagDto,
@@ -177,7 +182,7 @@ async fn get_sidebar_counts(state: State<'_, SharedState>) -> Result<SidebarCoun
     tokio::task::spawn_blocking(move || {
         let guard = db.lock().map_err(|e| e.to_string())?;
         guard
-            .get_sidebar_counts(Some("Europe/Moscow"))
+            .get_sidebar_counts(None)
             .map_err(|e| e.to_string())
     })
     .await
@@ -202,7 +207,7 @@ async fn query_smart_view(
                 &view,
                 limit,
                 offset,
-                Some("Europe/Moscow"),
+                None,
                 include_completed.unwrap_or(false),
                 sort_by.as_deref(),
                 sort_dir.as_deref(),
@@ -4357,7 +4362,13 @@ async fn ai_propose_changes(
         }
         let ctx = build_context_payload(&db, &scope, scope_id.as_deref(), p.exclude_protected, 50)
             .map_err(|e| e.to_string())?;
-        let full_prompt = build_agent_prompt(&prompt, &ctx, Some(p.custom_system_prompt.as_str()));
+        let full_prompt = build_agent_prompt_with_jedi(
+            &prompt,
+            &ctx,
+            Some(p.custom_system_prompt.as_str()),
+            &app_prefs.jedi_mode,
+            &scope,
+        );
         let schema = build_changeset_json_schema();
         let est_tokens = estimate_tokens(&full_prompt) + estimate_tokens(&schema.to_string());
         let ep = db
@@ -4867,6 +4878,161 @@ fn reset_demo_mode(app: AppHandle, state: State<'_, SharedState>) -> Result<bool
 }
 
 #[tauri::command]
+fn move_item_jedi_box(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    target_box: String,
+    defer_until_ms: Option<i64>,
+) -> Result<Option<ItemDetailDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = diag::log_cmd_result(
+        "move_item_jedi_box",
+        db.move_item_jedi_box(&uid, &target_box, defer_until_ms, None),
+    )?;
+    drop(db);
+    emit_items_changed(&app, &uid);
+    Ok(res)
+}
+
+#[tauri::command]
+fn set_item_jedi_flags(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    jedi_box: Option<String>,
+    clear_jedi_box: Option<bool>,
+    is_green: Option<bool>,
+    is_project: Option<bool>,
+    defer_until_ms: Option<i64>,
+    clear_defer_until: Option<bool>,
+    repeat_mode: Option<String>,
+    mark_rephrased: Option<bool>,
+) -> Result<Option<ItemDetailDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let jb = if clear_jedi_box == Some(true) {
+        Some(None)
+    } else {
+        jedi_box.as_deref().map(|s| if s.trim().is_empty() || s == "auto" { None } else { Some(s) })
+    };
+    let du = if clear_defer_until == Some(true) {
+        Some(None)
+    } else {
+        defer_until_ms.map(Some)
+    };
+    let res = diag::log_cmd_result(
+        "set_item_jedi_flags",
+        db.set_item_jedi_fields(
+            &uid,
+            jb,
+            is_green,
+            is_project,
+            du,
+            repeat_mode.as_deref(),
+            mark_rephrased.unwrap_or(false),
+        ),
+    )?;
+    drop(db);
+    emit_items_changed(&app, &uid);
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_jedi_metrics_cmd(state: State<'_, SharedState>) -> Result<JediMetricsDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    compute_jedi_metrics(&db, None).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_jedi_reflection_cmd(
+    state: State<'_, SharedState>,
+    day_key: Option<String>,
+) -> Result<JediDailyReflectionDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_jedi_reflection(day_key.as_deref().unwrap_or(""))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_jedi_reflection_cmd(
+    state: State<'_, SharedState>,
+    input: JediDailyReflectionDto,
+) -> Result<JediDailyReflectionDto, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    db.save_jedi_reflection(&input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_jedi_library_cmd(lang: Option<String>) -> JediLibraryDto {
+    get_jedi_library(lang.as_deref().unwrap_or("ru"))
+}
+
+#[tauri::command]
+fn install_jedi_templates_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    lang: Option<String>,
+) -> Result<usize, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let eff_lang = lang.unwrap_or_else(|| {
+        db.get_app_prefs()
+            .map(|p| p.language)
+            .unwrap_or_else(|_| "ru".into())
+    });
+    let cnt = install_jedi_templates(&mut db, &eff_lang).map_err(|e| e.to_string())?;
+    drop(db);
+    emit_items_changed(&app, "jedi_templates");
+    Ok(cnt)
+}
+
+#[tauri::command]
+fn detect_jedi_migration_hint_cmd(
+    state: State<'_, SharedState>,
+) -> Result<JediMigrationHintDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    detect_jedi_migration_hint(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn apply_jedi_migration_hint_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    apply_lists: bool,
+    migrate_green_tag: bool,
+) -> Result<JediMigrationApplyResultDto, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = apply_jedi_migration_hint(&mut db, apply_lists, migrate_green_tag)
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    emit_items_changed(&app, "jedi_migration");
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_jedi_today_anchor_cmd(
+    state: State<'_, SharedState>,
+    limit: Option<usize>,
+) -> Result<JediTodayAnchorDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    get_jedi_today_anchor(&db, limit.unwrap_or(3), None).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_waiting_followup_task_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    source_uid: String,
+) -> Result<ItemDetailDto, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let res = db
+        .create_waiting_followup_task(&source_uid, None)
+        .map_err(|e| e.to_string())?;
+    drop(db);
+    emit_items_changed(&app, &res.uid);
+    Ok(res)
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<AppUpdateInfoDto, String> {
     updater::check_app_update().await
 }
@@ -5177,7 +5343,18 @@ pub fn run() {
             ai_list_runs,
             ai_dismiss_run,
             ai_cancel_run,
-            ai_launch_tui
+            ai_launch_tui,
+            move_item_jedi_box,
+            set_item_jedi_flags,
+            get_jedi_metrics_cmd,
+            get_jedi_reflection_cmd,
+            save_jedi_reflection_cmd,
+            get_jedi_library_cmd,
+            install_jedi_templates_cmd,
+            detect_jedi_migration_hint_cmd,
+            apply_jedi_migration_hint_cmd,
+            get_jedi_today_anchor_cmd,
+            create_waiting_followup_task_cmd
         ])
         .build(tauri::generate_context!())
         .expect("error while building TickLite")

@@ -92,6 +92,30 @@ fn default_smart_vis() -> String {
     "all".to_string()
 }
 
+fn default_list_role() -> String {
+    "standard".to_string()
+}
+
+fn default_repeat_mode() -> String {
+    "calendar".to_string()
+}
+
+fn default_jedi_kind() -> String {
+    "practice".to_string()
+}
+
+fn default_input_mode() -> String {
+    "boolean".to_string()
+}
+
+fn default_jedi_mode() -> String {
+    "off".to_string()
+}
+
+fn default_jedi_must_today_limit() -> u32 {
+    3
+}
+
 fn default_auto_complete_chk() -> String {
     "prompt".to_string()
 }
@@ -122,6 +146,10 @@ pub struct ListRecord {
     pub smart_list_visibility: String,
     #[serde(default)]
     pub ai_protected: bool,
+    #[serde(default = "default_list_role")]
+    pub list_role: String,
+    #[serde(default)]
+    pub is_work_scope: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +248,18 @@ pub struct ItemRecord {
     pub attachments: Vec<AttachmentRef>,
     #[serde(default)]
     pub ai_protected: bool,
+    #[serde(default)]
+    pub jedi_box: Option<String>,
+    #[serde(default)]
+    pub is_green: bool,
+    #[serde(default)]
+    pub is_project: bool,
+    #[serde(default)]
+    pub defer_until: Option<i64>,
+    #[serde(default)]
+    pub last_rephrased_at: Option<i64>,
+    #[serde(default = "default_repeat_mode")]
+    pub repeat_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +311,10 @@ pub struct HabitRecord {
     pub target_days: Option<i64>,
     #[serde(default)]
     pub auto_journal: bool,
+    #[serde(default = "default_jedi_kind")]
+    pub jedi_kind: String,
+    #[serde(default = "default_input_mode")]
+    pub input_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,6 +389,10 @@ pub struct ListDto {
     pub folder_name: Option<String>,
     #[serde(default = "default_smart_vis")]
     pub smart_list_visibility: String,
+    #[serde(default = "default_list_role")]
+    pub list_role: String,
+    #[serde(default)]
+    pub is_work_scope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,14 +437,29 @@ pub struct ItemSummaryDto {
     pub subtask_total: i64,
     #[serde(default)]
     pub subtask_done: i64,
+    #[serde(default)]
+    pub subtask_active: i64,
     pub attachment_count: i64,
     pub focus_sessions: i64,
     pub sort_order: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
     pub completed_at: Option<String>,
     #[serde(default)]
     pub ai_protected: bool,
+    #[serde(default)]
+    pub jedi_box: Option<String>,
+    #[serde(default)]
+    pub is_green: bool,
+    #[serde(default)]
+    pub is_project: bool,
+    #[serde(default)]
+    pub defer_until: Option<i64>,
+    #[serde(default)]
+    pub last_rephrased_at: Option<i64>,
+    #[serde(default = "default_repeat_mode")]
+    pub repeat_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +505,18 @@ pub struct ItemDetailDto {
     pub ai_protected: bool,
     #[serde(default)]
     pub ai_session_id: Option<String>,
+    #[serde(default)]
+    pub jedi_box: Option<String>,
+    #[serde(default)]
+    pub is_green: bool,
+    #[serde(default)]
+    pub is_project: bool,
+    #[serde(default)]
+    pub defer_until: Option<i64>,
+    #[serde(default)]
+    pub last_rephrased_at: Option<i64>,
+    #[serde(default = "default_repeat_mode")]
+    pub repeat_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +639,7 @@ pub enum SmartView {
     Tomorrow,
     Next7Days,
     AllOpen,
+    Projects,
     Notes,
     Completed,
     Cancelled,
@@ -1311,6 +1387,22 @@ pub struct AppPrefsDto {
     pub window_dock_actions: Vec<String>,
     #[serde(default)]
     pub show_completed_global: bool,
+    #[serde(default = "default_jedi_mode")]
+    pub jedi_mode: String, // "off" | "calm_start" | "full" | "custom"
+    #[serde(default = "default_jedi_must_today_limit")]
+    pub jedi_must_today_limit: u32,
+    #[serde(default = "default_true")]
+    pub jedi_hide_parents_in_monkey_view: bool,
+    #[serde(default = "default_true")]
+    pub jedi_hide_sidebar_counts: bool,
+    #[serde(default)]
+    pub jedi_vacation_mode: bool,
+    #[serde(default = "default_true")]
+    pub jedi_quiet_alarms: bool,
+    #[serde(default = "default_true")]
+    pub jedi_hide_achievement_score: bool,
+    #[serde(default)]
+    pub jedi_migration_prompt_dismissed: bool,
 }
 
 impl Default for AppPrefsDto {
@@ -1392,6 +1484,14 @@ impl Default for AppPrefsDto {
             popout_toolbar_actions: default_popout_toolbar_actions(),
             window_dock_actions: default_window_dock_actions(),
             show_completed_global: false,
+            jedi_mode: default_jedi_mode(),
+            jedi_must_today_limit: default_jedi_must_today_limit(),
+            jedi_hide_parents_in_monkey_view: true,
+            jedi_hide_sidebar_counts: true,
+            jedi_vacation_mode: false,
+            jedi_quiet_alarms: true,
+            jedi_hide_achievement_score: true,
+            jedi_migration_prompt_dismissed: false,
         }
     }
 }
@@ -1815,6 +1915,15 @@ pub struct AiProposalOpDto {
     pub auto_start_pomo: Option<bool>,
     pub pink_noise_enabled: Option<bool>,
     pub date_scope: Option<String>,
+    pub reason: Option<String>,
+    pub jedi_box: Option<String>,
+    pub is_green: Option<bool>,
+    pub is_project: Option<bool>,
+    pub defer_until: Option<i64>,
+    pub mark_rephrased: Option<bool>,
+    pub list_role: Option<String>,
+    pub smart_list_visibility: Option<String>,
+    pub is_work_scope: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1931,6 +2040,10 @@ pub struct ListSaveInputDto {
     pub view_mode: Option<String>,     // "list" | "kanban" | "timeline"
     pub folder_name: Option<String>,
     pub smart_list_visibility: String, // "all" | "hide"
+    #[serde(default = "default_list_role")]
+    pub list_role: String, // "standard" | "incubator" | "waiting" | "people_agenda"
+    #[serde(default)]
+    pub is_work_scope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1951,6 +2064,10 @@ pub struct HabitSaveInputDto {
     pub reminders: Vec<String>,
     pub encouragement: Option<String>,
     pub auto_journal: bool,
+    #[serde(default = "default_jedi_kind")]
+    pub jedi_kind: String, // "practice" | "vaccine" | "indicator"
+    #[serde(default = "default_input_mode")]
+    pub input_mode: String, // "boolean" | "scale_1_10" | "number"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2353,4 +2470,140 @@ pub struct AppUpdateInfoDto {
 pub struct DemoModeStatusDto {
     pub active: bool,
     pub db_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediDailyReflectionDto {
+    pub day_key: String,
+    pub gratitude_yesterday: String,
+    pub morning_freshness: Option<i32>,
+    pub subjective_minute_sec: Option<f64>,
+    pub inbox_zero_reached: bool,
+    pub no_list_day: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediAgeProfileDto {
+    pub d0_3: i64,
+    pub d4_7: i64,
+    pub d8_30: i64,
+    pub d30_plus: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediInboxDaysDto {
+    pub count: i64,
+    pub linear: i64,
+    pub taguchi: i64,
+    pub last_inbox_zero_day: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediNetDelta7dDto {
+    pub created_7d: i64,
+    pub completed_7d: i64,
+    pub cancelled_7d: i64,
+    pub net_delta: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediPruneCandidateDto {
+    pub uid: String,
+    pub title: String,
+    pub list_name: Option<String>,
+    pub age_days: i64,
+    pub is_green: bool,
+    pub priority: String,
+    pub jedi_box: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediCompletedTodayItemDto {
+    pub uid: String,
+    pub title: String,
+    pub completed_at: Option<String>,
+    pub is_green: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediMetricsDto {
+    pub median_30d: f64,
+    pub active_days_count: usize,
+    pub task_days: i64,
+    pub must_today_count: i64,
+    pub can_week_count: i64,
+    pub tails_count: i64,
+    pub later_count: i64,
+    pub active_projects_count: i64,
+    pub completed_today_count: i64,
+    pub green_completed_today_count: i64,
+    pub completed_today_items: Vec<JediCompletedTodayItemDto>,
+    pub backlog_age_profile: JediAgeProfileDto,
+    pub inbox_days: JediInboxDaysDto,
+    pub net_delta_7d: JediNetDelta7dDto,
+    pub oldest_prune_candidates: Vec<JediPruneCandidateDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediTodayAnchorTaskDto {
+    pub id: String,
+    pub title: String,
+    pub is_green: bool,
+    pub priority: String,
+    pub age_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediTodayAnchorDto {
+    pub is_no_list_day: bool,
+    pub must_today_count: i64,
+    pub historical_median: f64,
+    pub tasks: Vec<JediTodayAnchorTaskDto>,
+    pub formatted_anchor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediPracticeItemDto {
+    pub id: String,
+    pub level: u8,
+    pub kind: String,
+    pub input_mode: String,
+    pub title: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediLibraryDto {
+    pub practices: Vec<JediPracticeItemDto>,
+    pub daily_thoughts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediMigrationHintDto {
+    pub has_suggestions: bool,
+    pub incubator_list_uids: Vec<String>,
+    pub waiting_list_uids: Vec<String>,
+    pub people_list_uids: Vec<String>,
+    pub green_tag_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediMigrationApplyResultDto {
+    pub updated_lists: usize,
+    pub updated_items: usize,
 }

@@ -12,6 +12,8 @@ import {
   type HabitViewDto,
   type ItemDetailDto,
   type ItemSummaryDto,
+  type JediDailyReflectionDto,
+  type JediMetricsDto,
   type QuickAddOptions,
   type SearchResultItem,
   type SidebarCountsDto,
@@ -101,6 +103,8 @@ export class AppStore {
   focus = $state.raw<FocusSnapshot | null>(null);
   focusLog = $state.raw<FocusLogEntryDto[]>([]);
   habits = $state.raw<HabitViewDto[]>([]);
+  jediMetrics = $state.raw<JediMetricsDto | null>(null);
+  jediTodayReflection = $state.raw<JediDailyReflectionDto | null>(null);
   appPrefs = $state.raw<AppPrefsDto>(defaultAppPrefs());
   viewPrefs = $state.raw<ViewPrefsDto>({
     view_mode: "list",
@@ -401,6 +405,8 @@ export class AppStore {
         return en ? "Next 7 Days" : "Следующие 7 дней";
       case "all_open":
         return en ? "All Open" : "Все открытые";
+      case "projects":
+        return en ? "Projects" : "Проекты";
       case "notes":
         return en ? "Notes" : "Заметки";
       case "completed":
@@ -755,8 +761,73 @@ export class AppStore {
         typeof loaded.mobile_bottom_nav_labels === "boolean" ? loaded.mobile_bottom_nav_labels : true,
       onboarding_completed:
         typeof loaded.onboarding_completed === "boolean" ? loaded.onboarding_completed : false,
+      jedi_mode: loaded.jedi_mode || "off",
+      jedi_must_today_limit:
+        typeof loaded.jedi_must_today_limit === "number"
+          ? Math.max(1, Math.min(10, Math.round(loaded.jedi_must_today_limit)))
+          : 3,
+      jedi_hide_parents_in_monkey_view:
+        typeof loaded.jedi_hide_parents_in_monkey_view === "boolean"
+          ? loaded.jedi_hide_parents_in_monkey_view
+          : true,
+      jedi_hide_sidebar_counts:
+        typeof loaded.jedi_hide_sidebar_counts === "boolean"
+          ? loaded.jedi_hide_sidebar_counts
+          : true,
+      jedi_vacation_mode: Boolean(loaded.jedi_vacation_mode),
+      jedi_quiet_alarms:
+        typeof loaded.jedi_quiet_alarms === "boolean" ? loaded.jedi_quiet_alarms : true,
+      jedi_hide_achievement_score:
+        typeof loaded.jedi_hide_achievement_score === "boolean"
+          ? loaded.jedi_hide_achievement_score
+          : true,
+      jedi_migration_prompt_dismissed: Boolean(loaded.jedi_migration_prompt_dismissed),
     };
     this.applyTheme(this.appPrefs.theme);
+    if (this.appPrefs.jedi_mode !== "off") {
+      void this.refreshJediState();
+    }
+  }
+
+  async refreshJediState() {
+    try {
+      const [m, r] = await Promise.all([
+        api.getJediMetrics(),
+        api.getJediReflection(this.todayKey),
+      ]);
+      this.jediMetrics = m;
+      this.jediTodayReflection = r;
+    } catch (err) {
+      console.warn("[jedi] refreshJediState failed:", err);
+    }
+  }
+
+  async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {
+    if (mode === "off") {
+      await this.saveAppPrefs({ jedi_mode: "off" });
+      return;
+    }
+    if (mode === "calm_start") {
+      await this.saveAppPrefs({
+        jedi_mode: "calm_start",
+        jedi_hide_parents_in_monkey_view: true,
+        jedi_hide_sidebar_counts: true,
+        jedi_hide_achievement_score: true,
+        jedi_quiet_alarms: true,
+      });
+    } else if (mode === "full") {
+      await this.saveAppPrefs({
+        jedi_mode: "full",
+        jedi_hide_parents_in_monkey_view: true,
+        jedi_hide_sidebar_counts: true,
+        jedi_hide_achievement_score: true,
+        jedi_quiet_alarms: true,
+      });
+    } else {
+      await this.saveAppPrefs({ jedi_mode: "custom" });
+    }
+    await this.refreshJediState();
+    await this.refreshAfterMutation(this.selectedUid, false, true);
   }
 
   async saveAppPrefs(patch: Partial<AppPrefsDto>) {
@@ -1015,6 +1086,9 @@ export class AppStore {
       .getSidebarCounts()
       .then((res) => {
         this.sidebar = res;
+        if (this.appPrefs.jedi_mode !== "off") {
+          void this.refreshJediState();
+        }
       })
       .finally(() => {
         this.sidebarInflight = null;

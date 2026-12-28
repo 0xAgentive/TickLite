@@ -782,7 +782,7 @@
                 <span class="st-row-lbl">{isEn() ? "Overdue tasks position" : "Позиция просроченных задач"}</span>
                 <select
                   class="st-select"
-                  value={store.appPrefs.defaults.overdue_position}
+                  value={store.appPrefs.defaults.overdue_position === "bottom" ? "bottom" : "top"}
                   onchange={(e) => updateDefaults({ overdue_position: (e.currentTarget as HTMLSelectElement).value as "top" | "bottom" })}
                 >
                   <option value="top">{isEn() ? "Top (overdue first)" : "Сверху (сначала просроченные)"}</option>

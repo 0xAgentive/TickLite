@@ -53,6 +53,7 @@ pub fn parse_smart_view_str(kind: &str, uid_or_id: Option<&str>) -> Result<Smart
         "tomorrow" => SmartView::Tomorrow,
         "next7" | "next7_days" => SmartView::Next7Days,
         "all" | "all_open" => SmartView::AllOpen,
+        "projects" => SmartView::Projects,
         "notes" => SmartView::Notes,
         "completed" => SmartView::Completed,
         "cancelled" | "wontdo" => SmartView::Cancelled,
@@ -75,7 +76,7 @@ pub fn parse_smart_view_str(kind: &str, uid_or_id: Option<&str>) -> Result<Smart
 }
 
 pub fn build_overview_json(db: &Database) -> Result<Value> {
-    let counts = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+    let counts = db.get_sidebar_counts(None)?;
     let filters = db.list_custom_filters()?;
     let habits = db.list_habits()?;
     let (tc, tm, dc, dm) = db.get_focus_totals()?;
@@ -226,6 +227,17 @@ fn read_tool_schemas() -> Vec<Value> {
             "description": "Lists saved desktop window groups (TickLite windows + OS windows layouts and hotkeys).",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
+        json!({
+            "name": "get_jedi_today_anchor",
+            "description": "Returns the calm live Jedi 'Must Today' anchor list (1-3 tasks, honoring vacation mode, hidden containers, defer_until, and no-list day) plus formatted_anchor Markdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -373,22 +385,22 @@ fn call_tool(
                 let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
                 let sv = parse_smart_view_str(view_name, uid_or_id)?;
                 if format == "md" {
-                    let md = db.format_view_markdown(&sv, view_name, Some("Europe/Moscow"))?;
+                    let md = db.format_view_markdown(&sv, view_name, None)?;
                     Ok((text_tool_result(md, None, false), false))
                 } else {
-                    let items = db.query_smart_view(&sv, limit, offset, Some("Europe/Moscow"))?;
+                    let items = db.query_smart_view(&sv, limit, offset, None)?;
                     let data = json!({ "view": view_name, "count": items.len(), "items": items });
                     Ok((text_tool_result(serde_json::to_string_pretty(&data)?, Some(data), false), false))
                 }
             }
             "list_lists_and_sections" => {
-                let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+                let sb = db.get_sidebar_counts(None)?;
                 let sections = db.list_sections(None)?;
                 let data = json!({ "lists": sb.lists, "sections": sections });
                 Ok((text_tool_result(serde_json::to_string_pretty(&data)?, Some(data), false), false))
             }
             "list_tags" => {
-                let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+                let sb = db.get_sidebar_counts(None)?;
                 let data = json!({ "tags": sb.tags });
                 Ok((text_tool_result(serde_json::to_string_pretty(&data)?, Some(data), false), false))
             }
@@ -465,6 +477,16 @@ fn call_tool(
                 let data = json!({ "window_groups": groups });
                 Ok((text_tool_result(serde_json::to_string_pretty(&data)?, Some(data), false), false))
             }
+            "get_jedi_today_anchor" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(3)
+                    .clamp(1, 10) as usize;
+                let anchor = crate::jedi::get_jedi_today_anchor(db, limit, None)?;
+                let data = serde_json::to_value(&anchor)?;
+                Ok((text_tool_result(serde_json::to_string_pretty(&data)?, Some(data), false), false))
+            }
             // Write tools (only reachable when allow_write == true)
             "create_item" => {
                 let title = args.get("title").and_then(|v| v.as_str()).context("missing title")?.trim().to_string();
@@ -476,7 +498,7 @@ fn call_tool(
                 let (due_at, parsed_all_day) = match args.get("due_at").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                     Some(raw) if parse_rfc3339_ms(raw).is_some() => (Some(raw.to_string()), false),
                     Some(raw) => {
-                        let p = parse_quick_add(raw, Utc::now(), Some("Europe/Moscow"));
+                        let p = parse_quick_add(raw, Utc::now(), None);
                         (p.due_at, p.all_day)
                     }
                     None => (None, false),
@@ -501,7 +523,7 @@ fn call_tool(
                     start_at: due_at.clone(),
                     due_at,
                     all_day: Some(all_day),
-                    timezone: Some("Europe/Moscow".into()),
+                    timezone: None,
                     repeat_rrule: None,
                     reminders: None,
                 })?;
@@ -782,19 +804,19 @@ pub fn handle_jsonrpc_message(db: &mut Database, allow_write: bool, req: Value) 
                 )),
                 "ticklite://view/today" => Ok((
                     "text/markdown".into(),
-                    db.format_view_markdown(&SmartView::Today, "Сегодня", Some("Europe/Moscow"))?,
+                    db.format_view_markdown(&SmartView::Today, "Сегодня", None)?,
                 )),
                 "ticklite://view/inbox" => Ok((
                     "text/markdown".into(),
-                    db.format_view_markdown(&SmartView::Inbox, "Входящие", Some("Europe/Moscow"))?,
+                    db.format_view_markdown(&SmartView::Inbox, "Входящие", None)?,
                 )),
                 "ticklite://lists" => {
-                    let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+                    let sb = db.get_sidebar_counts(None)?;
                     let sections = db.list_sections(None)?;
                     Ok(("application/json".into(), serde_json::to_string_pretty(&json!({ "lists": sb.lists, "sections": sections }))?))
                 }
                 "ticklite://tags" => {
-                    let sb = db.get_sidebar_counts(Some("Europe/Moscow"))?;
+                    let sb = db.get_sidebar_counts(None)?;
                     Ok(("application/json".into(), serde_json::to_string_pretty(&json!({ "tags": sb.tags }))?))
                 }
                 "ticklite://habits" => {
@@ -871,7 +893,8 @@ mod tests {
             "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
         }));
         let tools = list.response.as_ref().unwrap()["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
+        assert!(tools.iter().any(|t| t["name"] == "get_jedi_today_anchor"));
         assert!(!tools.iter().any(|t| t["name"] == "create_item"));
 
         for (idx, (tname, args)) in [
@@ -886,6 +909,7 @@ mod tests {
             ("get_focus_stats", json!({})),
             ("search_items", json!({ "query": "MCP" })),
             ("list_window_groups", json!({})),
+            ("get_jedi_today_anchor", json!({ "limit": 3 })),
         ]
         .into_iter()
         .enumerate()
@@ -920,7 +944,7 @@ mod tests {
         let list = handle_jsonrpc_message(&mut db_writer, true, json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
         }));
-        assert_eq!(list.response.unwrap()["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list.response.unwrap()["result"]["tools"].as_array().unwrap().len(), 18);
 
         let created = handle_jsonrpc_message(&mut db_writer, true, json!({
             "jsonrpc": "2.0",

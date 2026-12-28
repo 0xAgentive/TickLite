@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, type ListDto } from "../api";
-  import { isEn } from "../i18n.svelte";
+  import { isEn, t } from "../i18n.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
 
@@ -20,6 +20,8 @@
   let viewMode = $state<"list" | "kanban" | "timeline">("list");
   let folderName = $state("");
   let listKind = $state<"task" | "note">("task");
+  let listRole = $state<"standard" | "incubator" | "waiting" | "people_agenda">("standard");
+  let isWorkScope = $state(false);
   let showInSmartList = $state(true);
   let saving = $state(false);
   let errorMsg = $state<string | null>(null);
@@ -55,6 +57,9 @@
         viewMode = (editingList.view_mode as "list" | "kanban" | "timeline") || "list";
         folderName = editingList.folder_name || "";
         listKind = editingList.kind === "note" ? "note" : "task";
+        const r = editingList.list_role;
+        listRole = r === "incubator" || r === "waiting" || r === "people_agenda" ? r : "standard";
+        isWorkScope = Boolean(editingList.is_work_scope);
         showInSmartList = editingList.smart_list_visibility !== "hide";
       } else {
         name = "";
@@ -63,10 +68,19 @@
         viewMode = "list";
         folderName = "";
         listKind = "task";
+        listRole = "standard";
+        isWorkScope = false;
         showInSmartList = true;
       }
     }
   });
+
+  function selectListRole(next: "standard" | "incubator" | "waiting" | "people_agenda") {
+    listRole = next;
+    if (next === "incubator" || next === "people_agenda") {
+      showInSmartList = false;
+    }
+  }
 
   async function handleSubmit(e: Event) {
     e.preventDefault();
@@ -87,6 +101,8 @@
         view_mode: viewMode,
         folder_name: folderName.trim() || null,
         smart_list_visibility: showInSmartList ? "all" : "hide",
+        list_role: listRole,
+        is_work_scope: isWorkScope,
       });
       await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
       onSaved?.(saved);
@@ -204,6 +220,26 @@
             <span>{isEn() ? "Show in smart lists (Today / 7 days / All)" : "Показать в умном списке (Сегодня / 7 дней / Все)"}</span>
             <input class="le-switch" type="checkbox" bind:checked={showInSmartList} />
           </label>
+
+          {#if (store.appPrefs.jedi_mode ?? "off") !== "off" || listRole !== "standard" || isWorkScope}
+            <div class="le-field">
+              <span class="le-lbl">{t("jediListRole")}</span>
+              <select
+                class="le-input"
+                value={listRole}
+                onchange={(e) => selectListRole((e.currentTarget as HTMLSelectElement).value as "standard" | "incubator" | "waiting" | "people_agenda")}
+              >
+                <option value="standard">{t("jediRoleStandard")}</option>
+                <option value="incubator">{t("jediRoleIncubator")}</option>
+                <option value="waiting">{t("jediRoleWaiting")}</option>
+                <option value="people_agenda">{t("jediRolePeople")}</option>
+              </select>
+            </div>
+            <label class="le-switch-row">
+              <span>{t("jediWorkScope")}</span>
+              <input class="le-switch" type="checkbox" bind:checked={isWorkScope} />
+            </label>
+          {/if}
 
           {#if errorMsg}
             <div class="le-err">{errorMsg}</div>

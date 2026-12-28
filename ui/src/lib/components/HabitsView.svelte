@@ -5,6 +5,9 @@
     isTauriRuntime,
     type HabitMonthDetailDto,
     type HabitViewDto,
+    type JediDailyReflectionDto,
+    type JediLibraryDto,
+    type JediPracticeItemDto,
   } from "../api";
   import { localDateStamp } from "../dateFormat";
   import { isEn, t } from "../i18n.svelte";
@@ -24,6 +27,143 @@
   let mobileDetailOpen = $state(false);
   let showArchived = $state(false);
   let collapsedSections = $state<Record<string, boolean>>({});
+  let experimentMode = $state((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let lastJediModeHabits = (store.appPrefs.jedi_mode ?? "off");
+
+  $effect(() => {
+    const curMode = store.appPrefs.jedi_mode ?? "off";
+    if (curMode !== lastJediModeHabits) {
+      if (lastJediModeHabits === "off" && curMode !== "off") {
+        experimentMode = true;
+      } else if (curMode === "off") {
+        experimentMode = false;
+      }
+      lastJediModeHabits = curMode;
+    }
+  });
+  let libraryOpen = $state(false);
+  let libraryData = $state<JediLibraryDto | null>(null);
+  let libraryLevelFilter = $state<number>(0);
+  let gratitudeDraft = $state("");
+  let savingGratitude = $state(false);
+  let todayReflection = $state<JediDailyReflectionDto | null>(null);
+
+  $effect(() => {
+    if (!active) return;
+    if ((store.appPrefs.jedi_mode ?? "off") === "off") return;
+    void api.getJediReflection().then((ref) => {
+      todayReflection = ref;
+      if (!gratitudeDraft && ref.gratitude_yesterday) {
+        gratitudeDraft = ref.gratitude_yesterday;
+      }
+    }).catch((err) => {
+      console.warn("[jedi] getJediReflection failed:", err);
+    });
+  });
+
+  async function openLibraryModal() {
+    libraryOpen = true;
+    try {
+      const lang = store.appPrefs.language === "en" ? "en" : "ru";
+      libraryData = await api.getJediLibrary(lang);
+    } catch (err) {
+      console.warn("[jedi] getJediLibrary failed:", err);
+      store.showToast(String(err));
+    }
+  }
+
+  async function addPracticeToDiary(p: JediPracticeItemDto) {
+    try {
+      const saved = await api.saveHabitFull({
+        uid: null,
+        name: p.title,
+        icon: p.kind === "vaccine" ? "💉" : p.kind === "indicator" ? "🌡️" : "🧪",
+        color: "#22C55E",
+        section_name: p.kind === "vaccine" ? "Утро" : "День",
+        habit_type: p.input_mode === "boolean" ? "Boolean" : "Real",
+        goal: p.input_mode === "scale_1_10" ? 10 : 1,
+        step: 1,
+        unit: p.input_mode === "scale_1_10" ? "балл" : (isEn() ? "times" : "раз"),
+        repeat_rrule: "RRULE:FREQ=DAILY",
+        start_date: null,
+        target_days: null,
+        reminders: [],
+        encouragement: p.why || null,
+        auto_journal: true,
+        jedi_kind: p.kind,
+        input_mode: p.input_mode,
+      });
+      await store.notifyMutated({ sync: true, invalidate: true, habits: true });
+      selectedUid = saved.uid;
+      store.showToast(isEn() ? `Added "${p.title}"` : `Добавлено: «${p.title}»`);
+    } catch (err) {
+      store.showToast(String(err));
+    }
+  }
+
+  async function saveGratitudeLine(e: Event) {
+    e.preventDefault();
+    savingGratitude = true;
+    try {
+      const base = todayReflection ?? {
+        day_key: store.todayKey,
+        gratitude_yesterday: "",
+        morning_freshness: null,
+        subjective_minute_sec: null,
+        inbox_zero_reached: false,
+        no_list_day: false,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      };
+      const saved = await api.saveJediReflection({
+        ...base,
+        gratitude_yesterday: gratitudeDraft.trim(),
+        updated_at: Date.now(),
+      });
+      todayReflection = saved;
+      store.jediTodayReflection = saved;
+      store.showToast(t("save"));
+    } catch (err) {
+      console.warn("[jedi] saveJediReflection failed:", err);
+      store.showToast(String(err));
+    } finally {
+      savingGratitude = false;
+    }
+  }
+
+  async function openJoyMapNote() {
+    try {
+      const title = isEn() ? "Joy Map" : "Карта радости";
+      const rows = await api.querySmartView({ kind: "notes" }, 200, 0);
+      const found = rows.find((x) => x.title.toLowerCase().includes("карта радости") || x.title.toLowerCase().includes("joy map"));
+      if (found) {
+        store.activeTab = "tasks";
+        void store.selectItem(found.uid);
+        return;
+      }
+      const created = await api.quickAdd(title, { ignoreViewContext: true });
+      if (created) {
+        await api.convertItemKind(created.uid, "note");
+        await store.refreshAfterMutation(created.uid);
+        store.activeTab = "tasks";
+        void store.selectItem(created.uid);
+      }
+    } catch (err) {
+      console.warn("[jedi] openJoyMapNote failed:", err);
+      store.showToast(String(err));
+    }
+  }
+
+  async function setIndicatorValue(h: HabitViewDto, rawVal: number) {
+    const val = Number.isFinite(rawVal) ? Math.max(0, rawVal) : 0;
+    try {
+      store.habits = await api.setHabitCheckinValue(h.uid, todayStamp, val);
+      await store.notifyMutated({ sync: true, invalidate: true, habits: true });
+    } catch (err) {
+      console.warn("[jedi] setIndicatorValue failed:", err);
+      store.showToast(String(err));
+    }
+  }
 
   let calYear = $state(new Date().getFullYear());
   let calMonth = $state(new Date().getMonth() + 1);
@@ -77,7 +217,21 @@
     showArchived ? store.habits : store.habits.filter((h) => h.status === "active"),
   );
 
+  let observationsCount = $derived(
+    visibleHabits.reduce((sum, h) => sum + h.last_7_days.filter((d) => d.done).length, 0),
+  );
+
   let sections = $derived.by(() => {
+    if (experimentMode) {
+      const vaccines = visibleHabits.filter((h) => h.jedi_kind === "vaccine");
+      const indicators = visibleHabits.filter((h) => h.jedi_kind === "indicator");
+      const practices = visibleHabits.filter((h) => h.jedi_kind !== "vaccine" && h.jedi_kind !== "indicator");
+      const out: [string, HabitViewDto[]][] = [];
+      if (vaccines.length > 0) out.push([t("jediVaccines"), vaccines]);
+      if (indicators.length > 0) out.push([t("jediIndicators"), indicators]);
+      out.push([`${t("jediPracticesExp")} · ${t("jediPracticesHint")}`, practices]);
+      return out;
+    }
     const map = new Map<string, HabitViewDto[]>();
     for (const h of visibleHabits) {
       const k = h.section_name ?? t("habitOther");
@@ -261,8 +415,11 @@
         >
           <Icon name="menu" size={20} />
         </button>
-        <h2>{t("habits")}</h2>
-        <button class="arch-btn" onclick={() => (showArchived = !showArchived)}>
+        <h2>{experimentMode ? t("jediExperimentDiary") : t("habits")}</h2>
+        <button class="arch-btn nowrap-pill" onclick={() => (experimentMode = !experimentMode)}>
+          {experimentMode ? t("habits") : t("jediExperimentDiary")}
+        </button>
+        <button class="arch-btn nowrap-pill" onclick={() => (showArchived = !showArchived)}>
           {showArchived ? t("active") : t("all")}
         </button>
       </div>
@@ -286,6 +443,15 @@
     </header>
 
     <div class="habits-list">
+      {#if experimentMode}
+        <div class="jedi-habits-toolbar">
+          <button class="arch-btn nowrap-pill" onclick={() => void openLibraryModal()}>{t("jediLibraryBtn")}</button>
+          <button class="arch-btn nowrap-pill" onclick={() => void openJoyMapNote()}>{t("jediJoyMapBtn")}</button>
+        </div>
+        <div class="jedi-obs-banner">
+          {t("jediObservations14d").replace("{n}", String(observationsCount))}
+        </div>
+      {/if}
       {#if visibleHabits.length === 0}
         <div class="empty-h">{t("noHabitsEmpty")}</div>
       {:else}
@@ -349,10 +515,28 @@
                   <div class="h-main">
                     <div class="h-name">{h.name}</div>
                     <div class="h-sub tabular">
-                      {h.total_checkins} {t("daysShort")} · {t("goalShort")} {h.goal} {fmtHabitUnit(h.unit)}
-                      {#if h.current_streak > 0} · 🔥 {h.current_streak}{/if}
+                      {#if experimentMode}
+                        {h.jedi_kind === "vaccine" ? t("jediVaccines") : h.jedi_kind === "indicator" ? t("jediIndicators") : `${h.total_checkins} ${t("daysShort")}`}
+                      {:else}
+                        {h.total_checkins} {t("daysShort")} · {t("goalShort")} {h.goal} {fmtHabitUnit(h.unit)}
+                        {#if h.current_streak > 0} · 🔥 {h.current_streak}{/if}
+                      {/if}
                     </div>
                   </div>
+
+                  {#if experimentMode && (h.input_mode === "scale_1_10" || h.input_mode === "number")}
+                    <div class="h-ind-input" role="presentation" onclick={(e) => e.stopPropagation()}>
+                      <input
+                        type="number"
+                        min={h.input_mode === "scale_1_10" ? 0 : 0}
+                        max={h.input_mode === "scale_1_10" ? 10 : 9999}
+                        step={h.input_mode === "scale_1_10" ? 1 : "any"}
+                        value={h.today_value || ""}
+                        placeholder={h.input_mode === "scale_1_10" ? "1–10" : "0"}
+                        onchange={(e) => void setIndicatorValue(h, Number((e.currentTarget as HTMLInputElement).value))}
+                      />
+                    </div>
+                  {/if}
 
                   <div class="h-week" role="presentation" onclick={(e) => e.stopPropagation()}>
                     {#each h.last_7_days as day (day.stamp)}
@@ -374,6 +558,21 @@
             {/if}
           </div>
         {/each}
+      {/if}
+
+      {#if experimentMode}
+        <form class="jedi-gratitude-bar" onsubmit={saveGratitudeLine}>
+          <label class="jedi-grat-lbl" for="jedi-grat-inp">{t("jediGratitudeLabel")}</label>
+          <div class="jedi-grat-row">
+            <input
+              id="jedi-grat-inp"
+              type="text"
+              bind:value={gratitudeDraft}
+              placeholder={t("jediGratitudePlaceholder")}
+            />
+            <button type="submit" class="j-save-btn" disabled={savingGratitude}>{t("save")}</button>
+          </div>
+        </form>
       {/if}
     </div>
   </div>
@@ -458,7 +657,7 @@
         </div>
       </div>
 
-      <!-- 6 KPI cards (2x3 grid) -->
+      <!-- KPI cards (hide streaks & % in Experiment Diary mode) -->
       <div class="kpi-six">
         <div class="k-card">
           <span class="k-lbl">{t("monthlyCheckins")}</span>
@@ -468,18 +667,20 @@
           <span class="k-lbl">{t("totalCheckins")}</span>
           <strong class="k-val tabular">{h.total_checkins}</strong>
         </div>
-        <div class="k-card">
-          <span class="k-lbl">{t("monthlyRate")}</span>
-          <strong class="k-val tabular" style="color: {accentCol};">{(md?.monthly_rate_pct ?? 0).toFixed(1)}%</strong>
-        </div>
-        <div class="k-card">
-          <span class="k-lbl">{t("currentStreak")}</span>
-          <strong class="k-val tabular">{h.current_streak}</strong>
-        </div>
-        <div class="k-card">
-          <span class="k-lbl">{t("bestStreak")}</span>
-          <strong class="k-val tabular">{md?.best_streak ?? h.current_streak}</strong>
-        </div>
+        {#if !experimentMode}
+          <div class="k-card">
+            <span class="k-lbl">{t("monthlyRate")}</span>
+            <strong class="k-val tabular" style="color: {accentCol};">{(md?.monthly_rate_pct ?? 0).toFixed(1)}%</strong>
+          </div>
+          <div class="k-card">
+            <span class="k-lbl">{t("currentStreak")}</span>
+            <strong class="k-val tabular">{h.current_streak}</strong>
+          </div>
+          <div class="k-card">
+            <span class="k-lbl">{t("bestStreak")}</span>
+            <strong class="k-val tabular">{md?.best_streak ?? h.current_streak}</strong>
+          </div>
+        {/if}
         <div class="k-card">
           <span class="k-lbl">{t("goalShort")}</span>
           <strong class="k-val tabular">{Math.round(md?.monthly_volume ?? 0)} / {Math.round(md?.total_volume ?? 0)}</strong>
@@ -603,7 +804,137 @@
   }}
 />
 
+{#if libraryOpen}
+  <div class="jedi-lib-backdrop" role="presentation" onclick={() => (libraryOpen = false)}>
+    <div
+      class="jedi-lib-modal hairline-panel"
+      role="dialog"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.key === "Escape" && (libraryOpen = false)}
+    >
+      <div class="sc-head">
+        <strong>{t("jediLibraryBtn")}</strong>
+        <button type="button" class="hd-btn" onclick={() => (libraryOpen = false)}><Icon name="close" size={14} /></button>
+      </div>
+      <div class="jedi-lvl-row">
+        <button type="button" class="arch-btn" class:active={libraryLevelFilter === 0} onclick={() => (libraryLevelFilter = 0)}>
+          {t("all")}
+        </button>
+        {#each [1, 2, 3, 4, 5] as lvl (lvl)}
+          <button type="button" class="arch-btn" class:active={libraryLevelFilter === lvl} onclick={() => (libraryLevelFilter = lvl)}>
+            {isEn() ? `Lv ${lvl}` : `Ур. ${lvl}`}
+          </button>
+        {/each}
+      </div>
+      <div class="jedi-lib-list">
+        {#each (libraryData?.practices ?? []).filter((p) => libraryLevelFilter === 0 || p.level === libraryLevelFilter) as p (p.id)}
+          <div class="jedi-lib-card">
+            <div class="jedi-lib-meta">
+              <strong>{p.title}</strong>
+              <span class="h-sub">
+                {isEn() ? `Lv ${p.level}` : `Ур. ${p.level}`} · {p.kind === "vaccine" ? t("jediVaccines") : p.kind === "indicator" ? t("jediIndicators") : t("jediPracticesExp")}
+              </span>
+              <span class="jedi-lib-why">{p.why}</span>
+            </div>
+            <button type="button" class="add-habit-btn" onclick={() => void addPracticeToDiary(p)}>
+              {t("jediAddToDiary")}
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
+  .jedi-habits-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .nowrap-pill {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .jedi-obs-banner {
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .h-ind-input input {
+    width: 64px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    color: var(--ink-primary);
+    font-size: 12px;
+    text-align: center;
+  }
+  .jedi-gratitude-bar {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .jedi-grat-lbl { font-size: 12px; font-weight: 600; color: var(--ink-secondary); }
+  .jedi-grat-row { display: flex; gap: 6px; }
+  .jedi-grat-row input {
+    flex: 1;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .jedi-lib-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 8, 0.72);
+    display: grid;
+    place-items: center;
+    z-index: 240;
+  }
+  .jedi-lib-modal {
+    width: min(620px, 94vw);
+    max-height: 82vh;
+    background: var(--bg-elevated);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .jedi-lvl-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .arch-btn.active { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); }
+  .jedi-lib-list {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 4px;
+  }
+  .jedi-lib-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+  }
+  .jedi-lib-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .jedi-lib-why { font-size: 11.5px; color: var(--ink-muted); }
   .habits-shell {
     flex: 1;
     display: flex;
@@ -759,8 +1090,12 @@
     color: #fff;
     font-weight: 700;
   }
-  .today-chk-btn {
-    width: auto !important;
+  .hd-btn.today-chk-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    width: auto;
     padding: 0 9px;
     gap: 4px;
     font-size: 11.5px;

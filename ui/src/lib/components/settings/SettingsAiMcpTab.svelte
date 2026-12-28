@@ -10,7 +10,8 @@
     type RemoteAiWorkerStatusDto,
     type RuntimePathsDto,
   } from "../../api";
-  import { isEn } from "../../i18n.svelte";
+  import { isEn, t } from "../../i18n.svelte";
+  import { JEDI_MCP_HOOK_MARKDOWN } from "../../jedi";
   import { platform } from "../../platform.svelte";
   import { store } from "../../store.svelte";
 
@@ -551,6 +552,16 @@
             }}
           >
             {isEn() ? "Copy HTTP JSON" : "Копировать HTTP JSON"}
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            onclick={async () => {
+              await navigator.clipboard?.writeText(JEDI_MCP_HOOK_MARKDOWN);
+              store.showToast(isEn() ? "Jedi Anchor Hook copied" : "Джедайский Хук скопирован");
+            }}
+          >
+            {t("jediCopyMcpHook")}
           </button>
         </div>
       </div>

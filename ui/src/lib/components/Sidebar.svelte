@@ -46,13 +46,22 @@
   let listEditorOpen = $state(false);
   let editingListModal = $state<ListDto | null>(null);
   let collapsedFolders = $state<Record<string, boolean>>({});
+  let peopleExpanded = $state(false);
   let creatingTag = $state(false);
+
+  let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let hideSidebarCounts = $derived(jediEnabled && Boolean(store.appPrefs.jedi_hide_sidebar_counts));
 
   let folderGroupedLists = $derived.by(() => {
     const lists = store.sidebar?.lists ?? [];
     const ungrouped: ListDto[] = [];
+    const peopleAgenda: ListDto[] = [];
     const folderMap = new Map<string, ListDto[]>();
     for (const lst of lists) {
+      if (jediEnabled && lst.list_role === "people_agenda") {
+        peopleAgenda.push(lst);
+        continue;
+      }
       const f = lst.folder_name?.trim();
       if (f) {
         const arr = folderMap.get(f) ?? [];
@@ -64,6 +73,7 @@
     }
     return {
       ungrouped,
+      peopleAgenda,
       folders: Array.from(folderMap.entries()).map(([name, items]) => ({ name, items })),
       folderNames: Array.from(folderMap.keys()),
     };
@@ -1015,7 +1025,9 @@
               </span>
               <span class="nav-right">
                 <span class="dot" style="background: {ptag.color || 'var(--accent)'}"></span>
-                <span class="count tabular">{ptag.open_count > 0 ? ptag.open_count : ""}</span>
+                {#if !hideSidebarCounts}
+                  <span class="count tabular">{ptag.open_count > 0 ? ptag.open_count : ""}</span>
+                {/if}
               </span>
             </button>
           {/each}
@@ -1033,7 +1045,7 @@
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "today" }, token: "today", label: t("today") })}
               >
                 <span class="nav-label"><Icon name="sun" size={15} /> <span>{t("today")}</span></span>
-                <span class="count tabular">{store.sidebar?.today ?? 0}</span>
+                <span class="count tabular">{jediEnabled ? (store.jediMetrics?.must_today_count ?? store.sidebar?.today ?? 0) : (store.sidebar?.today ?? 0)}</span>
               </button>
             {/if}
             {#if isSmartVisible("tomorrow", store.sidebar?.tomorrow ?? 0)}
@@ -1044,7 +1056,7 @@
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "tomorrow" }, token: "tomorrow", label: t("tomorrow") })}
               >
                 <span class="nav-label"><Icon name="sunrise" size={15} /> <span>{t("tomorrow")}</span></span>
-                <span class="count tabular">{store.sidebar?.tomorrow ?? 0}</span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.tomorrow ?? 0}</span>{/if}
               </button>
             {/if}
             {#if isSmartVisible("next7_days", store.sidebar?.next_7_days ?? 0)}
@@ -1055,7 +1067,7 @@
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "next7_days" }, token: "next7_days", label: t("next7Days") })}
               >
                 <span class="nav-label"><Icon name="calendar-week" size={15} /> <span>{t("next7Days")}</span></span>
-                <span class="count tabular">{store.sidebar?.next_7_days ?? 0}</span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.next_7_days ?? 0}</span>{/if}
               </button>
             {/if}
             {#if isSmartVisible("inbox", store.sidebar?.inbox ?? 0)}
@@ -1069,6 +1081,17 @@
                 <span class="count tabular">{store.sidebar?.inbox ?? 0}</span>
               </button>
             {/if}
+            {#if jediEnabled && isSmartVisible("projects", store.jediMetrics?.active_projects_count ?? 0)}
+              <button
+                class="nav-item"
+                class:active={isViewActive({ kind: "projects" })}
+                onclick={() => openTasksView({ kind: "projects" })}
+                oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "projects" }, token: "projects", label: t("jediProjects") })}
+              >
+                <span class="nav-label"><Icon name="folder" size={15} /> <span>{t("jediProjects")}</span></span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.jediMetrics?.active_projects_count ?? 0}</span>{/if}
+              </button>
+            {/if}
             {#if store.appPrefs.enabled_modules.notes && isSmartVisible("notes", store.sidebar?.notes ?? 0)}
               <button
                 class="nav-item"
@@ -1077,7 +1100,7 @@
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "notes" }, token: "notes", label: t("notes") })}
               >
                 <span class="nav-label"><Icon name="note" size={15} /> <span>{t("notes")}</span></span>
-                <span class="count tabular">{store.sidebar?.notes ?? 0}</span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.notes ?? 0}</span>{/if}
               </button>
             {/if}
             {#if isSmartVisible("all_open", store.sidebar?.all_open ?? 0)}
@@ -1088,7 +1111,7 @@
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "all_open" }, token: "all_open", label: t("allOpen") })}
               >
                 <span class="nav-label"><Icon name="layers" size={15} /> <span>{t("allOpen")}</span></span>
-                <span class="count tabular">{store.sidebar?.all_open ?? 0}</span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.all_open ?? 0}</span>{/if}
               </button>
             {/if}
           </div>
@@ -1139,7 +1162,7 @@
                       <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>
                     {/if}
                   </span>
-                  <span class="count tabular">{lst.open_count}</span>
+                  {#if !hideSidebarCounts}<span class="count tabular">{lst.open_count}</span>{/if}
                 </button>
               {/each}
               {#each folderGroupedLists.folders as fld (fld.name)}
@@ -1152,7 +1175,7 @@
                     <Icon name={collapsedFolders[fld.name] ? "chevron-right" : "chevron-down"} size={11} />
                     <Icon name="folder" size={13} color="var(--accent-text)" />
                     <span class="truncate">{fld.name}</span>
-                    <span class="count tabular">{fld.items.reduce((s, x) => s + x.open_count, 0)}</span>
+                    {#if !hideSidebarCounts}<span class="count tabular">{fld.items.reduce((s, x) => s + x.open_count, 0)}</span>{/if}
                   </button>
                   {#if !collapsedFolders[fld.name]}
                     <div class="folder-kids">
@@ -1182,13 +1205,55 @@
                               <span class="pin-mini" title={isEn() ? "List protected by AI shield" : "Список защищён щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>
                             {/if}
                           </span>
-                          <span class="count tabular">{lst.open_count}</span>
+                          {#if !hideSidebarCounts}<span class="count tabular">{lst.open_count}</span>{/if}
                         </button>
                       {/each}
                     </div>
                   {/if}
                 </div>
               {/each}
+              {#if folderGroupedLists.peopleAgenda.length > 0}
+                <div class="folder-block">
+                  <button
+                    type="button"
+                    class="folder-row"
+                    onclick={() => (peopleExpanded = !peopleExpanded)}
+                  >
+                    <Icon name={peopleExpanded ? "chevron-down" : "chevron-right"} size={11} />
+                    <span class="truncate">{t("jediPeopleSection")}</span>
+                    {#if !hideSidebarCounts}
+                      <span class="count tabular">{folderGroupedLists.peopleAgenda.reduce((s, x) => s + x.open_count, 0)}</span>
+                    {/if}
+                  </button>
+                  {#if peopleExpanded}
+                    <div class="folder-kids">
+                      {#each folderGroupedLists.peopleAgenda as lst (lst.uid)}
+                        <button
+                          class="nav-item"
+                          class:active={isViewActive({ kind: "list", uid: lst.uid })}
+                          onclick={() => openTasksView({ kind: "list", uid: lst.uid })}
+                          oncontextmenu={(e) =>
+                            openSidebarCtx(e, {
+                              kind: "list",
+                              view: { kind: "list", uid: lst.uid },
+                              token: `list:${lst.uid}`,
+                              label: lst.name,
+                              list: lst,
+                            })
+                          }
+                        >
+                          <span class="nav-label">
+                            <span class="dot" style="background: {lst.color || 'var(--ink-muted)'}"></span>
+                            {#if lst.icon}<span class="list-ico">{lst.icon}</span>{/if}
+                            <span class="truncate">{lst.name}</span>
+                          </span>
+                          {#if !hideSidebarCounts}<span class="count tabular">{lst.open_count}</span>{/if}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
 
@@ -1347,7 +1412,7 @@
                     </span>
                     <span class="nav-right">
                       <span class="dot" style="background: {node.tag.color || 'var(--ink-muted)'}"></span>
-                      <span class="count tabular">{node.tag.open_count > 0 ? node.tag.open_count : ""}</span>
+                      {#if !hideSidebarCounts}<span class="count tabular">{node.tag.open_count > 0 ? node.tag.open_count : ""}</span>{/if}
                     </span>
                   </div>
                 {/each}
@@ -1462,7 +1527,7 @@
           oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "completed" }, token: "completed", label: t("completed") })}
         >
           <span class="nav-label"><Icon name="check-circle" size={15} /> <span>{t("completed")}</span></span>
-          <span class="count tabular">{store.sidebar?.completed ?? 0}</span>
+          {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.completed ?? 0}</span>{/if}
         </button>
       {/if}
       {#if isSmartVisible("cancelled", store.sidebar?.cancelled ?? 0)}
@@ -1473,7 +1538,7 @@
           oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "cancelled" }, token: "cancelled", label: t("cancelled") })}
         >
           <span class="nav-label"><Icon name="ban" size={15} /> <span>{t("cancelled")}</span></span>
-          <span class="count tabular">{store.sidebar?.cancelled ?? 0}</span>
+          {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.cancelled ?? 0}</span>{/if}
         </button>
       {/if}
       {#if isSmartVisible("trash", store.sidebar?.trash ?? 0)}
@@ -1484,7 +1549,7 @@
           oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "trash" }, token: "trash", label: t("trash") })}
         >
           <span class="nav-label"><Icon name="trash" size={15} /> <span>{t("trash")}</span></span>
-          <span class="count tabular">{store.sidebar?.trash ?? 0}</span>
+          {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.trash ?? 0}</span>{/if}
         </button>
       {/if}
     </div>

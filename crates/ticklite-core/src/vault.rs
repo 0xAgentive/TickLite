@@ -48,9 +48,9 @@ impl Database {
         let tx = self.conn.transaction()?;
         {
             let mut stmt_list = tx.prepare_cached(
-                "INSERT INTO lists(uid, source, source_id, name, kind, color, view_mode, archived, sort_order, icon, folder_name, smart_list_visibility, ai_protected)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, kind=excluded.kind, color=excluded.color, view_mode=excluded.view_mode, archived=excluded.archived, sort_order=excluded.sort_order, icon=excluded.icon, folder_name=excluded.folder_name, smart_list_visibility=excluded.smart_list_visibility, ai_protected=excluded.ai_protected",
+                "INSERT INTO lists(uid, source, source_id, name, kind, color, view_mode, archived, sort_order, icon, folder_name, smart_list_visibility, ai_protected, list_role, is_work_scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, kind=excluded.kind, color=excluded.color, view_mode=excluded.view_mode, archived=excluded.archived, sort_order=excluded.sort_order, icon=excluded.icon, folder_name=excluded.folder_name, smart_list_visibility=excluded.smart_list_visibility, ai_protected=excluded.ai_protected, list_role=excluded.list_role, is_work_scope=excluded.is_work_scope",
             )?;
             let mut stmt_section = tx.prepare_cached(
                 "INSERT INTO sections(uid, list_uid, name, sort_order)
@@ -68,13 +68,15 @@ impl Database {
                     list_uid, list_name, section_uid, section_name, parent_uid, children_uids_json,
                     priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone,
                     repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
-                    created_at, updated_at, completed_at, deleted_at, vault_rel_path, ai_protected
+                    created_at, updated_at, completed_at, deleted_at, vault_rel_path, ai_protected,
+                    jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                     ?25, ?26, ?27, ?28, ?29,
-                    ?30, ?31, ?32, ?33, ?34, ?35
+                    ?30, ?31, ?32, ?33, ?34, ?35,
+                    ?36, ?37, ?38, ?39, ?40, ?41
                  )
                  ON CONFLICT(uid) DO UPDATE SET
                     status=excluded.status, title=excluded.title, desc_text=excluded.desc_text,
@@ -90,7 +92,10 @@ impl Database {
                     focus_sessions=excluded.focus_sessions, sort_order=excluded.sort_order,
                     created_at=excluded.created_at, updated_at=excluded.updated_at,
                     completed_at=excluded.completed_at, deleted_at=excluded.deleted_at,
-                    vault_rel_path=excluded.vault_rel_path, ai_protected=excluded.ai_protected",
+                    vault_rel_path=excluded.vault_rel_path, ai_protected=excluded.ai_protected,
+                    jedi_box=excluded.jedi_box, is_green=excluded.is_green, is_project=excluded.is_project,
+                    defer_until=excluded.defer_until, last_rephrased_at=excluded.last_rephrased_at,
+                    repeat_mode=excluded.repeat_mode",
             )?;
             let mut stmt_del_chk = tx.prepare_cached("DELETE FROM checklist_items WHERE item_uid = ?1")?;
             let mut stmt_chk = tx.prepare_cached(
@@ -108,9 +113,9 @@ impl Database {
                  ON CONFLICT(uid) DO UPDATE SET raw_name=excluded.raw_name, name=excluded.name, sort_order=excluded.sort_order",
             )?;
             let mut stmt_habit = tx.prepare_cached(
-                "INSERT INTO habits(uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at, icon, color, start_date, target_days, auto_journal)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, section_uid=excluded.section_uid, goal=excluded.goal, step=excluded.step, unit=excluded.unit, repeat_rrule=excluded.repeat_rrule, reminders_json=excluded.reminders_json, total_checkins=excluded.total_checkins, status=excluded.status, encouragement=excluded.encouragement, archived_at=excluded.archived_at, icon=excluded.icon, color=excluded.color, start_date=excluded.start_date, target_days=excluded.target_days, auto_journal=excluded.auto_journal",
+                "INSERT INTO habits(uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at, icon, color, start_date, target_days, auto_journal, jedi_kind, input_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                 ON CONFLICT(uid) DO UPDATE SET name=excluded.name, section_uid=excluded.section_uid, goal=excluded.goal, step=excluded.step, unit=excluded.unit, repeat_rrule=excluded.repeat_rrule, reminders_json=excluded.reminders_json, total_checkins=excluded.total_checkins, status=excluded.status, encouragement=excluded.encouragement, archived_at=excluded.archived_at, icon=excluded.icon, color=excluded.color, start_date=excluded.start_date, target_days=excluded.target_days, auto_journal=excluded.auto_journal, jedi_kind=excluded.jedi_kind, input_mode=excluded.input_mode",
             )?;
             let mut stmt_hchk = tx.prepare_cached(
                 "INSERT INTO habit_checkins(uid, habit_uid, stamp, value, goal, status, checkin_at, op_at)
@@ -144,7 +149,9 @@ impl Database {
                             l.icon,
                             l.folder_name,
                             l.smart_list_visibility,
-                            if l.ai_protected { 1 } else { 0 }
+                            if l.ai_protected { 1 } else { 0 },
+                            l.list_role,
+                            if l.is_work_scope { 1 } else { 0 }
                         ])?;
                     }
                     PortableEntity::Section(s) => {
@@ -212,7 +219,13 @@ impl Database {
                             it.completed_at,
                             it.deleted_at,
                             it.vault_rel_path,
-                            if it.ai_protected { 1 } else { 0 }
+                            if it.ai_protected { 1 } else { 0 },
+                            it.jedi_box,
+                            if it.is_green { 1 } else { 0 },
+                            if it.is_project { 1 } else { 0 },
+                            it.defer_until,
+                            it.last_rephrased_at,
+                            it.repeat_mode
                         ])?;
 
                         stmt_del_chk.execute([&it.uid])?;
@@ -274,7 +287,9 @@ impl Database {
                             h.color,
                             h.start_date,
                             h.target_days,
-                            if h.auto_journal { 1 } else { 0 }
+                            if h.auto_journal { 1 } else { 0 },
+                            h.jedi_kind,
+                            h.input_mode
                         ])?;
                     }
                     PortableEntity::HabitCheckin(hc) => {
@@ -345,7 +360,8 @@ impl Database {
         {
             let mut stmt = self.conn.prepare(
                 "SELECT uid, source, source_id, name, kind, color, view_mode, archived, sort_order,
-                        icon, folder_name, COALESCE(smart_list_visibility, 'all'), COALESCE(ai_protected, 0)
+                        icon, folder_name, COALESCE(smart_list_visibility, 'all'), COALESCE(ai_protected, 0),
+                        COALESCE(list_role, 'standard'), COALESCE(is_work_scope, 0)
                  FROM lists ORDER BY COALESCE(sort_order, 0) ASC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -364,6 +380,8 @@ impl Database {
                     folder_name: r.get(10)?,
                     smart_list_visibility: r.get::<_, String>(11).unwrap_or_else(|_| "all".into()),
                     ai_protected: r.get::<_, i64>(12).unwrap_or(0) != 0,
+                    list_role: r.get::<_, String>(13).unwrap_or_else(|_| "standard".into()),
+                    is_work_scope: r.get::<_, i64>(14).unwrap_or(0) != 0,
                 }))
             })?;
             for row in rows {
@@ -425,7 +443,8 @@ impl Database {
                         list_uid, list_name, section_uid, section_name, parent_uid, children_uids_json,
                         priority, pinned, tags_json, start_at, due_at, all_day, timezone,
                         repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
-                        created_at, updated_at, completed_at, deleted_at, vault_rel_path, COALESCE(ai_protected, 0)
+                        created_at, updated_at, completed_at, deleted_at, vault_rel_path, COALESCE(ai_protected, 0),
+                        jedi_box, COALESCE(is_green, 0), COALESCE(is_project, 0), defer_until, last_rephrased_at, COALESCE(repeat_mode, 'calendar')
                  FROM items",
             )?;
             let mut chk_stmt = self.conn.prepare(
@@ -478,6 +497,12 @@ impl Database {
                     checklist: Vec::new(),
                     attachments: Vec::new(),
                     ai_protected: r.get::<_, i64>(32).unwrap_or(0) != 0,
+                    jedi_box: r.get(33).unwrap_or(None),
+                    is_green: r.get::<_, i64>(34).unwrap_or(0) != 0,
+                    is_project: r.get::<_, i64>(35).unwrap_or(0) != 0,
+                    defer_until: r.get(36).unwrap_or(None),
+                    last_rephrased_at: r.get(37).unwrap_or(None),
+                    repeat_mode: r.get::<_, String>(38).unwrap_or_else(|_| "calendar".into()),
                 })
             })?;
 
@@ -537,7 +562,8 @@ impl Database {
         {
             let mut stmt = self.conn.prepare(
                 "SELECT uid, name, section_uid, habit_type, goal, step, unit, repeat_rrule, reminders_json, total_checkins, status, encouragement, created_at, archived_at,
-                        icon, color, start_date, target_days, COALESCE(auto_journal, 0)
+                        icon, color, start_date, target_days, COALESCE(auto_journal, 0),
+                        COALESCE(jedi_kind, 'practice'), COALESCE(input_mode, 'boolean')
                  FROM habits",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -563,6 +589,8 @@ impl Database {
                     start_date: r.get(16)?,
                     target_days: r.get(17)?,
                     auto_journal: r.get::<_, i64>(18).unwrap_or(0) != 0,
+                    jedi_kind: r.get::<_, String>(19).unwrap_or_else(|_| "practice".into()),
+                    input_mode: r.get::<_, String>(20).unwrap_or_else(|_| "boolean".into()),
                 }))
             })?;
             for row in rows {
@@ -1195,6 +1223,21 @@ impl Database {
         }
         if let Some(rr) = &det.repeat_rrule {
             md.push_str(&format!("repeat_rrule: {:?}\n", rr));
+        }
+        if det.repeat_mode != "calendar" {
+            md.push_str(&format!("repeat_mode: {}\n", det.repeat_mode));
+        }
+        if let Some(jb) = &det.jedi_box {
+            md.push_str(&format!("jedi_box: {jb}\n"));
+        }
+        if det.is_green {
+            md.push_str("is_green: true\n");
+        }
+        if det.is_project {
+            md.push_str("is_project: true\n");
+        }
+        if let Some(du) = det.defer_until {
+            md.push_str(&format!("defer_until: {du}\n"));
         }
         if !det.tags.is_empty() {
             md.push_str("tags:\n");
@@ -4206,6 +4249,7 @@ fn resolve_or_create_list_from_obsidian_path(
             view_mode: created.view_mode.clone(),
             folder_name: Some(folder.to_string()),
             smart_list_visibility: "all".into(),
+            ..Default::default()
         })
         .unwrap_or(created)
     } else {
@@ -4398,6 +4442,7 @@ mod tests {
             view_mode: None,
             folder_name: Some("Работа".into()),
             smart_list_visibility: "all".into(),
+            ..Default::default()
         })
         .unwrap();
 
