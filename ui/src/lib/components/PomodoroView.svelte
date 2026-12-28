@@ -1,9 +1,12 @@
 <script lang="ts">
-  import { api, isTauriRuntime, type FocusLogEntryDto } from "../api";
+  import { onDestroy, onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { api, isTauriRuntime, type FocusLogEntryDto, type JediTimerSnapshotDto, type PendingPomodoroSummaryDto } from "../api";
   import { formatDateByPrefs, formatTimeByPrefs, localDateTimeInput } from "../dateFormat";
   import { popoverScope } from "../popover.svelte";
   import { pinkNoise } from "../pinkNoise.svelte";
   import { isEn, localeCode, t } from "../i18n.svelte";
+  import { RELAX_STEPS_EN, RELAX_STEPS_RU } from "../jedi";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
@@ -118,11 +121,219 @@
     }, 300);
   }
   let fullscreen = $state(false);
-  let modeTab = $state<"pomo" | "stopwatch">("pomo");
+  let modeTab = $state<"pomo" | "stopwatch" | "brake" | "subj_min">("pomo");
   let stopConfirmOpen = $state(false);
+  let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let pendingSummary = $state<PendingPomodoroSummaryDto | null>(null);
+  let nextMeetingHint = $state<{ title: string; minsAway: number; recMins: 12 | 15 | 20 } | null>(null);
+  let auxTimer = $state<JediTimerSnapshotDto | null>(null);
+  let breathCount = $state(0);
+  let relaxIdx = $state(0);
+  let relaxAuto = $state(false);
+  let relaxAutoHandle: ReturnType<typeof setInterval> | null = null;
+  let subjRunning = $state(false);
+  let subjStartedAt = $state(0);
+  let subjResultSec = $state<number | null>(null);
+  let unlistenJediTick: UnlistenFn | null = null;
+  let unlistenJediDone: UnlistenFn | null = null;
+  let unlistenPomoDone: UnlistenFn | null = null;
+  let jediPomoDisposed = false;
+  let relaxSteps = $derived(isEn() ? RELAX_STEPS_EN : RELAX_STEPS_RU);
+
+  $effect(() => {
+    const tgt = store.jediPomoTargetTab;
+    if (tgt) {
+      modeTab = tgt;
+      store.jediPomoTargetTab = null;
+    }
+  });
+
+  $effect(() => {
+    if (relaxAuto && modeTab === "brake") {
+      if (!relaxAutoHandle) {
+        relaxAutoHandle = setInterval(() => {
+          relaxIdx = (relaxIdx + 1) % relaxSteps.length;
+        }, 30_000);
+      }
+    } else if (relaxAutoHandle) {
+      clearInterval(relaxAutoHandle);
+      relaxAutoHandle = null;
+    }
+  });
+
+  async function refreshNextMeetingHint() {
+    if (!jediEnabled) {
+      nextMeetingHint = null;
+      return;
+    }
+    try {
+      const nowMs = Date.now();
+      const endMs = nowMs + 45 * 60_000;
+      const [items, ext] = await Promise.all([
+        api.queryCalendarRange(nowMs, endMs, false),
+        api.listExternalCalendarEvents(nowMs, endMs),
+      ]);
+      const candidates: Array<{ title: string; startMs: number }> = [];
+      for (const it of items) {
+        if (it.all_day || !it.due_at) continue;
+        const ms = Date.parse(it.due_at);
+        if (!Number.isNaN(ms) && ms > nowMs) candidates.push({ title: it.title, startMs: ms });
+      }
+      for (const ev of ext) {
+        if (ev.all_day || !ev.start_at) continue;
+        const ms = Date.parse(ev.start_at);
+        if (!Number.isNaN(ms) && ms > nowMs) candidates.push({ title: ev.title, startMs: ms });
+      }
+      candidates.sort((a, b) => a.startMs - b.startMs);
+      const first = candidates[0];
+      if (!first) {
+        nextMeetingHint = null;
+        return;
+      }
+      const minsAway = Math.round((first.startMs - nowMs) / 60_000);
+      if (minsAway >= 12 && minsAway <= 30) {
+        const recMins: 12 | 15 | 20 = minsAway >= 23 ? 20 : minsAway >= 17 ? 15 : 12;
+        nextMeetingHint = { title: first.title, minsAway, recMins };
+      } else {
+        nextMeetingHint = null;
+      }
+    } catch {
+      nextMeetingHint = null;
+    }
+  }
+
+  async function hydrateJediPomoState() {
+    if (!isTauriRuntime()) return;
+    try {
+      const [pSum, tSnap, tun] = await Promise.all([
+        api.getPendingPomodoroSummary(),
+        api.getJediTimer(),
+        api.getJediFocusTunnelState(),
+      ]);
+      if (pSum && (pSum.kind === "pomo_focus" || pSum.kind === "brake_15m" || pSum.kind === "silence_2m" || pSum.kind === "silence_4m")) {
+        pendingSummary = pSum;
+      }
+      if (tSnap && tSnap.running && (tSnap.kind === "brake_15m" || tSnap.kind === "silence_2m" || tSnap.kind === "silence_4m")) {
+        auxTimer = tSnap;
+      }
+      store.jediFocusTunnelActive = Boolean(tun);
+    } catch {
+      // ignore
+    }
+  }
+
+  onMount(() => {
+    void hydrateJediPomoState();
+    void refreshNextMeetingHint();
+    if (isTauriRuntime()) {
+      void listen<JediTimerSnapshotDto>("jedi:timer_tick", (ev) => {
+        const s = ev.payload;
+        if (s && (s.kind === "brake_15m" || s.kind === "silence_2m" || s.kind === "silence_4m")) {
+          auxTimer = s.running ? s : null;
+        }
+      }).then((fn) => {
+        if (jediPomoDisposed) fn();
+        else unlistenJediTick = fn;
+      });
+      void listen<PendingPomodoroSummaryDto>("jedi:timer_done", (ev) => {
+        const s = ev.payload;
+        if (s && (s.kind === "brake_15m" || s.kind === "silence_2m" || s.kind === "silence_4m")) {
+          auxTimer = null;
+          pendingSummary = s;
+        }
+      }).then((fn) => {
+        if (jediPomoDisposed) fn();
+        else unlistenJediDone = fn;
+      });
+      void listen<PendingPomodoroSummaryDto>("pomo:completed", () => {
+        void api.getPendingPomodoroSummary().then((s) => {
+          if (s) pendingSummary = s;
+        }).catch(() => {});
+      }).then((fn) => {
+        if (jediPomoDisposed) fn();
+        else unlistenPomoDone = fn;
+      });
+    }
+  });
+
+  onDestroy(() => {
+    jediPomoDisposed = true;
+    if (relaxAutoHandle) clearInterval(relaxAutoHandle);
+    unlistenJediTick?.();
+    unlistenJediDone?.();
+    unlistenPomoDone?.();
+  });
+
+  $effect(() => {
+    if (active && jediEnabled) {
+      void refreshNextMeetingHint();
+      void hydrateJediPomoState();
+    }
+  });
+
+  async function setPomoDurationMins(mins: number) {
+    if (!store.focus) return;
+    store.focus = await api.updateFocusConfig({ ...store.focus.config, pomo_minutes: mins });
+  }
+
+  async function toggleFocusTunnel() {
+    const next = !store.jediFocusTunnelActive;
+    try {
+      store.jediFocusTunnelActive = await api.toggleJediFocusTunnel(next);
+    } catch (err) {
+      store.showToast(String(err));
+    }
+  }
+
+  async function dismissPendingSum() {
+    pendingSummary = null;
+    try {
+      await api.dismissPendingPomodoroSummary();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function startAux(kind: "brake_15m" | "silence_2m" | "silence_4m", secs: number, label: string) {
+    breathCount = 0;
+    try {
+      auxTimer = await api.startJediTimer(kind, secs, null, label);
+    } catch (err) {
+      store.showToast(String(err));
+    }
+  }
+
+  async function stopAux() {
+    try {
+      await api.stopJediTimer();
+    } catch {
+      // ignore
+    }
+    auxTimer = null;
+  }
+
+  async function toggleSubjMinute() {
+    if (!subjRunning) {
+      subjStartedAt = performance.now();
+      subjRunning = true;
+      subjResultSec = null;
+      return;
+    }
+    const elapsed = Math.round(((performance.now() - subjStartedAt) / 1000) * 10) / 10;
+    subjRunning = false;
+    subjResultSec = elapsed;
+    try {
+      const cur = await api.getJediReflection(store.todayKey);
+      await api.saveJediReflection({ ...cur, day_key: store.todayKey, subjective_minute_sec: elapsed });
+      await store.refreshJediState();
+    } catch (err) {
+      console.warn("[jedi] save subjective_minute_sec failed:", err);
+    }
+  }
 
   $effect(() => {
     const fm = store.focus?.mode;
+    if (modeTab === "brake" || modeTab === "subj_min") return;
     if (fm === "stopwatch") modeTab = "stopwatch";
     else if (fm) modeTab = "pomo";
   });
@@ -181,7 +392,11 @@
 
   let pendingModeSwitch = $state<"pomo" | "stopwatch" | null>(null);
 
-  function switchMode(m: "pomo" | "stopwatch") {
+  function switchMode(m: "pomo" | "stopwatch" | "brake" | "subj_min") {
+    if (m === "brake" || m === "subj_min") {
+      modeTab = m;
+      return;
+    }
     const f = store.focus;
     const isTargetStopwatch = m === "stopwatch";
     const currentlyStopwatch = f?.mode === "stopwatch";
@@ -256,10 +471,21 @@
   onpointerup={onSplitUp}
   onpointercancel={onSplitUp}
   onkeydown={(e) => {
-    if (!active || fullscreen || platform.caps.is_mobile) return;
+    if (!active) return;
+    const tgt = e.target as HTMLElement | null;
+    const isInput = tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable);
+    if (pendingSummary && e.key === "Escape") {
+      void dismissPendingSum();
+      return;
+    }
+    if (modeTab === "subj_min" && (e.code === "Space" || e.key === " ") && !isInput) {
+      e.preventDefault();
+      void toggleSubjMinute();
+      return;
+    }
+    if (fullscreen || platform.caps.is_mobile) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === "\\" || e.code === "Backslash")) {
-      const tgt = e.target as HTMLElement | null;
-      if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable)) return;
+      if (isInput) return;
       e.preventDefault();
       toggleRightCollapsed();
     }
@@ -282,6 +508,10 @@
         <div class="seg">
           <button class:active={modeTab === "pomo"} onclick={() => switchMode("pomo")}>{t("pomoShort")}</button>
           <button class:active={modeTab === "stopwatch"} onclick={() => switchMode("stopwatch")}>{t("stopwatch")}</button>
+          {#if jediEnabled}
+            <button class:active={modeTab === "brake"} onclick={() => switchMode("brake")}>{t("jediBrakeTab")}</button>
+            <button class:active={modeTab === "subj_min"} onclick={() => switchMode("subj_min")}>{t("jediSubjMinTab")}</button>
+          {/if}
         </div>
         <div
           class="left-actions"
@@ -331,6 +561,137 @@
         </div>
       </div>
 
+      {#if pendingSummary}
+        <div class="jedi-pomo-sum-card">
+          <div class="jps-head">
+            <strong>{pendingSummary.kind === "pomo_focus" ? `🍅 ${t("jediPomoSummaryTitle")}` : `✓ ${pendingSummary.item_title || t("done")}`}</strong>
+            <button type="button" class="jps-x" onclick={() => void dismissPendingSum()}>×</button>
+          </div>
+          {#if pendingSummary.kind === "pomo_focus"}
+            <div class="jps-sub">{pendingSummary.item_title || t("freeFocus")} · {Math.round(pendingSummary.duration_secs / 60)}{t("focusMinutesShort")}</div>
+            <div class="jps-btns">
+              {#if pendingSummary.item_uid}
+                <button
+                  type="button"
+                  class="sec-pill"
+                  onclick={async () => {
+                    if (pendingSummary?.item_uid) await store.toggleComplete(pendingSummary.item_uid);
+                    await dismissPendingSum();
+                  }}
+                >✅ {isEn() ? "Done" : "Выполнена"}</button>
+                <button
+                  type="button"
+                  class="sec-pill"
+                  onclick={async () => {
+                    const uid = pendingSummary?.item_uid;
+                    await dismissPendingSum();
+                    if (uid) {
+                      store.activeTab = "tasks";
+                      await store.selectItem(uid);
+                    }
+                  }}
+                >➡️ {isEn() ? "Next step" : "Следующий шаг"}</button>
+              {/if}
+              <button
+                type="button"
+                class="sec-pill"
+                onclick={async () => {
+                  const uid = pendingSummary?.item_uid ?? undefined;
+                  const title = pendingSummary?.item_title ?? undefined;
+                  await dismissPendingSum();
+                  await act("start_focus", uid, title);
+                }}
+              >🍅 {isEn() ? "Another pomo" : "Ещё помидор"}</button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if modeTab === "brake"}
+        <div class="jedi-aux-pane">
+          <div class="jedi-aux-card">
+            <strong>🛑 {isEn() ? "Conscious Brake (15m + 20 breaths)" : "Осознанный тормоз (15м + 20 вдохов)"}</strong>
+            <div class="jedi-aux-row">
+              {#if auxTimer && auxTimer.kind === "brake_15m"}
+                <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
+                <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
+              {:else}
+                <button type="button" class="sec-pill" onclick={() => void startAux("brake_15m", 900, isEn() ? "Conscious Brake" : "Осознанный тормоз")}>15м {t("start")}</button>
+              {/if}
+              <button type="button" class="sec-pill tabular" onclick={() => (breathCount = Math.min(20, breathCount + 1))}>
+                {isEn() ? "Breaths" : "Вдохов"}: {breathCount}/20
+              </button>
+              {#if breathCount > 0}
+                <button type="button" class="sec-pill" onclick={() => (breathCount = 0)}>{t("reset")}</button>
+              {/if}
+            </div>
+          </div>
+
+          <div class="jedi-aux-card silence-card">
+            <strong>🧘 {isEn() ? "Silence (2m / 4m)" : "Тишина (2м / 4м)"}</strong>
+            <div class="jedi-aux-row">
+              {#if auxTimer && (auxTimer.kind === "silence_2m" || auxTimer.kind === "silence_4m")}
+                <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
+                <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
+              {:else}
+                <button type="button" class="sec-pill" onclick={() => void startAux("silence_2m", 120, isEn() ? "Silence 2m" : "Тишина 2м")}>2м</button>
+                <button type="button" class="sec-pill" onclick={() => void startAux("silence_4m", 240, isEn() ? "Silence 4m" : "Тишина 4м")}>4м</button>
+              {/if}
+            </div>
+          </div>
+
+          <div class="jedi-aux-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>🌬️ {isEn() ? "Relax (8 steps)" : "Расслаблячка (8 шагов)"} ({relaxIdx + 1}/8)</strong>
+              <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:var(--ink-secondary);">
+                <input type="checkbox" bind:checked={relaxAuto} /> {isEn() ? "Auto 30s" : "Авто 30с"}
+              </label>
+            </div>
+            <p class="relax-step-txt">{relaxSteps[relaxIdx]}</p>
+            <div class="jedi-aux-row">
+              <button type="button" class="sec-pill" onclick={() => (relaxIdx = (relaxIdx - 1 + relaxSteps.length) % relaxSteps.length)}>←</button>
+              <button type="button" class="sec-pill" onclick={() => (relaxIdx = (relaxIdx + 1) % relaxSteps.length)}>→</button>
+              <button type="button" class="sec-pill" onclick={() => void pinkNoise.toggleManual(f.config.pink_noise_volume ?? 45)}>
+                {pinkNoise.playing ? "⏸" : "▶"} {t("pinkNoise")}
+              </button>
+            </div>
+          </div>
+        </div>
+      {:else if modeTab === "subj_min"}
+        <div class="jedi-aux-pane center">
+          <div class="jedi-aux-card" style="text-align:center;max-width:420px;width:100%;">
+            <strong>⏱️ {t("jediSubjMinTab")}</strong>
+            <div style="font-size:12.5px;color:var(--ink-muted);line-height:1.45;">
+              {isEn()
+                ? "Press Start (or Space), close your eyes, and stop when it feels like 60 seconds have passed."
+                : "Нажмите «Старт» (или Пробел), закройте глаза и нажмите «Стоп», когда по ощущениям пройдёт 60 секунд."}
+            </div>
+            <button type="button" class="start-btn" style="margin:12px auto;" onclick={() => void toggleSubjMinute()}>
+              {subjRunning ? (isEn() ? "Stop" : "Стоп") : t("start")}
+            </button>
+            {#if subjResultSec !== null}
+              <div class="subj-res-box">
+                <div class="tabular" style="font-size:26px;font-weight:700;">{subjResultSec.toFixed(1)} {isEn() ? "s" : "с"}</div>
+                <div style="font-size:12px;color:var(--ink-secondary);margin-top:4px;">
+                  {#if subjResultSec < 50}
+                    {isEn()
+                      ? "Under 50s — inner tempo is high right now. Try 2 min of Silence or lower the bar before trusting urgency."
+                      : "Короче 50 с — внутренний темп сейчас разогнан. Подойдёт 2 мин Тишины и снижение планки перед оценкой срочности."}
+                  {:else if subjResultSec < 60}
+                    {isEn()
+                      ? "50–59s — slightly brisk, close to baseline."
+                      : "50–59 с — чуть быстрее спокойного темпа, близко к норме."}
+                  {:else}
+                    {isEn()
+                      ? "60s+ — calm and grounded pace. Saved to Experiment Diary."
+                      : "60+ с — спокойный, ровный темп. Сохранено в Дневник экспериментов."}
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        </div>
+      {:else}
       <div
         class="picker-wrap"
         role="presentation"
@@ -506,6 +867,43 @@
         {/if}
       </div>
 
+      {#if jediEnabled && f.mode === "pomodoro" && f.phase === "idle"}
+        <div class="jedi-dur-chips">
+          {#each [12, 15, 20, 25] as m (m)}
+            <button
+              type="button"
+              class="jdc-btn tabular"
+              class:active={f.config.pomo_minutes === m}
+              onclick={() => void setPomoDurationMins(m)}
+            >{m}{t("focusMinutesShort")}</button>
+          {/each}
+          {#if nextMeetingHint}
+            <button
+              type="button"
+              class="jdc-hint"
+              onclick={() => void setPomoDurationMins(nextMeetingHint!.recMins)}
+            >
+              ⏳ {isEn()
+                ? `${nextMeetingHint.minsAway}m to "${nextMeetingHint.title}" — ${nextMeetingHint.recMins}m?`
+                : `До «${nextMeetingHint.title}» ${nextMeetingHint.minsAway}м — ${nextMeetingHint.recMins}м Помо?`}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if jediEnabled && platform.caps.is_desktop && f.mode === "pomodoro"}
+        <div style="display:flex;justify-content:center;margin-top:6px;">
+          <button
+            type="button"
+            class="jdc-btn"
+            class:active={store.jediFocusTunnelActive}
+            onclick={() => void toggleFocusTunnel()}
+          >
+            🍅 {t("jediFocusTunnel")}{store.jediFocusTunnelActive ? (isEn() ? " (On)" : " (вкл.)") : ""}
+          </button>
+        </div>
+      {/if}
+
       <div class="noise-capsule">
         <button
           type="button"
@@ -543,6 +941,7 @@
 
       {#if platform.caps.system_media_control}
         <MediaControlCard {active} />
+      {/if}
       {/if}
       {#if !fullscreen && !platform.caps.is_mobile && rightCollapsed}
         <button
@@ -707,6 +1106,7 @@
               modeTab = nextM;
               void act("set_mode", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
             } else {
+              if (store.jediFocusTunnelActive) void toggleFocusTunnel();
               void act("stop_discard");
             }
           }}
@@ -724,6 +1124,7 @@
               modeTab = nextM;
               void act("set_mode_save", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
             } else {
+              if (store.jediFocusTunnelActive) void toggleFocusTunnel();
               void act("stop_save");
             }
           }}
@@ -1609,5 +2010,82 @@
       flex: 0 0 auto;
       overflow: visible;
     }
+  }
+  .jedi-pomo-sum-card {
+    width: min(420px, 94%);
+    margin: 8px auto 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .jps-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+  .jps-x { background: transparent; border: none; color: var(--ink-muted); cursor: pointer; font-size: 16px; }
+  .jps-sub { font-size: 12px; color: var(--ink-secondary); }
+  .jps-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+  .jedi-dur-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .jdc-btn {
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .jdc-btn.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .jdc-hint {
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px dashed var(--accent-border);
+    background: transparent;
+    color: var(--accent-text);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .jedi-aux-pane {
+    width: min(480px, 94%);
+    margin: 14px auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .jedi-aux-pane.center {
+    align-items: center;
+  }
+  .jedi-aux-card {
+    background: var(--bg-elevated, var(--bg-surface));
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .silence-card {
+    background: var(--bg-void, #0d0d14);
+  }
+  .jedi-aux-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .jedi-aux-clock { font-size: 20px; font-weight: 700; color: var(--accent-text); }
+  .relax-step-txt { margin: 0; font-size: 14px; line-height: 1.5; color: var(--ink-primary); font-style: italic; }
+  .subj-res-box {
+    margin-top: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--bg-void, rgba(0, 0, 0, 0.2));
+    border: 1px solid var(--border-default);
   }
 </style>

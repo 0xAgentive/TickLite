@@ -14,9 +14,10 @@ use ticklite_core::{
     jedi::{
         apply_jedi_migration_hint, compute_jedi_metrics, detect_jedi_migration_hint,
         get_jedi_library, get_jedi_today_anchor, install_jedi_templates,
+        is_pending_summary_valid, JediAuxTimerState,
     },
     integrations::{
-        refresh_oauth_token, start_oauth_pkce_loopback, sync_gmail_tasks,
+        fetch_gmail_mail_days, refresh_oauth_token, start_oauth_pkce_loopback, sync_gmail_tasks,
         sync_google_calendar_oauth, sync_google_two_way, sync_ics_calendar,
         sync_outlook_calendar_oauth, TwoWaySyncItemPayload,
     },
@@ -37,13 +38,14 @@ use ticklite_core::{
     },
     AdvancedSearchQuery, AiApplyResultDto, AiChangeSetDto, AiModelsDiscoveryDto,
     AiProposalResponseDto, AiRunRecordDto, AppPrefsDto, AppUpdateInfoDto, BulkItemActionDto,
-    CloudShareDto, CustomFilterDto, Database, DatePresetDto, DemoModeStatusDto,
-    DesktopWindowInfoDto, ExternalCalendarEventDto, FocusConfig, FocusImportSummaryDto,
+    CloudShareDto, CustomFilterDto, Database, DatePresetDto, DemoModeStatusDto, DesktopWindowInfoDto,
+    ExternalCalendarEventDto, FocusConfig, FocusImportSummaryDto,
     FocusLogEntryDto, FocusSnapshot, FocusStateMachine, FocusTransition, FullBackupSummaryDto,
-    HabitJournalEntryDto,
+    GmailMailDaysDto, HabitJournalEntryDto,
     HabitSaveInputDto, ImportSummary, IntegrationConnectionDto, ItemActivityDto, ItemDetailDto,
     ItemSummaryDto, JediDailyReflectionDto, JediLibraryDto, JediMetricsDto,
-    JediMigrationApplyResultDto, JediMigrationHintDto, JediTodayAnchorDto, ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto,
+    JediMigrationApplyResultDto, JediMigrationHintDto, JediTimerSnapshotDto, JediTodayAnchorDto,
+    ListDto, ListSaveInputDto, McpStatusDto, ObsidianSyncReportDto, PendingPomodoroSummaryDto,
     PlatformCapabilitiesDto, RuntimePathsDto, SearchHistoryEntryDto, SearchResponseDto,
     SettingsBundleDto, SettingsImportReportDto, SidebarCountsDto, SmartRecogPrefsDto, SmartView,
     StatisticsBundleDto, StatsReportDto, SyncSnapshotStats, SystemMediaSnapshotDto, TagDto,
@@ -65,6 +67,8 @@ mod updater;
 pub struct SharedState {
     pub db: Arc<Mutex<Database>>,
     pub focus: Arc<Mutex<FocusStateMachine>>,
+    pub jedi_timer: Arc<Mutex<JediAuxTimerState>>,
+    pub pending_summary: Arc<Mutex<Option<PendingPomodoroSummaryDto>>>,
     pub data_dir: PathBuf,
     pub personal_db_path: PathBuf,
     pub demo_mode: Arc<AtomicBool>,
@@ -5033,6 +5037,193 @@ fn create_waiting_followup_task_cmd(
 }
 
 #[tauri::command]
+fn start_jedi_timer_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    kind: String,
+    item_uid: Option<String>,
+    item_title: Option<String>,
+    duration_secs: Option<u32>,
+) -> Result<JediTimerSnapshotDto, String> {
+    let now_ms = Utc::now().timestamp_millis();
+    let mut jt = state.jedi_timer.lock().map_err(|e| e.to_string())?;
+    let snap = jt.start(&kind, item_uid, item_title, duration_secs, now_ms);
+    let _ = app.emit("jedi:timer_tick", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn stop_jedi_timer_cmd(app: AppHandle, state: State<'_, SharedState>) -> Result<bool, String> {
+    let mut jt = state.jedi_timer.lock().map_err(|e| e.to_string())?;
+    jt.stop();
+    let _ = app.emit("jedi:timer_stopped", serde_json::json!({}));
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_jedi_timer_cmd(state: State<'_, SharedState>) -> Result<Option<JediTimerSnapshotDto>, String> {
+    let jt = state.jedi_timer.lock().map_err(|e| e.to_string())?;
+    Ok(jt.snapshot())
+}
+
+#[tauri::command]
+fn get_pending_pomodoro_summary_cmd(
+    state: State<'_, SharedState>,
+) -> Result<Option<PendingPomodoroSummaryDto>, String> {
+    let now_ms = Utc::now().timestamp_millis();
+    let mut ps = state.pending_summary.lock().map_err(|e| e.to_string())?;
+    if let Some(ref s) = *ps {
+        if !is_pending_summary_valid(s, now_ms) {
+            *ps = None;
+        }
+    }
+    Ok(ps.clone())
+}
+
+#[tauri::command]
+fn dismiss_pending_pomodoro_summary_cmd(state: State<'_, SharedState>) -> Result<bool, String> {
+    let mut ps = state.pending_summary.lock().map_err(|e| e.to_string())?;
+    *ps = None;
+    Ok(true)
+}
+
+#[tauri::command]
+fn apply_jedi_review_2windows_cmd(app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        desktop::apply_jedi_review_2windows(&app)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn toggle_jedi_focus_tunnel_cmd(app: AppHandle, active: bool) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        desktop::toggle_jedi_focus_tunnel(&app, active)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, active);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn get_jedi_focus_tunnel_state_cmd() -> bool {
+    #[cfg(desktop)]
+    {
+        desktop::is_focus_tunnel_active()
+    }
+    #[cfg(not(desktop))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+async fn get_jedi_gmail_mail_days_cmd(
+    state: State<'_, SharedState>,
+    force_refresh: Option<bool>,
+) -> Result<GmailMailDaysDto, String> {
+    const CACHE_KEY: &str = "jedi_gmail_maildays_cache";
+    const CACHE_TTL_MS: i64 = 30 * 60 * 1000;
+    let force = force_refresh.unwrap_or(false);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let (conn_opt, cached_opt) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let secrets = db
+            .list_integrations()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.provider == "gmail" && c.enabled)
+            .and_then(|c| db.get_integration_secret(&c.id).ok().flatten());
+        let cached: Option<GmailMailDaysDto> = db
+            .get_setting(CACHE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        (secrets, cached)
+    };
+
+    let Some(mut conn) = conn_opt else {
+        return Ok(GmailMailDaysDto {
+            connected: false,
+            ..Default::default()
+        });
+    };
+
+    if !force {
+        if let Some(c) = cached_opt.clone() {
+            if c.connected && now_ms.saturating_sub(c.fetched_at_ms) < CACHE_TTL_MS {
+                return Ok(c);
+            }
+        }
+    }
+
+    let now_secs = Utc::now().timestamp();
+    let needs_refresh = conn.access_token.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+        || conn.expires_at_epoch.map(|e| e <= now_secs + 60).unwrap_or(false);
+    if needs_refresh {
+        if let (Some(cid), Some(rtok)) = (conn.client_id.as_deref(), conn.refresh_token.as_deref()) {
+            match refresh_oauth_token("gmail", cid, conn.client_secret.as_deref(), rtok).await {
+                Ok(toks) => {
+                    if let Ok(db) = state.db.lock() {
+                        let _ = db.save_integration_tokens(
+                            &conn.id,
+                            &toks.access_token,
+                            toks.refresh_token.as_deref(),
+                            toks.expires_at_epoch,
+                        );
+                    }
+                    conn.access_token = Some(toks.access_token);
+                }
+                Err(e) => {
+                    let mut fallback = cached_opt.unwrap_or_default();
+                    fallback.connected = true;
+                    fallback.account_label = Some(conn.account_label);
+                    fallback.error = Some(e.to_string());
+                    return Ok(fallback);
+                }
+            }
+        }
+    }
+
+    let Some(token) = conn.access_token.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(GmailMailDaysDto {
+            connected: true,
+            account_label: Some(conn.account_label),
+            error: Some("Gmail OAuth token missing".into()),
+            ..Default::default()
+        });
+    };
+
+    match fetch_gmail_mail_days(token).await {
+        Ok(mut dto) => {
+            dto.account_label = Some(conn.account_label);
+            if let Ok(db) = state.db.lock() {
+                if let Ok(raw) = serde_json::to_string(&dto) {
+                    let _ = db.set_setting(CACHE_KEY, &raw);
+                }
+            }
+            Ok(dto)
+        }
+        Err(e) => {
+            let mut fallback = cached_opt.unwrap_or_default();
+            fallback.connected = true;
+            fallback.account_label = Some(conn.account_label);
+            fallback.error = Some(e.to_string());
+            Ok(fallback)
+        }
+    }
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<AppUpdateInfoDto, String> {
     updater::check_app_update().await
 }
@@ -5126,6 +5317,8 @@ pub fn run() {
             app.manage(SharedState {
                 db: db_arc,
                 focus: Arc::new(Mutex::new(focus_sm)),
+                jedi_timer: Arc::new(Mutex::new(JediAuxTimerState::default())),
+                pending_summary: Arc::new(Mutex::new(None)),
                 data_dir,
                 personal_db_path: db_path,
                 demo_mode: Arc::new(AtomicBool::new(false)),
@@ -5354,7 +5547,16 @@ pub fn run() {
             detect_jedi_migration_hint_cmd,
             apply_jedi_migration_hint_cmd,
             get_jedi_today_anchor_cmd,
-            create_waiting_followup_task_cmd
+            create_waiting_followup_task_cmd,
+            start_jedi_timer_cmd,
+            stop_jedi_timer_cmd,
+            get_jedi_timer_cmd,
+            get_pending_pomodoro_summary_cmd,
+            dismiss_pending_pomodoro_summary_cmd,
+            apply_jedi_review_2windows_cmd,
+            toggle_jedi_focus_tunnel_cmd,
+            get_jedi_focus_tunnel_state_cmd,
+            get_jedi_gmail_mail_days_cmd
         ])
         .build(tauri::generate_context!())
         .expect("error while building TickLite")

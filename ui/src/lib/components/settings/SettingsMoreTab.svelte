@@ -537,6 +537,22 @@
       />
     </div>
     <div class="st-row">
+      <div>
+        <div class="st-row-lbl">{t("jediQuietAlarms")}</div>
+        <div class="st-note">
+          {isEn()
+            ? "Play alarms only for timed meetings (all-day tasks stay quiet)."
+            : "Будильники и уведомления только для встреч со временем (весь день — тихо)."}
+        </div>
+      </div>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={store.appPrefs.jedi_quiet_alarms !== false}
+        onchange={(e) => void store.saveAppPrefs({ jedi_quiet_alarms: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
+    <div class="st-row">
       <span class="st-row-lbl">{isEn() ? "Hide achievement score in Statistics" : "Скрывать «Очки достижений» в Статистике"}</span>
       <input
         type="checkbox"

@@ -342,6 +342,7 @@ pub enum PortableEntity {
     HabitSection(HabitSectionRecord),
     Habit(HabitRecord),
     HabitCheckin(HabitCheckinRecord),
+    JediDailyReflection(JediDailyReflectionDto),
 }
 
 fn default_source() -> String {
@@ -1403,6 +1404,8 @@ pub struct AppPrefsDto {
     pub jedi_hide_achievement_score: bool,
     #[serde(default)]
     pub jedi_migration_prompt_dismissed: bool,
+    #[serde(default)]
+    pub jedi_calendar_meetings_only: bool,
 }
 
 impl Default for AppPrefsDto {
@@ -1492,6 +1495,7 @@ impl Default for AppPrefsDto {
             jedi_quiet_alarms: true,
             jedi_hide_achievement_score: true,
             jedi_migration_prompt_dismissed: false,
+            jedi_calendar_meetings_only: false,
         }
     }
 }
@@ -1731,6 +1735,24 @@ pub struct TelegramPrefsDto {
     pub per_event_templates: bool,
     pub template: String,
     pub event_templates: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub jedi_morning_anchor_enabled: bool,
+    #[serde(default = "default_jedi_morning_time")]
+    pub jedi_morning_time: String,
+    #[serde(default)]
+    pub jedi_evening_crowbar_enabled: bool,
+    #[serde(default = "default_jedi_evening_time")]
+    pub jedi_evening_time: String,
+    #[serde(default)]
+    pub jedi_inbound_polling_enabled: bool,
+}
+
+fn default_jedi_morning_time() -> String {
+    "08:30".into()
+}
+
+fn default_jedi_evening_time() -> String {
+    "21:00".into()
 }
 
 impl Default for TelegramPrefsDto {
@@ -1748,6 +1770,11 @@ impl Default for TelegramPrefsDto {
             per_event_templates: false,
             template: "{emoji} TickLite: {event} ({duration})\n📌 {task}".into(),
             event_templates: std::collections::BTreeMap::new(),
+            jedi_morning_anchor_enabled: false,
+            jedi_morning_time: default_jedi_morning_time(),
+            jedi_evening_crowbar_enabled: false,
+            jedi_evening_time: default_jedi_evening_time(),
+            jedi_inbound_polling_enabled: false,
         }
     }
 }
@@ -2472,7 +2499,7 @@ pub struct DemoModeStatusDto {
     pub db_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct JediDailyReflectionDto {
     pub day_key: String,
@@ -2606,4 +2633,40 @@ pub struct JediMigrationHintDto {
 pub struct JediMigrationApplyResultDto {
     pub updated_lists: usize,
     pub updated_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JediTimerSnapshotDto {
+    pub kind: String,
+    pub item_uid: Option<String>,
+    pub item_title: Option<String>,
+    pub running: bool,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PendingPomodoroSummaryDto {
+    pub id: String,
+    pub kind: String,
+    pub item_uid: Option<String>,
+    pub item_title: Option<String>,
+    pub duration_secs: u32,
+    pub completed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GmailMailDaysDto {
+    pub count: i64,
+    pub linear_days: i64,
+    pub taguchi_days: i64,
+    pub fetched_at_ms: i64,
+    pub truncated: bool,
+    pub connected: bool,
+    pub account_label: Option<String>,
+    pub error: Option<String>,
 }

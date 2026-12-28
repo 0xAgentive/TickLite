@@ -132,3 +132,25 @@ export const FATIGUE_GUIDE_EN = [
   "Core rule: never treat exhaustion with anti-laziness hacks. If exhaustion lasts 1–2+ months without relief from rest, lower the bar (No-List Day / calm_start), fix sleep, and consult a physician/neurologist first, then a CBT specialist if needed.",
   "For objective self-check, the 10-item FAS (Fatigue Assessment Scale) is commonly used.",
 ];
+
+export const RELAX_STEPS_RU = [
+  "Устройтесь удобно (сидя или лёжа), не скрещивайте руки и ноги. Закройте глаза.",
+  "Расслабьте лицо: отпустите лоб, кожу головы, веки, щёки. Разомкните челюсти, пусть язык спокойно лежит во рту.",
+  "Опустите плечи как можно ниже — почувствуйте их тяжесть. Расслабьте шею.",
+  "Отпустите правую руку: плечо, предплечье, кисть, кончики пальцев. Затем точно так же — левую руку.",
+  "Сделайте спокойный выдох и расслабьте грудную клетку и живот. Не контролируйте дыхание — пусть течёт само.",
+  "Расслабьте поясницу, ягодицы, бёдра, икры, ступни и пальцы ног.",
+  "Теперь просто наблюдайте за мыслями 1–2 минуты. Не цепляйтесь за них и не прогоняйте. Если мысль навязчива, мягко спросите: «А какая ещё мысль у меня есть?»",
+  "Мягкий возврат: мысленно посчитайте от 9 до 1, пошевелите пальцами, потянитесь и откройте глаза.",
+];
+
+export const RELAX_STEPS_EN = [
+  "Get comfortable (sitting or lying down), uncross your arms and legs. Close your eyes.",
+  "Relax your face: let go of your forehead, scalp, eyelids, and cheeks. Unclench your jaw and let your tongue rest loosely.",
+  "Drop your shoulders as low as possible and feel their weight. Relax your neck.",
+  "Let go of your right arm: shoulder, forearm, hand, fingertips. Then do the exact same for your left arm.",
+  "Exhale calmly and soften your chest and belly. Do not force your breathing — let it flow on its own.",
+  "Relax your lower back, glutes, thighs, calves, feet, and toes.",
+  "Simply observe your thoughts for 1–2 minutes. Don't grab them or push them away. If one sticks, gently ask: \"What else might I think about?\"",
+  "Gentle return: count down silently from 9 to 1, wiggle your fingers, stretch, and open your eyes.",
+];

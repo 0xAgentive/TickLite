@@ -2016,6 +2016,20 @@
           title={t("jediVacationMode")}
         >🏖️</button>
       {/if}
+      {#if jediEnabled && store.currentView.kind === "inbox"}
+        <button
+          type="button"
+          class="hdr-icon-btn jedi-hdr-pill"
+          onclick={() => (store.jediCrowbarOpen = true)}
+          title={t("jediCrowbarBtn")}
+        >🔨</button>
+        <button
+          type="button"
+          class="hdr-icon-btn jedi-hdr-pill"
+          onclick={() => (store.jediInboxDigestOpen = true)}
+          title={t("jediDigestBtn")}
+        >🍽️</button>
+      {/if}
       {#if store.appPrefs.enabled_modules.ai_agent}
         <button
           class="hdr-icon-btn ai-hdr-btn"
@@ -2416,6 +2430,15 @@
   {#if jediProjectsActive}
     <div class="jedi-top-banner">
       <span>{t("jediActiveProjectsHeader").replace("{n}", String(sortedItems.length))}</span>
+    </div>
+  {/if}
+
+  {#if jediEnabled && store.currentView.kind === "inbox" && !store.loadingItems && mergedItems.filter((i) => i.status === "open" && i.kind !== "note").length === 0}
+    <div class="jedi-top-banner" style="color: var(--ok, #22c55e); border-color: rgba(34, 197, 94, 0.35);">
+      <span>{t("jediInboxZeroBanner")}</span>
+      <button type="button" class="jedi-triage-btn" onclick={() => (store.jediCrowbarOpen = true)}>
+        🔨 {t("jediCrowbarBtn")}
+      </button>
     </div>
   {/if}
 
@@ -3366,6 +3389,14 @@
       {#if quickAddError}
         <div class="load-err-banner qa-err-banner" role="alert" style="margin:0 0 8px;">
           <span>{isEn() ? `Save failed (draft kept): ${quickAddError}` : `Ошибка сохранения (черновик сохранён): ${quickAddError}`}</span>
+        </div>
+      {/if}
+      {#if jediEnabled && jediBuckets.top3.length > 0}
+        <div class="mqa-jedi-top3" aria-label={t("jediMustToday")}>
+          <span class="mqa-jedi-lbl">{t("jediMustToday")}:</span>
+          {#each jediBuckets.top3 as t3 (t3.uid)}
+            <span class="mqa-jedi-chip truncate">{kanoEmoji(t3.is_green, t3.priority)} {t3.title}</span>
+          {/each}
         </div>
       {/if}
       <div class="mqa-input-wrap">
@@ -5324,5 +5355,26 @@
       box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65);
       z-index: 58;
     }
+  }
+  .mqa-jedi-top3 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    padding: 4px 6px 8px;
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+  .mqa-jedi-lbl {
+    font-weight: 600;
+    color: var(--ink-muted);
+  }
+  .mqa-jedi-chip {
+    max-width: 100%;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-interactive);
+    border: 1px solid var(--border-default);
+    font-size: 11px;
   }
 </style>

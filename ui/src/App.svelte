@@ -77,6 +77,8 @@
     if (store.settingsModalOpen) loadLazy("SettingsSyncModal", () => import("./lib/components/SettingsSyncModal.svelte"));
     if (store.focusSettingsOpen) loadLazy("FocusSettingsModal", () => import("./lib/components/FocusSettingsModal.svelte"));
     if (store.onboardingOpen) loadLazy("OnboardingWizard", () => import("./lib/components/OnboardingWizard.svelte"));
+    if (store.jediCrowbarOpen) loadLazy("JediCrowbarModal", () => import("./lib/components/JediCrowbarModal.svelte"));
+    if (store.jediInboxDigestOpen) loadLazy("InboxDigestModal", () => import("./lib/components/InboxDigestModal.svelte"));
   });
 
   $effect(() => {
@@ -319,6 +321,14 @@
       }
       if (store.focusSettingsOpen) {
         store.focusSettingsOpen = false;
+        return true;
+      }
+      if (store.jediCrowbarOpen) {
+        store.jediCrowbarOpen = false;
+        return true;
+      }
+      if (store.jediInboxDigestOpen) {
+        store.jediInboxDigestOpen = false;
         return true;
       }
       if (store.settingsModalOpen) {
@@ -1004,6 +1014,14 @@
   {#if store.onboardingOpen && lazyComps.OnboardingWizard}
     {@const OnboardComp = lazyComps.OnboardingWizard}
     <OnboardComp />
+  {/if}
+  {#if store.jediCrowbarOpen && lazyComps.JediCrowbarModal}
+    {@const CrowbarComp = lazyComps.JediCrowbarModal}
+    <CrowbarComp />
+  {/if}
+  {#if store.jediInboxDigestOpen && lazyComps.InboxDigestModal}
+    {@const DigestComp = lazyComps.InboxDigestModal}
+    <DigestComp />
   {/if}
   <ReminderPopup />
   <WindowControls />

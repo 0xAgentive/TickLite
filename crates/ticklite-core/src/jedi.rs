@@ -7,7 +7,8 @@ use crate::db::{parse_rfc3339_ms, Database};
 use crate::models::{
     JediAgeProfileDto, JediCompletedTodayItemDto, JediInboxDaysDto, JediLibraryDto, JediMetricsDto,
     JediMigrationApplyResultDto, JediMigrationHintDto, JediNetDelta7dDto, JediPracticeItemDto,
-    JediPruneCandidateDto, JediTodayAnchorDto, JediTodayAnchorTaskDto,
+    JediPruneCandidateDto, JediTimerSnapshotDto, JediTodayAnchorDto, JediTodayAnchorTaskDto,
+    PendingPomodoroSummaryDto,
 };
 use crate::recurrence::{from_civil_in_tz, parse_tz};
 
@@ -151,6 +152,106 @@ pub fn is_banner_blind(
         Some(ts) => now_ms.saturating_sub(ts) >= 24 * 3600 * 1000,
         None => true,
     }
+}
+
+pub const PENDING_SUMMARY_TTL_MS: i64 = 30 * 60 * 1000;
+
+/// Pure Rust auxiliary timer state machine for Jedi timers (`review_5m`, `review_15m`,
+/// `crowbar_90s`, `brake_15m`, `silence_2m`, `silence_4m`). Runs inside the background loop
+/// so timers survive unloaded/suspended WebView2 (~40 MB RAM tray mode).
+#[derive(Debug, Default)]
+pub struct JediAuxTimerState {
+    pub kind: String,
+    pub item_uid: Option<String>,
+    pub item_title: Option<String>,
+    pub running: bool,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub started_at_ms: i64,
+}
+
+impl JediAuxTimerState {
+    pub fn default_duration_for(kind: &str) -> u32 {
+        match kind {
+            "review_5m" => 300,
+            "review_15m" => 900,
+            "crowbar_90s" => 90,
+            "brake_15m" => 900,
+            "silence_2m" => 120,
+            "silence_4m" => 240,
+            _ => 300,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        kind: &str,
+        item_uid: Option<String>,
+        item_title: Option<String>,
+        duration_secs: Option<u32>,
+        now_ms: i64,
+    ) -> JediTimerSnapshotDto {
+        let total = duration_secs
+            .filter(|&d| d > 0 && d <= 7200)
+            .unwrap_or_else(|| Self::default_duration_for(kind));
+        self.kind = kind.to_string();
+        self.item_uid = item_uid;
+        self.item_title = item_title;
+        self.running = true;
+        self.remaining_secs = total;
+        self.total_secs = total;
+        self.started_at_ms = now_ms;
+        self.snapshot().expect("started timer always returns snapshot")
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.kind.clear();
+        self.item_uid = None;
+        self.item_title = None;
+        self.remaining_secs = 0;
+        self.total_secs = 0;
+        self.started_at_ms = 0;
+    }
+
+    pub fn tick_one_sec(&mut self, now_ms: i64) -> Option<PendingPomodoroSummaryDto> {
+        if !self.running {
+            return None;
+        }
+        if self.remaining_secs > 1 {
+            self.remaining_secs -= 1;
+            return None;
+        }
+        let summary = PendingPomodoroSummaryDto {
+            id: format!("{}:{now_ms}", self.kind),
+            kind: self.kind.clone(),
+            item_uid: self.item_uid.clone(),
+            item_title: self.item_title.clone(),
+            duration_secs: self.total_secs,
+            completed_at_ms: now_ms,
+        };
+        self.stop();
+        Some(summary)
+    }
+
+    pub fn snapshot(&self) -> Option<JediTimerSnapshotDto> {
+        if !self.running && self.kind.is_empty() {
+            return None;
+        }
+        Some(JediTimerSnapshotDto {
+            kind: self.kind.clone(),
+            item_uid: self.item_uid.clone(),
+            item_title: self.item_title.clone(),
+            running: self.running,
+            remaining_secs: self.remaining_secs,
+            total_secs: self.total_secs,
+            started_at_ms: self.started_at_ms,
+        })
+    }
+}
+
+pub fn is_pending_summary_valid(s: &PendingPomodoroSummaryDto, now_ms: i64) -> bool {
+    now_ms.saturating_sub(s.completed_at_ms) <= PENDING_SUMMARY_TTL_MS
 }
 
 pub fn is_habit_day_recorded(jedi_kind: &str, value: f64, goal: f64) -> bool {
@@ -740,7 +841,7 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
 
     {
         let mut s = db.conn.prepare(
-            "SELECT i.uid, i.title, i.status, i.kind, i.created_at, i.completed_at, i.updated_at,
+            "SELECT i.uid, i.title, i.status, i.kind, i.list_uid, i.created_at, i.completed_at, i.updated_at,
                     COALESCE(i.is_green, 0), COALESCE(l.smart_list_visibility, 'all'),
                     COALESCE(l.kind, 'task'), COALESCE(l.is_work_scope, 0)
              FROM items i
@@ -753,18 +854,25 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
-                r.get::<_, i64>(7).unwrap_or(0) != 0,
-                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8).unwrap_or(0) != 0,
                 r.get::<_, String>(9)?,
-                r.get::<_, i64>(10).unwrap_or(0) != 0,
+                r.get::<_, String>(10)?,
+                r.get::<_, i64>(11).unwrap_or(0) != 0,
             ))
         })?;
         for r in rows {
-            let (uid, title, status, kind, cr_at, comp_at, upd_at, is_green, smart_vis, list_kind, is_work_scope) = r?;
+            let (uid, title, status, kind, list_uid, cr_at, comp_at, upd_at, is_green, smart_vis, list_kind, is_work_scope) = r?;
             if kind == "note" || list_kind == "note" || smart_vis == "hide" {
+                continue;
+            }
+            let is_inbox_item = list_uid == "inbox" || list_uid.starts_with("inbox");
+            if is_inbox_item {
+                // Exclude Inbox items from both inflow/outflow net_delta_7d and median_30d/completed_today_items
+                // so capturing & digesting Inbox notes never skews throughput stats.
                 continue;
             }
             if let Some(cd) = cr_at.as_deref().and_then(|s| rfc3339_to_date_in_tz(s, eff_tz)) {
@@ -2109,5 +2217,190 @@ mod tests {
             .with_timezone(&Local);
         assert_eq!(p_dt.date_naive(), today + Duration::days(1));
         assert_eq!(p_dt.time(), NaiveTime::from_hms_opt(19, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn ci_p0_stop_words_clean_in_telegram_jedi_templates() {
+        let anchor = JediTodayAnchorDto {
+            is_no_list_day: false,
+            must_today_count: 2,
+            historical_median: 4.0,
+            tasks: vec![JediTodayAnchorTaskDto {
+                id: "t1".into(),
+                title: "Написать письмо".into(),
+                is_green: true,
+                priority: "none".into(),
+                age_days: 1,
+            }],
+            formatted_anchor: String::new(),
+        };
+        let blobs = [
+            ("tg_morning_ru", crate::telegram::render_jedi_morning_anchor(&anchor, 3, false)),
+            ("tg_morning_en", crate::telegram::render_jedi_morning_anchor(&anchor, 3, true)),
+            ("tg_evening_ru", crate::telegram::render_jedi_evening_crowbar(false)),
+            ("tg_evening_en", crate::telegram::render_jedi_evening_crowbar(true)),
+        ];
+        for (src, txt) in blobs {
+            let lc = txt.to_lowercase();
+            for sw in P0_STOPWORDS_RU.iter().chain(P0_STOPWORDS_EN.iter()) {
+                assert!(!lc.contains(sw), "P0 stop-word '{}' found in '{}'", sw, src);
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_digestion_excluded_from_median_and_completed_today() {
+        let mut db = Database::open_in_memory("jedi-inbox-med").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let lst = db.create_list("Work", None, Some("task")).unwrap();
+        let work_item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("w1".into()),
+                kind: Some("task".into()),
+                title: "Real task".into(),
+                desc: None,
+                content: None,
+                list_uid: lst.uid,
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        db.toggle_complete(&work_item.uid).unwrap();
+        for idx in 0..10 {
+            let inb = db
+                .upsert_item(UpsertItemInput {
+                    uid: Some(format!("inb_{idx}")),
+                    kind: Some("task".into()),
+                    title: format!("Raw inbox {idx}"),
+                    desc: None,
+                    content: None,
+                    list_uid: "inbox".into(),
+                    section_uid: None,
+                    parent_uid: None,
+                    priority: None,
+                    pinned: None,
+                    tags: vec![],
+                    start_at: None,
+                    due_at: None,
+                    all_day: Some(true),
+                    timezone: None,
+                    repeat_rrule: None,
+                    reminders: None,
+                })
+                .unwrap();
+            db.toggle_complete(&inb.uid).unwrap();
+        }
+        let metrics = compute_jedi_metrics(&db, None).unwrap();
+        assert_eq!(metrics.median_30d, 1.0, "digested Inbox items must not skew median_30d");
+        assert_eq!(metrics.completed_today_count, 1);
+        assert_eq!(metrics.completed_today_items.len(), 1);
+    }
+
+    #[test]
+    fn jedi_aux_timer_lifecycle_and_summary_ttl() {
+        let mut t = JediAuxTimerState::default();
+        let snap = t.start("crowbar_90s", None, Some("Гвоздодёр".into()), Some(2), 1000);
+        assert!(snap.running);
+        assert_eq!(snap.remaining_secs, 2);
+        assert!(t.tick_one_sec(2000).is_none());
+        let done = t.tick_one_sec(3000).expect("must complete on 2nd tick");
+        assert_eq!(done.kind, "crowbar_90s");
+        assert_eq!(done.duration_secs, 2);
+        assert!(t.snapshot().is_none());
+        assert!(is_pending_summary_valid(&done, 3000 + PENDING_SUMMARY_TTL_MS));
+        assert!(!is_pending_summary_valid(&done, 3000 + PENDING_SUMMARY_TTL_MS + 1));
+    }
+
+    #[test]
+    fn jedi_quiet_alarms_marks_all_day_and_work_scope_on_due_reminders() {
+        let mut db = Database::open_in_memory("jedi-quiet-rem").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let work = db.create_list("Work", None, Some("task")).unwrap();
+        db.update_list_jedi_meta(&work.uid, None, None, Some(true)).unwrap();
+        let past_due = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+        let it_all = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("rem_allday".into()),
+                kind: Some("task".into()),
+                title: "Soft all-day".into(),
+                desc: None,
+                content: None,
+                list_uid: work.uid.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: Some(past_due.clone()),
+                due_at: Some(past_due.clone()),
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: Some(vec!["TRIGGER:PT0S".into()]),
+            })
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO reminder_queue(item_uid, trigger_at, status) VALUES (?1, ?2, 'pending')",
+                rusqlite::params![it_all.uid, past_due],
+            )
+            .unwrap();
+        let due = db.poll_due_reminders().unwrap();
+        let hit = due.iter().find(|d| d.item_uid == "rem_allday").unwrap();
+        assert!(hit.all_day);
+        assert!(hit.is_work_scope);
+    }
+
+    #[test]
+    fn jedi_sidebar_today_count_matches_must_today_metrics() {
+        let mut db = Database::open_in_memory("jedi-sb-today").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let lst = db.create_list("Work", None, Some("task")).unwrap();
+        let mut prefs = db.get_app_prefs().unwrap();
+        prefs.jedi_mode = "full".into();
+        db.save_app_prefs(&prefs).unwrap();
+        let today = resolve_today_date(None);
+        let due_today = civil_to_utc_rfc3339(today, NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
+        let due_old = civil_to_utc_rfc3339(today - Duration::days(3), NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
+        // 1 inbox item (excluded), 1 tail (excluded), 1 must_today (counted)
+        for (uid, luid, due) in [
+            ("sb_inb", "inbox", &due_today),
+            ("sb_tail", lst.uid.as_str(), &due_old),
+            ("sb_must", lst.uid.as_str(), &due_today),
+        ] {
+            db.upsert_item(UpsertItemInput {
+                uid: Some(uid.into()),
+                kind: Some("task".into()),
+                title: uid.into(),
+                desc: None,
+                content: None,
+                list_uid: luid.into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(due.clone()),
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        }
+        let sb = db.get_sidebar_counts(None).unwrap();
+        let jm = compute_jedi_metrics(&db, None).unwrap();
+        assert_eq!(sb.today, 1);
+        assert_eq!(sb.today, jm.must_today_count);
     }
 }

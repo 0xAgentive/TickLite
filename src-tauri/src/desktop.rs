@@ -480,6 +480,7 @@ pub fn show_or_recreate_main(app: &AppHandle) {
         return;
     }
 
+    clear_focus_tunnel_snapshot();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("TickLite")
         .decorations(false)
@@ -1737,6 +1738,9 @@ fn persist_ticklite_window_geometry_in_groups(
     target_kind: &str,
     target_id: &str,
 ) {
+    if is_focus_tunnel_active() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
@@ -2947,6 +2951,11 @@ pub fn toggle_window_group_by_id(
         if should_hide {
             let mut snapshot_updated = false;
             for &(idx, h) in &existing_pairs {
+                let is_main_member = grp.windows[idx].kind == "ticklite"
+                    && grp.windows[idx].target_kind.as_deref().unwrap_or("main") == "main";
+                if is_main_member && is_focus_tunnel_active() {
+                    continue;
+                }
                 if unsafe { IsIconic(h as HWND) == 0 } {
                     let (gx, gy, gw, gh, gmax) = capture_window_geometry(h as HWND);
                     let m = &mut grp.windows[idx];
@@ -3813,6 +3822,174 @@ pub fn setup_desktop(app: &AppHandle, should_exit: Arc<AtomicBool>) -> tauri::Re
     crate::runtime_engine::spawn_background_engine(app.clone(), Some(tray.id().as_ref().to_string()));
 
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct FocusTunnelSnapshot {
+    minimized_popout_labels: Vec<String>,
+    prev_main_rect: (i32, i32, u32, u32, bool),
+}
+
+static FOCUS_TUNNEL_SNAPSHOT: OnceLock<Mutex<Option<FocusTunnelSnapshot>>> = OnceLock::new();
+
+pub fn is_focus_tunnel_active() -> bool {
+    FOCUS_TUNNEL_SNAPSHOT
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+/// Arranges Jedi `Обзор (2 окна)` on the active monitor:
+/// left half = `projects` popout window, right half = `main` window.
+pub fn apply_jedi_review_2windows(app: &AppHandle) -> Result<bool, String> {
+    show_or_recreate_main(app);
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window unavailable".to_string())?;
+    let (mx, my, mw, mh) = match main_win.current_monitor().ok().flatten() {
+        Some(mon) => {
+            let p = mon.position();
+            let s = mon.size();
+            (p.x, p.y, s.width, s.height)
+        }
+        None => (40, 40, 1440, 900),
+    };
+    let usable_w = mw.max(800);
+    let usable_h = mh.saturating_sub(48).max(600);
+    let half_w = usable_w / 2;
+
+    let _ = main_win.unminimize();
+    let _ = main_win.set_position(tauri::PhysicalPosition::new(mx + half_w as i32, my));
+    let _ = main_win.set_size(tauri::PhysicalSize::new(usable_w - half_w, usable_h));
+
+    let _ = open_popout_window_with_bounds(
+        app,
+        "view",
+        "projects",
+        "Проекты",
+        false,
+        Some(PopoutBounds {
+            x: mx,
+            y: my,
+            width: half_w,
+            height: usable_h,
+            maximized: false,
+        }),
+    )?;
+    let _ = main_win.set_focus();
+    Ok(true)
+}
+
+pub fn clear_focus_tunnel_snapshot() {
+    if let Some(slot) = FOCUS_TUNNEL_SNAPSHOT.get() {
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+    }
+}
+
+/// Toggles Jedi `Туннель фокуса`:
+/// - On `active == true`: saves `main` rect and minimizes ONLY extra TickLite `popout_*` windows
+///   (NEVER touches external OS windows such as IDE/browser!).
+/// - On `active == false`: restores `main` rect and unminimizes + resumes snapshotted TickLite popouts.
+pub fn toggle_jedi_focus_tunnel(app: &AppHandle, active: bool) -> Result<bool, String> {
+    let slot = FOCUS_TUNNEL_SNAPSHOT.get_or_init(|| Mutex::new(None));
+    if active {
+        {
+            let guard = slot.lock().map_err(|e| e.to_string())?;
+            if guard.is_some() {
+                return Ok(true);
+            }
+        }
+        let main_win = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Main window unavailable".to_string())?;
+        #[cfg(target_os = "windows")]
+        let prev_main_rect = {
+            let h = main_win.hwnd().map_err(|e| e.to_string())?.0 as windows_sys::Win32::Foundation::HWND;
+            capture_window_geometry(h)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let prev_main_rect = (80, 80, 1200, 800, false);
+
+        let mut minimized_popout_labels = Vec::new();
+        for (lbl, win) in app.webview_windows() {
+            if !lbl.starts_with("popout_") {
+                continue;
+            }
+            let is_min = win.is_minimized().unwrap_or(false);
+            let is_vis = win.is_visible().unwrap_or(false);
+            if is_vis && !is_min {
+                minimized_popout_labels.push(lbl);
+            }
+        }
+        // Save snapshot and drop mutex BEFORE mutating windows so geometry-save hooks
+        // immediately see `is_focus_tunnel_active() == true`.
+        {
+            let mut guard = slot.lock().map_err(|e| e.to_string())?;
+            *guard = Some(FocusTunnelSnapshot {
+                minimized_popout_labels: minimized_popout_labels.clone(),
+                prev_main_rect,
+            });
+        }
+        for lbl in &minimized_popout_labels {
+            if let Some(win) = app.get_webview_window(lbl) {
+                let _ = win.minimize();
+                try_suspend_webview(&win);
+            }
+        }
+        let (mx, my, mw, mh) = match main_win.current_monitor().ok().flatten() {
+            Some(mon) => {
+                let p = mon.position();
+                let s = mon.size();
+                (p.x, p.y, s.width, s.height)
+            }
+            None => (80, 80, 1280, 800),
+        };
+        let tunnel_w = mw.min(540).max(400);
+        let tunnel_h = mh.saturating_sub(80).min(760).max(520);
+        let tx = mx + ((mw.saturating_sub(tunnel_w)) / 2) as i32;
+        let ty = my + ((mh.saturating_sub(tunnel_h)) / 2) as i32;
+        let _ = main_win.unmaximize();
+        let _ = main_win.set_position(tauri::PhysicalPosition::new(tx, ty));
+        let _ = main_win.set_size(tauri::PhysicalSize::new(tunnel_w, tunnel_h));
+        let _ = main_win.set_focus();
+        Ok(true)
+    } else {
+        let snap_opt = {
+            let mut guard = slot.lock().map_err(|e| e.to_string())?;
+            guard.take()
+        };
+        let Some(snap) = snap_opt else {
+            return Ok(false);
+        };
+        if let Some(main_win) = app.get_webview_window("main") {
+            let (px, py, pw, ph, pmax) = snap.prev_main_rect;
+            apply_tauri_window_bounds(
+                app,
+                &main_win,
+                PopoutBounds {
+                    x: px,
+                    y: py,
+                    width: pw.max(400),
+                    height: ph.max(300),
+                    maximized: pmax,
+                },
+                400,
+                300,
+                false,
+            );
+        }
+        for lbl in snap.minimized_popout_labels {
+            if let Some(win) = app.get_webview_window(&lbl) {
+                resume_webview(&win);
+                let _ = win.unminimize();
+                let _ = win.show();
+            }
+        }
+        Ok(false)
+    }
 }
 
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {

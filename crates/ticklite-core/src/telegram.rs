@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::models::{TelegramPrefsDto, TelegramSendResultDto};
+use crate::models::{JediTodayAnchorDto, TelegramPrefsDto, TelegramSendResultDto};
 
 const PROXY_PREFER_TTL: Duration = Duration::from_secs(600);
 static PREFER_PROXY_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
@@ -308,6 +308,218 @@ pub async fn send_telegram_message(prefs: &TelegramPrefsDto, html_text: &str) ->
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramInboundAction {
+    IgnoreCommand,
+    Empty,
+    Gratitude(String),
+    InboxTask(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramUpdateMsg {
+    pub update_id: i64,
+    pub chat_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum TelegramUpdatesResult {
+    Ok(Vec<TelegramUpdateMsg>),
+    Conflict409(String),
+    Err(String),
+}
+
+pub fn render_jedi_morning_anchor(anchor: &JediTodayAnchorDto, limit: u32, is_en: bool) -> String {
+    if anchor.is_no_list_day {
+        return if is_en {
+            "🌿 <b>No-List Day is active</b>\nRest calmly — urgent items can wait in Inbox if anything pops up.".into()
+        } else {
+            "🌿 <b>Сегодня «День без списка задач»</b>\nМожно спокойно отдохнуть — если что-то всплывёт, просто ответь сюда, оно упадёт во Входящие.".into()
+        };
+    }
+    let list_lines = if anchor.tasks.is_empty() {
+        if is_en {
+            "— (empty — pick 1 task from Can Week or enjoy the quiet)".to_string()
+        } else {
+            "— (пусто — можно отдохнуть или добрать 1 задачу из «Можно сегодня»)".to_string()
+        }
+    } else {
+        anchor
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "{}. {} {}",
+                    i + 1,
+                    crate::jedi::kano_emoji(t.is_green, &t.priority),
+                    html_escape(&t.title)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if is_en {
+        format!(
+            "🌱 Good morning!\nIf energy allows, start with 15–30 min on one 🟢 Green task before mail and chats.\n\nMust Today ({} / {} · median: {:.1}):\n{}\n\nIf something \"urgent\" pops up — reply here and it goes straight to TickLite Inbox.",
+            anchor.must_today_count, limit, anchor.historical_median, list_lines
+        )
+    } else {
+        format!(
+            "🌱 Доброе утро!\nЕсли силы позволяют — начнём день с 15–30 мин по одной 🟢 Зелёной задаче до почты и чатов.\n\nНадо сегодня ({} / {} · медиана: {:.1}):\n{}\n\nЕсли прилетит «срочное» — просто ответь сюда, оно сразу упадёт во Входящие TickLite.",
+            anchor.must_today_count, limit, anchor.historical_median, list_lines
+        )
+    }
+}
+
+pub fn render_jedi_evening_crowbar(is_en: bool) -> String {
+    if is_en {
+        "🔨 Evening Crowbar (90 sec)\nRewind your day backwards: what did you nearly forget so it won't pop up at 3 AM?\n— Reply with anything that surfaces (goes to Inbox).\n\n🙏 And 1 line: what are you grateful to yesterday's self for?\n(Start with \"Thanks: …\" to save to your Diary).".into()
+    } else {
+        "🔨 Вечерний Гвоздодёр (90 сек)\nПромотай день задом наперёд: что ты чуть не забыл, чтобы оно не всплыло в 3 часа ночи?\n— Напиши ответом всё, что всплыло (упадёт во Входящие).\n\n🙏 И 1 строка: за что ты сегодня благодарен себе вчерашнему?\n(Начни сообщение с «Спасибо: …» — запишется в Дневник).".into()
+    }
+}
+
+pub fn parse_telegram_inbound_text(text: &str) -> TelegramInboundAction {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return TelegramInboundAction::Empty;
+    }
+    if trimmed.starts_with('/') {
+        return TelegramInboundAction::IgnoreCommand;
+    }
+    let lc = trimmed.to_lowercase();
+    for pfx in ["спасибо:", "благодарен:", "благодарна:", "thanks:", "thank you:"] {
+        if lc.starts_with(pfx) {
+            let rest = trimmed[pfx.len()..].trim().to_string();
+            return if rest.is_empty() {
+                TelegramInboundAction::Empty
+            } else {
+                TelegramInboundAction::Gratitude(rest)
+            };
+        }
+    }
+    TelegramInboundAction::InboxTask(trimmed.to_string())
+}
+
+pub fn append_gratitude_line(existing: &str, new_line: &str) -> String {
+    let clean_new = new_line.trim();
+    if clean_new.is_empty() {
+        return existing.to_string();
+    }
+    let clean_old = existing.trim();
+    if clean_old.is_empty() {
+        clean_new.to_string()
+    } else {
+        format!("{clean_old}\n{clean_new}")
+    }
+}
+
+pub fn apply_jedi_morning_anchor_format(
+    prefs: &TelegramPrefsDto,
+    anchor: &JediTodayAnchorDto,
+    limit: u32,
+    is_en: bool,
+) -> (String, bool) {
+    let _ = prefs;
+    (render_jedi_morning_anchor(anchor, limit, is_en), !anchor.is_no_list_day)
+}
+
+/// Fetches Telegram updates for explicit opt-in Jedi inbound capture (`Спасибо:` / `Inbox`).
+/// Reuses direct/proxy transport plan and explicitly surfaces HTTP `409 Conflict` for backoff.
+pub async fn fetch_telegram_updates(
+    prefs: &TelegramPrefsDto,
+    offset: Option<i64>,
+    limit: u32,
+) -> TelegramUpdatesResult {
+    let token = prefs.bot_token.trim();
+    if token.is_empty() {
+        return TelegramUpdatesResult::Err("Bot token empty".into());
+    }
+    let mut url = format!(
+        "https://api.telegram.org/bot{token}/getUpdates?limit={}&allowed_updates=%5B%22message%22%5D",
+        limit.clamp(1, 50)
+    );
+    if let Some(off) = offset {
+        url.push_str(&format!("&offset={off}"));
+    }
+    let plan = build_telegram_transport_plan(&prefs.proxy_fallback_url, should_prefer_proxy(Instant::now()));
+    let mut errs = Vec::new();
+    for step in plan {
+        let (label, builder, is_explicit_proxy) = match &step {
+            TelegramTransport::Direct => (
+                "direct".to_string(),
+                reqwest::Client::builder().timeout(Duration::from_secs(5)).no_proxy(),
+                false,
+            ),
+            TelegramTransport::ExplicitProxy(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+                Ok(proxy) => (
+                    format!("proxy ({proxy_url})"),
+                    reqwest::Client::builder().timeout(Duration::from_secs(8)).proxy(proxy),
+                    true,
+                ),
+                Err(pe) => {
+                    errs.push(format!("Proxy: {}", pe.without_url()));
+                    continue;
+                }
+            },
+            TelegramTransport::SystemDefault => (
+                "system_proxy".to_string(),
+                reqwest::Client::builder().timeout(Duration::from_secs(8)),
+                false,
+            ),
+        };
+        let Ok(client) = builder.build() else {
+            continue;
+        };
+        match client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 409 {
+                    return TelegramUpdatesResult::Conflict409(format!(
+                        "Telegram 409 Conflict ({label}): another poller/webhook is active on this bot token"
+                    ));
+                }
+                if !status.is_success() {
+                    return TelegramUpdatesResult::Err(format!("Telegram getUpdates HTTP {status}"));
+                }
+                set_prefer_proxy(is_explicit_proxy, Instant::now());
+                let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                    Ok(v) => v,
+                    Err(e) => return TelegramUpdatesResult::Err(format!("Invalid JSON: {e}")),
+                };
+                let mut out = Vec::new();
+                if let Some(arr) = parsed.get("result").and_then(|v| v.as_array()) {
+                    for u in arr {
+                        let Some(uid) = u.get("update_id").and_then(|v| v.as_i64()) else { continue };
+                        let Some(msg) = u.get("message") else { continue };
+                        let chat_id = msg
+                            .get("chat")
+                            .and_then(|c| c.get("id"))
+                            .map(|id| id.to_string().trim_matches('"').to_string())
+                            .unwrap_or_default();
+                        let text = msg
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        out.push(TelegramUpdateMsg {
+                            update_id: uid,
+                            chat_id,
+                            text,
+                        });
+                    }
+                }
+                return TelegramUpdatesResult::Ok(out);
+            }
+            Err(e) => errs.push(format!("{label}: {}", e.without_url())),
+        }
+    }
+    TelegramUpdatesResult::Err(errs.join("; "))
+}
+
 /// Optional one-click local detection from Antigravity bridge config if present on this PC.
 pub fn detect_local_bridge_telegram_creds() -> Option<(String, String)> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
@@ -396,6 +608,30 @@ mod tests {
                 TelegramTransport::ExplicitProxy("http://127.0.0.1:8080".into()),
                 TelegramTransport::Direct
             ]
+        );
+    }
+
+    #[test]
+    fn jedi_telegram_parser_and_gratitude_append() {
+        assert_eq!(parse_telegram_inbound_text("/start"), TelegramInboundAction::IgnoreCommand);
+        assert_eq!(parse_telegram_inbound_text("  /help arg"), TelegramInboundAction::IgnoreCommand);
+        assert_eq!(parse_telegram_inbound_text("   "), TelegramInboundAction::Empty);
+        assert_eq!(
+            parse_telegram_inbound_text("Спасибо: лёг спать до 23:30"),
+            TelegramInboundAction::Gratitude("лёг спать до 23:30".into())
+        );
+        assert_eq!(
+            parse_telegram_inbound_text("благодарен: вынес мусор"),
+            TelegramInboundAction::Gratitude("вынес мусор".into())
+        );
+        assert_eq!(
+            parse_telegram_inbound_text("Купить молоко"),
+            TelegramInboundAction::InboxTask("Купить молоко".into())
+        );
+        assert_eq!(append_gratitude_line("", "первая строка"), "первая строка");
+        assert_eq!(
+            append_gratitude_line("первая строка", "вторая строка"),
+            "первая строка\nвторая строка"
         );
     }
 }

@@ -800,11 +800,88 @@ pub async fn sync_outlook_calendar_oauth(
 struct GmailListResp {
     #[serde(default)]
     messages: Vec<GmailMsgRef>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GmailMsgRef {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailMinimalResp {
+    #[serde(rename = "internalDate")]
+    internal_date: Option<String>,
+}
+
+/// Strictly read-only Gmail Inbox age metrics (`gmail.readonly`, `maxResults=50`,
+/// `fields=id,internalDate`, bounded concurrency <= 8). Never requests `gmail.modify` or `gmail.send`.
+pub async fn fetch_gmail_mail_days(access_token: &str) -> Result<crate::models::GmailMailDaysDto> {
+    let client = build_http_client()?;
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=in:inbox&maxResults=50&fields=messages(id),nextPageToken";
+    let list: GmailListResp = client
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .context("Gmail inbox list failed")?
+        .error_for_status()
+        .context("Gmail inbox list HTTP error")?
+        .json()
+        .await?;
+
+    let truncated = list.next_page_token.is_some();
+    let count = list.messages.len() as i64;
+    let today = crate::jedi::resolve_today_date(None);
+    let mut linear_days = 0i64;
+    let mut taguchi_days = 0i64;
+
+    // Bounded parallelism: at most 8 concurrent `format=minimal` requests
+    for chunk in list.messages.chunks(8) {
+        let mut set = tokio::task::JoinSet::new();
+        for m in chunk {
+            let cli = client.clone();
+            let tok = access_token.to_string();
+            let mid = m.id.clone();
+            set.spawn(async move {
+                let msg_url = format!(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}?format=minimal&fields=id,internalDate",
+                    pct_encode(&mid)
+                );
+                let resp = cli.get(&msg_url).bearer_auth(&tok).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let detail: GmailMinimalResp = resp.json().await.ok()?;
+                detail.internal_date?.parse::<i64>().ok()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(ms)) = res {
+                let age = compute_mail_age_days(ms, today);
+                linear_days += age;
+                taguchi_days += age.saturating_mul(age);
+            }
+        }
+    }
+
+    Ok(crate::models::GmailMailDaysDto {
+        count,
+        linear_days,
+        taguchi_days,
+        fetched_at_ms: Utc::now().timestamp_millis(),
+        truncated,
+        connected: true,
+        account_label: None,
+        error: None,
+    })
+}
+
+pub fn compute_mail_age_days(internal_date_ms: i64, today: chrono::NaiveDate) -> i64 {
+    crate::jedi::ms_to_date_in_tz(internal_date_ms, None)
+        .map(|d| (today - d).num_days().max(0))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Deserialize)]
@@ -947,5 +1024,14 @@ END:VCALENDAR";
         assert!(!b64.contains('='));
         assert!(!b64.contains('+'));
         assert!(!b64.contains('/'));
+    }
+
+    #[test]
+    fn compute_mail_age_days_handles_future_and_past() {
+        let today = crate::jedi::resolve_today_date(None);
+        let past_ms = (Utc::now() - chrono::Duration::days(5)).timestamp_millis();
+        let future_ms = (Utc::now() + chrono::Duration::days(1)).timestamp_millis();
+        assert!(compute_mail_age_days(past_ms, today) >= 4);
+        assert_eq!(compute_mail_age_days(future_ms, today), 0);
     }
 }

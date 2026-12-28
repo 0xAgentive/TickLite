@@ -73,8 +73,26 @@ object ReminderScheduler {
     val showSubtasks: Boolean = true,
     val quickActions: List<String> = listOf("complete", "snooze_15m", "snooze_1h"),
     val accentColor: Int = NativeDbExecutor.DEFAULT_ACCENT_COLOR,
-    val language: String = "ru"
+    val language: String = "ru",
+    val jediMode: String = "off",
+    val jediQuietAlarms: Boolean = true,
+    val jediVacationMode: Boolean = false
   )
+
+  fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+    return try {
+      db.rawQuery("PRAGMA table_info($table)", emptyArray()).use { c ->
+        val nameIdx = c.getColumnIndex("name")
+        if (nameIdx < 0) return false
+        while (c.moveToNext()) {
+          if (c.getString(nameIdx).equals(column, ignoreCase = true)) return true
+        }
+      }
+      false
+    } catch (_: Throwable) {
+      false
+    }
+  }
 
   fun resolveDbFile(context: Context): File = NativeDbExecutor.resolveDbFile(context)
 
@@ -225,7 +243,10 @@ object ReminderScheduler {
       showSubtasks = notifObj.optBoolean("show_subtasks", true),
       quickActions = if (actions.isEmpty()) listOf("complete", "snooze_15m", "snooze_1h") else actions.take(3),
       accentColor = accentColor,
-      language = lang
+      language = lang,
+      jediMode = prefs.optString("jedi_mode", "off").trim().lowercase(Locale.ROOT),
+      jediQuietAlarms = prefs.optBoolean("jedi_quiet_alarms", true),
+      jediVacationMode = prefs.optBoolean("jedi_vacation_mode", false)
     )
   }
 
@@ -398,6 +419,17 @@ object ReminderScheduler {
       } else {
         "AND (i.uid IS NOT NULL OR rq.item_uid IN (${bgKeys.joinToString(",") { "?" }}))"
       }
+      val jediActive = cfg.jediMode != "off"
+      val quietAllDaySql = if (jediActive && cfg.jediQuietAlarms && hasColumn(db, "items", "all_day")) {
+        "AND COALESCE(i.all_day, 0) = 0"
+      } else {
+        ""
+      }
+      val vacWorkSql = if (jediActive && cfg.jediVacationMode && hasColumn(db, "lists", "is_work_scope")) {
+        "AND COALESCE((SELECT l.is_work_scope FROM lists l WHERE l.uid = i.list_uid), 0) = 0"
+      } else {
+        ""
+      }
       val nextArgs = mutableListOf<String>().apply {
         addAll(bgKeys)
         add(nowIso)
@@ -412,6 +444,8 @@ object ReminderScheduler {
         WHERE rq.status = 'pending'
           AND COALESCE(i.status, 'open') = 'open'
           $itemFilterSql
+          $quietAllDaySql
+          $vacWorkSql
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') > ?
         ORDER BY REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') ASC
@@ -562,6 +596,17 @@ object ReminderScheduler {
       } else {
         "AND (i.uid IS NOT NULL OR rq.item_uid IN (${bgKeys.joinToString(",") { "?" }}))"
       }
+      val jediActive = cfg.jediMode != "off"
+      val quietAllDaySql = if (jediActive && cfg.jediQuietAlarms && hasColumn(db, "items", "all_day")) {
+        "AND COALESCE(i.all_day, 0) = 0"
+      } else {
+        ""
+      }
+      val vacWorkSql = if (jediActive && cfg.jediVacationMode && hasColumn(db, "lists", "is_work_scope")) {
+        "AND COALESCE((SELECT l.is_work_scope FROM lists l WHERE l.uid = i.list_uid), 0) = 0"
+      } else {
+        ""
+      }
       val fireArgs = mutableListOf<String>().apply {
         addAll(bgKeys)
         add(nowIso)
@@ -579,6 +624,8 @@ object ReminderScheduler {
         WHERE rq.status = 'pending'
           AND COALESCE(i.status, 'open') = 'open'
           $itemFilterSql
+          $quietAllDaySql
+          $vacWorkSql
           AND (rq.checklist_id IS NULL OR COALESCE(ci.completed, 0) = 0)
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') <= ?
           AND REPLACE(COALESCE(rq.snoozed_until, rq.trigger_at), '+00:00', 'Z') >= ?

@@ -408,6 +408,20 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                         }
                     }
                 }
+                if evt.phase_finished == FocusPhase::Focus {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let summary = ticklite_core::PendingPomodoroSummaryDto {
+                        id: format!("pomo_focus:{now_ms}"),
+                        kind: "pomo_focus".into(),
+                        item_uid: evt.item_uid.clone(),
+                        item_title: state.focus.lock().ok().and_then(|f| f.linked_item_title.clone()),
+                        duration_secs: evt.duration_secs,
+                        completed_at_ms: now_ms,
+                    };
+                    if let Ok(mut ps) = state.pending_summary.lock() {
+                        *ps = Some(summary);
+                    }
+                }
                 dispatch_telegram_transitions(
                     Arc::clone(&state.db),
                     evt.transitions.clone(),
@@ -523,6 +537,81 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                 }
             }
 
+            // Tick auxiliary Jedi timers (review_5m/15m, crowbar_90s, brake_15m, silence_2m/4m)
+            // Runs inside Rust loop so timers survive unloaded/suspended WebView2 (~40 MB RAM).
+            let (jedi_timer_snap, jedi_timer_done) = {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Ok(mut jt) = state.jedi_timer.lock() {
+                    if jt.running {
+                        let done = jt.tick_one_sec(now_ms);
+                        let snap = jt.snapshot();
+                        (snap, done)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(jsnap) = jedi_timer_snap {
+                #[cfg(desktop)]
+                let should_emit = app_bg.get_webview_window("main").is_some()
+                    || app_bg.webview_windows().keys().any(|k| k.starts_with("popout_"));
+                #[cfg(not(desktop))]
+                let should_emit = true;
+                if should_emit {
+                    let _ = app_bg.emit("jedi:timer_tick", &jsnap);
+                }
+            }
+            if let Some(done_summary) = jedi_timer_done {
+                if let Ok(mut ps) = state.pending_summary.lock() {
+                    *ps = Some(done_summary.clone());
+                }
+                let (notif_prefs, is_en) = state
+                    .db
+                    .lock()
+                    .ok()
+                    .map(|db| {
+                        let ap = db.get_app_prefs().unwrap_or_default();
+                        (ap.notifications, ap.language == "en")
+                    })
+                    .unwrap_or_else(|| (NotificationPrefsDto::default(), false));
+                let (t_title, t_body) = match done_summary.kind.as_str() {
+                    "crowbar_90s" => (
+                        if is_en { "Crowbar (90s)" } else { "Гвоздодёр (90с)" },
+                        if is_en { "90 seconds up — mental offload done." } else { "90 секунд вышло — выгрузка завершена." },
+                    ),
+                    "review_5m" | "review_15m" => (
+                        if is_en { "Review Timer" } else { "Таймер обзора" },
+                        if is_en { "Time is up! Unchecked items can go to Can Week." } else { "Время вышло! Оставшиеся пункты можно перенести в «Можно сегодня»." },
+                    ),
+                    "brake_15m" => (
+                        if is_en { "Conscious Brake" } else { "Осознанный тормоз" },
+                        if is_en { "15 minutes up — pause for 20 calm breaths." } else { "15 минут вышло — стоп и 20 спокойных вдохов." },
+                    ),
+                    "silence_2m" | "silence_4m" => (
+                        if is_en { "Silence Complete" } else { "Тишина завершена" },
+                        if is_en { "Calm pause finished." } else { "Спокойная пауза завершена." },
+                    ),
+                    _ => (
+                        if is_en { "TickLite Timer" } else { "Таймер TickLite" },
+                        if is_en { "Timer finished." } else { "Таймер завершён." },
+                    ),
+                };
+                let _ = dispatch_platform_notification(
+                    &app_bg,
+                    &notif_prefs,
+                    t_title,
+                    t_body,
+                    done_summary.item_uid.clone(),
+                    None,
+                    "pomo_break_done",
+                    None,
+                    None,
+                );
+                let _ = app_bg.emit("jedi:timer_done", &done_summary);
+            }
+
             // Poll reminder queue every 15s (on Desktop only; on Android, Kotlin ReminderScheduler owns reminder_queue alarms so Rust must never mark them fired prematurely).
             #[cfg(desktop)]
             if tick_counter % 15 == 0 {
@@ -539,6 +628,9 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                     let app_prefs = db.get_app_prefs().unwrap_or_default();
                     let notif_prefs = app_prefs.notifications;
                     let is_en = app_prefs.language == "en";
+                    let jedi_on = app_prefs.jedi_mode != "off";
+                    let quiet_all_day = jedi_on && app_prefs.jedi_quiet_alarms;
+                    let vacation_on = jedi_on && app_prefs.jedi_vacation_mode;
                     let tg_rem_on = db
                         .get_telegram_prefs()
                         .map(|p| p.enabled && p.events.task_reminder)
@@ -556,6 +648,20 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             Ok(due) => {
                                 drop(db);
                                 for d in due {
+                                    if (quiet_all_day && d.all_day) || (vacation_on && d.is_work_scope) {
+                                        diag::log_trace(
+                                            "runtime",
+                                            "reminder_suppressed_jedi",
+                                            &d.title,
+                                            serde_json::json!({
+                                                "reminder_id": d.id,
+                                                "item_uid": d.item_uid,
+                                                "all_day": d.all_day,
+                                                "is_work_scope": d.is_work_scope,
+                                            }),
+                                        );
+                                        continue;
+                                    }
                                     diag::log_trace(
                                         "runtime",
                                         "reminder_fired",
@@ -630,8 +736,256 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
             {
                 crate::desktop::poll_obsidian_sync_tick(&app_bg, &state);
             }
+
+            // Jedi Telegram Morning Anchor / Evening Crowbar digests (desktop only, every 60s, deduplicated by local_today_key)
+            #[cfg(desktop)]
+            if tick_counter % 60 == 0
+                && !state.demo_mode.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                poll_jedi_telegram_digests(Arc::clone(&state.db));
+            }
+
+            // Jedi Telegram opt-in inbound getUpdates (`Спасибо:` / `Inbox`, desktop only, every 15s, 409 backoff)
+            #[cfg(desktop)]
+            if tick_counter % 15 == 5
+                && !state.demo_mode.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                poll_jedi_telegram_inbound(app_bg.clone(), Arc::clone(&state.db));
+            }
         }
     });
+}
+
+#[cfg(desktop)]
+static TG_INBOUND_BACKOFF_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+#[cfg(desktop)]
+static TG_INBOUND_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(desktop)]
+fn hhmm_reached(now_hhmm: &str, target_hhmm: &str) -> bool {
+    let parse = |s: &str| -> Option<u32> {
+        let (h, m) = s.trim().split_once(':')?;
+        Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+    };
+    match (parse(now_hhmm), parse(target_hhmm)) {
+        (Some(n), Some(t)) => n >= t,
+        _ => false,
+    }
+}
+
+#[cfg(desktop)]
+fn poll_jedi_telegram_digests(state_db: Arc<Mutex<Database>>) {
+    let today_key = ticklite_core::jedi::local_today_key(None);
+    let now_hhmm = Local::now().format("%H:%M").to_string();
+    let jobs: Vec<(&'static str, ticklite_core::TelegramPrefsDto, String)> = {
+        let Ok(db) = state_db.lock() else { return };
+        let tg = db.get_telegram_prefs().unwrap_or_default();
+        if !tg.enabled || tg.bot_token.trim().is_empty() || tg.chat_id.trim().is_empty() {
+            return;
+        }
+        let ap = db.get_app_prefs().unwrap_or_default();
+        if ap.jedi_mode == "off" {
+            return;
+        }
+        let is_en = ap.language == "en";
+        let mut out = Vec::new();
+        if tg.jedi_morning_anchor_enabled && hhmm_reached(&now_hhmm, &tg.jedi_morning_time) {
+            let sent = db.get_setting("jedi_tg_morning_sent_day").ok().flatten().unwrap_or_default();
+            if sent != today_key {
+                let lim = ap.jedi_must_today_limit.clamp(1, 10);
+                if let Ok(anchor) = ticklite_core::jedi::get_jedi_today_anchor(&db, lim as usize, None) {
+                    let msg = ticklite_core::telegram::render_jedi_morning_anchor(&anchor, lim, is_en);
+                    out.push(("jedi_tg_morning_sent_day", tg.clone(), msg));
+                }
+            }
+        }
+        if tg.jedi_evening_crowbar_enabled && hhmm_reached(&now_hhmm, &tg.jedi_evening_time) {
+            let sent = db.get_setting("jedi_tg_evening_sent_day").ok().flatten().unwrap_or_default();
+            if sent != today_key {
+                let msg = ticklite_core::telegram::render_jedi_evening_crowbar(is_en);
+                out.push(("jedi_tg_evening_sent_day", tg.clone(), msg));
+            }
+        }
+        out
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        for (setting_key, tg_prefs, text) in jobs {
+            let res = send_telegram_message(&tg_prefs, &text).await;
+            if res.ok {
+                if let Ok(db) = state_db.lock() {
+                    let _ = db.set_setting(setting_key, &today_key);
+                }
+                diag::log_trace("telegram", "jedi_digest_sent", setting_key, serde_json::json!({ "day": today_key }));
+            } else if let Some(err) = res.error {
+                diag::log_err("telegram.jedi_digest", &format!("{setting_key}: {err}"));
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn poll_jedi_telegram_inbound(app: AppHandle, state_db: Arc<Mutex<Database>>) {
+    if TG_INBOUND_BUSY.load(Ordering::SeqCst) {
+        return;
+    }
+    let backoff_lock = TG_INBOUND_BACKOFF_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = backoff_lock.lock() {
+        if let Some(until) = *g {
+            if Instant::now() < until {
+                return;
+            }
+        }
+    }
+    let (tg, is_en, last_update_id) = {
+        let Ok(db) = state_db.lock() else { return };
+        let tg = db.get_telegram_prefs().unwrap_or_default();
+        if !tg.enabled
+            || !tg.jedi_inbound_polling_enabled
+            || tg.bot_token.trim().is_empty()
+            || tg.chat_id.trim().is_empty()
+        {
+            return;
+        }
+        let ap = db.get_app_prefs().unwrap_or_default();
+        if ap.jedi_mode == "off" {
+            return;
+        }
+        let is_en = ap.language == "en";
+        let last_id: i64 = db
+            .get_setting("jedi_tg_last_update_id")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (tg, is_en, last_id)
+    };
+
+    TG_INBOUND_BUSY.store(true, Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        let _guard = scopeguard_reset(&TG_INBOUND_BUSY);
+        // On first activation (last_update_id == 0), skip old chat history using offset=-1&limit=1.
+        let (req_offset, req_limit, is_bootstrap) = if last_update_id == 0 {
+            (Some(-1), 1, true)
+        } else {
+            (Some(last_update_id), 20, false)
+        };
+        match ticklite_core::telegram::fetch_telegram_updates(&tg, req_offset, req_limit).await {
+            ticklite_core::telegram::TelegramUpdatesResult::Conflict409(msg) => {
+                diag::log_err("telegram.get_updates.409", &msg);
+                if let Ok(mut g) = TG_INBOUND_BACKOFF_UNTIL.get_or_init(|| Mutex::new(None)).lock() {
+                    *g = Some(Instant::now() + std::time::Duration::from_secs(600));
+                }
+            }
+            ticklite_core::telegram::TelegramUpdatesResult::Err(err) => {
+                diag::log_err("telegram.get_updates", &err);
+            }
+            ticklite_core::telegram::TelegramUpdatesResult::Ok(updates) => {
+                if is_bootstrap {
+                    let next_off = updates.iter().map(|u| u.update_id + 1).max().unwrap_or(1);
+                    if let Ok(db) = state_db.lock() {
+                        let _ = db.set_setting("jedi_tg_last_update_id", &next_off.to_string());
+                    }
+                    return;
+                }
+                let configured_chat = tg.chat_id.trim();
+                let mut max_seen = last_update_id;
+                let mut replies = Vec::new();
+                let mut changed_any = false;
+                for u in updates {
+                    if u.update_id + 1 > max_seen {
+                        max_seen = u.update_id + 1;
+                    }
+                    // Strict chat_id guard
+                    if u.chat_id.trim() != configured_chat {
+                        continue;
+                    }
+                    match ticklite_core::telegram::parse_telegram_inbound_text(&u.text) {
+                        ticklite_core::telegram::TelegramInboundAction::IgnoreCommand
+                        | ticklite_core::telegram::TelegramInboundAction::Empty => {}
+                        ticklite_core::telegram::TelegramInboundAction::Gratitude(line) => {
+                            if let Ok(mut db) = state_db.lock() {
+                                let day_key = ticklite_core::jedi::local_today_key(None);
+                                let mut refl = db.get_jedi_reflection(&day_key).unwrap_or_default();
+                                refl.day_key = day_key;
+                                refl.gratitude_yesterday =
+                                    ticklite_core::telegram::append_gratitude_line(
+                                        &refl.gratitude_yesterday,
+                                        &line,
+                                    );
+                                if db.save_jedi_reflection(&refl).is_ok() {
+                                    changed_any = true;
+                                    replies.push(if is_en {
+                                        "✓ Saved to \"Thanks to yesterday's self\"".to_string()
+                                    } else {
+                                        "✓ Записано в «Спасибо вчерашнему себе»".to_string()
+                                    });
+                                }
+                            }
+                        }
+                        ticklite_core::telegram::TelegramInboundAction::InboxTask(title) => {
+                            if let Ok(mut db) = state_db.lock() {
+                                let inbox_uid = db.default_inbox_uid().unwrap_or_else(|_| "inbox".into());
+                                let created = db.upsert_item(ticklite_core::db::UpsertItemInput {
+                                    uid: None,
+                                    kind: Some("task".into()),
+                                    title,
+                                    desc: None,
+                                    content: None,
+                                    list_uid: inbox_uid,
+                                    section_uid: None,
+                                    parent_uid: None,
+                                    priority: None,
+                                    pinned: Some(false),
+                                    tags: vec![],
+                                    start_at: None,
+                                    due_at: None,
+                                    all_day: Some(true),
+                                    timezone: None,
+                                    repeat_rrule: None,
+                                    reminders: None,
+                                });
+                                if created.is_ok() {
+                                    changed_any = true;
+                                    replies.push(if is_en {
+                                        "✓ Added to Inbox".to_string()
+                                    } else {
+                                        "✓ Добавлено во Входящие".to_string()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if max_seen > last_update_id {
+                    if let Ok(db) = state_db.lock() {
+                        let _ = db.set_setting("jedi_tg_last_update_id", &max_seen.to_string());
+                    }
+                }
+                if changed_any {
+                    let _ = app.emit("items:changed", "telegram_jedi");
+                }
+                for reply in replies {
+                    let _ = send_telegram_message(&tg, &reply).await;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+struct AtomicReset<'a>(&'a AtomicBool);
+#[cfg(desktop)]
+impl Drop for AtomicReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+#[cfg(desktop)]
+fn scopeguard_reset(flag: &AtomicBool) -> AtomicReset<'_> {
+    AtomicReset(flag)
 }
 
 #[cfg(desktop)]

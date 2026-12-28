@@ -3,6 +3,7 @@
   import { api, type ItemSummaryDto, type SearchHistoryEntryDto, type SearchResultItem, type SmartView } from "../api";
   import { formatDateByPrefs, formatDueBadgeText } from "../dateFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
+  import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
 
@@ -325,6 +326,53 @@
     onInput();
   }
 
+  let jediCmdItems = $derived.by(() => {
+    const enabled = (store.appPrefs.jedi_mode ?? "off") !== "off";
+    if (!enabled) return [];
+    const list: Array<{ id: string; label: string; icon: string; run: () => void | Promise<void> }> = [
+      { id: "crowbar", label: `🔨 ${t("jediCrowbarBtn")}`, icon: "zap", run: () => { store.jediCrowbarOpen = true; } },
+      { id: "digest", label: `🍽️ ${t("jediDigestBtn")}`, icon: "inbox", run: () => { store.jediInboxDigestOpen = true; } },
+      { id: "subj_min", label: `⏱️ ${t("jediSubjMinTab")}`, icon: "clock", run: () => { store.activeTab = "pomodoro"; store.jediPomoTargetTab = "subj_min"; } },
+      { id: "brake", label: `🛑 ${t("jediBrakeTab")}`, icon: "pause", run: () => { store.activeTab = "pomodoro"; store.jediPomoTargetTab = "brake"; } },
+      {
+        id: "no_list_day",
+        label: t("jediNoListDay"),
+        icon: "sparkles",
+        run: async () => {
+          const cur = await api.getJediReflection(store.todayKey);
+          await api.saveJediReflection({ ...cur, day_key: store.todayKey, no_list_day: !cur.no_list_day });
+          await store.refreshJediState();
+        },
+      },
+      {
+        id: "vacation",
+        label: t("jediVacationMode"),
+        icon: "sun",
+        run: async () => {
+          await store.saveAppPrefs({ jedi_vacation_mode: !store.appPrefs.jedi_vacation_mode });
+          await store.refreshJediState();
+          await store.refreshAfterMutation(store.selectedUid, false, true);
+        },
+      },
+      { id: "prune10", label: `✂️ ${t("jediPrune10Btn")}`, icon: "bar-chart", run: () => { store.activeTab = "statistics"; store.jediStatsOpenPrune = true; } },
+    ];
+    if (platform.caps.is_desktop) {
+      list.push(
+        { id: "review2", label: `🧭 ${t("jediReview2Windows")}`, icon: "layers", run: async () => { await api.applyJediReview2Windows(); } },
+        {
+          id: "tunnel",
+          label: `🍅 ${t("jediFocusTunnel")}`,
+          icon: "pomodoro",
+          run: async () => {
+            const next = !store.jediFocusTunnelActive;
+            store.jediFocusTunnelActive = await api.toggleJediFocusTunnel(next);
+          },
+        },
+      );
+    }
+    return list;
+  });
+
   async function clearHist() {
     await api.clearSearchHistory();
     history = [];
@@ -468,6 +516,19 @@
                 <span>{isEn() ? "Lock (Ctrl+Alt+L)" : "Заблокировать (Ctrl+Alt+L)"}</span>
               </button>
             {/if}
+            {#each jediCmdItems as jc (jc.id)}
+              <button
+                type="button"
+                class="row"
+                style="width:auto;padding:5px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);font-size:12px;gap:6px;"
+                onclick={() => {
+                  store.commandPaletteOpen = false;
+                  void jc.run();
+                }}
+              >
+                <span>{jc.label}</span>
+              </button>
+            {/each}
           </div>
           {#if history.length > 0}
             {#each history as h (h.id)}

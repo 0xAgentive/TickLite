@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { EditorState, type Range } from "@codemirror/state";
   import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
   import { basicSetup } from "codemirror";
   import { markdown } from "@codemirror/lang-markdown";
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { precisionEditorExtensions } from "../editorTheme";
-  import { api, isTauriRuntime, type ItemActivityDto, type ItemDetailDto, type ParsedQuickAdd } from "../api";
+  import { api, isTauriRuntime, type ItemActivityDto, type ItemDetailDto, type JediTimerSnapshotDto, type ParsedQuickAdd, type PendingPomodoroSummaryDto } from "../api";
   import { formatDateTimeByPrefs, formatDueBadgeText, isTaskOverdue } from "../dateFormat";
   import { extractUniqueLinks, openParsedTarget, splitTextWithLinks } from "../linkParser";
   import { renderMarkdownReadHtml, toggleCheckboxOnLine } from "../markdownRender";
@@ -149,6 +150,111 @@
   let checklistCollapsed = $state(
     typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_checklist_collapsed") === "1" : false,
   );
+  let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let jediReviewTimer = $state<JediTimerSnapshotDto | null>(null);
+  let jediReviewDoneSummary = $state<PendingPomodoroSummaryDto | null>(null);
+  let jediReviewBusy = $state(false);
+  let unlistenJediTick: UnlistenFn | null = null;
+  let unlistenJediDone: UnlistenFn | null = null;
+  let jediDisposed = false;
+
+  async function hydrateJediReviewState() {
+    if (!isTauriRuntime()) return;
+    try {
+      const [tSnap, pSum] = await Promise.all([
+        api.getJediTimer(),
+        api.getPendingPomodoroSummary(),
+      ]);
+      if (tSnap && (tSnap.kind === "review_5m" || tSnap.kind === "review_15m")) {
+        jediReviewTimer = tSnap.running ? tSnap : null;
+      }
+      if (pSum && (pSum.kind === "review_5m" || pSum.kind === "review_15m")) {
+        jediReviewDoneSummary = pSum;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  onMount(() => {
+    void hydrateJediReviewState();
+    if (isTauriRuntime()) {
+      void listen<JediTimerSnapshotDto>("jedi:timer_tick", (ev) => {
+        const s = ev.payload;
+        if (s && (s.kind === "review_5m" || s.kind === "review_15m")) {
+          jediReviewTimer = s.running ? s : null;
+        }
+      }).then((fn) => {
+        if (jediDisposed) fn();
+        else unlistenJediTick = fn;
+      });
+      void listen<PendingPomodoroSummaryDto>("jedi:timer_done", (ev) => {
+        const s = ev.payload;
+        if (s && (s.kind === "review_5m" || s.kind === "review_15m")) {
+          jediReviewTimer = null;
+          jediReviewDoneSummary = s;
+        }
+      }).then((fn) => {
+        if (jediDisposed) fn();
+        else unlistenJediDone = fn;
+      });
+    }
+  });
+
+  onDestroy(() => {
+    jediDisposed = true;
+    unlistenJediTick?.();
+    unlistenJediDone?.();
+  });
+
+  async function startJediReview(mins: 5 | 15, uid: string, title: string) {
+    const kind = mins === 5 ? "review_5m" : "review_15m";
+    jediReviewDoneSummary = null;
+    try {
+      jediReviewTimer = await api.startJediTimer(kind, mins * 60, uid, title);
+    } catch (err) {
+      store.showToast(String(err));
+    }
+  }
+
+  async function stopJediReview() {
+    try {
+      await api.stopJediTimer();
+    } catch {
+      // ignore
+    }
+    jediReviewTimer = null;
+  }
+
+  async function spawnTasksFromUnchecked(det: ItemDetailDto) {
+    const unchecked = det.checklist.filter((c) => !c.completed);
+    if (unchecked.length === 0 || jediReviewBusy) return;
+    jediReviewBusy = true;
+    try {
+      const targetList =
+        (store.sidebar?.lists ?? []).find((l) => l.uid === det.list_uid && l.kind !== "note")?.uid ??
+        (store.sidebar?.lists ?? []).find((l) => l.kind !== "note" && !l.uid.startsWith("inbox"))?.uid ??
+        "inbox";
+      let created = 0;
+      for (const c of unchecked) {
+        const it = await api.quickAdd(c.title, { listUid: targetList, ignoreViewContext: true });
+        await api.setItemJediFlags({ uid: it.uid, jediBox: "can_week" });
+        created += 1;
+      }
+      jediReviewDoneSummary = null;
+      await api.dismissPendingPomodoroSummary().catch(() => {});
+      await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+      store.showToast(
+        isEn()
+          ? `Created ${created} task(s) in Can Today`
+          : `Создано задач в «Можно сегодня»: ${created}`,
+      );
+    } catch (err) {
+      store.showToast(String(err));
+    } finally {
+      jediReviewBusy = false;
+    }
+  }
   function toggleSubtasksCollapsed() {
     subtasksCollapsed = !subtasksCollapsed;
     if (typeof localStorage !== "undefined") {
@@ -3333,10 +3439,52 @@
 
       {:else if secId === "checklist"}
         <div class="checklist-box">
-          <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleChecklistCollapsed}>
-            <Icon name={checklistCollapsed ? "chevron-right" : "chevron-down"} size={12} />
-            <span>{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</span>
-          </button>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleChecklistCollapsed}>
+              <Icon name={checklistCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+              <span>{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</span>
+            </button>
+            {#if jediEnabled && det.checklist.length > 0}
+              <div style="display:flex;align-items:center;gap:4px;font-size:11px;">
+                {#if jediReviewTimer && jediReviewTimer.item_uid === det.uid}
+                  <button
+                    type="button"
+                    class="chk-review-pill active tabular"
+                    onclick={() => void stopJediReview()}
+                    title={isEn() ? "Stop review timer" : "Остановить таймер обзора"}
+                  >
+                    ⏱️ {String(Math.floor(jediReviewTimer.remaining_secs / 60)).padStart(2, "0")}:{String(jediReviewTimer.remaining_secs % 60).padStart(2, "0")} ■
+                  </button>
+                {:else}
+                  <button type="button" class="chk-review-pill" onclick={() => void startJediReview(5, det.uid, det.title)}>⏱️ {t("jediReview5m")}</button>
+                  <button type="button" class="chk-review-pill" onclick={() => void startJediReview(15, det.uid, det.title)}>15м</button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+          {#if jediEnabled && jediReviewDoneSummary && jediReviewDoneSummary.item_uid === det.uid && det.checklist.some((c) => !c.completed)}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0;padding:6px 10px;border-radius:8px;border:1px solid var(--accent-border);background:var(--accent-soft);font-size:12px;">
+              <span>{isEn() ? "Review timer finished!" : "Таймер обзора завершён!"}</span>
+              <div style="display:flex;gap:6px;">
+                <button
+                  type="button"
+                  class="chk-review-pill active"
+                  disabled={jediReviewBusy}
+                  onclick={() => void spawnTasksFromUnchecked(det)}
+                >
+                  {t("jediReviewSpawnTasks").replace("{n}", String(det.checklist.filter((c) => !c.completed).length))}
+                </button>
+                <button
+                  type="button"
+                  class="chk-review-pill"
+                  onclick={() => {
+                    jediReviewDoneSummary = null;
+                    void api.dismissPendingPomodoroSummary().catch(() => {});
+                  }}
+                >×</button>
+              </div>
+            </div>
+          {/if}
           {#if !checklistCollapsed}
           <form class="chk-add" onsubmit={addCheck}>
             <input type="text" bind:value={newCheckTitle} placeholder={t("addChecklistItem")} />
@@ -6331,5 +6479,19 @@
     border-color: var(--accent-border);
     color: var(--accent-text);
     font-weight: 600;
+  }
+  .chk-review-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .chk-review-pill.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
 </style>

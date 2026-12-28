@@ -1339,6 +1339,7 @@ export interface AppPrefsDto {
   jedi_quiet_alarms?: boolean;
   jedi_hide_achievement_score?: boolean;
   jedi_migration_prompt_dismissed?: boolean;
+  jedi_calendar_meetings_only?: boolean;
 }
 
 export const DEFAULT_POPOUT_TOOLBAR_ACTIONS: string[] = [
@@ -1534,6 +1535,11 @@ export interface TelegramPrefsDto {
   per_event_templates: boolean;
   template: string;
   event_templates: Record<string, string>;
+  jedi_morning_anchor_enabled?: boolean;
+  jedi_morning_time?: string;
+  jedi_evening_crowbar_enabled?: boolean;
+  jedi_evening_time?: string;
+  jedi_inbound_polling_enabled?: boolean;
 }
 
 export interface TelegramSendResultDto {
@@ -1765,6 +1771,7 @@ export function defaultAppPrefs(): AppPrefsDto {
     jedi_quiet_alarms: true,
     jedi_hide_achievement_score: true,
     jedi_migration_prompt_dismissed: false,
+    jedi_calendar_meetings_only: false,
   };
 }
 
@@ -3745,6 +3752,15 @@ export const api = {
   detectJediMigrationHint,
   applyJediMigrationHint,
   createWaitingFollowupTask,
+  startJediTimer,
+  stopJediTimer,
+  getJediTimer,
+  getPendingPomodoroSummary,
+  dismissPendingPomodoroSummary,
+  applyJediReview2Windows,
+  toggleJediFocusTunnel,
+  getJediFocusTunnelState,
+  getJediGmailMailDays,
 };
 
 let previewHabitsCache: HabitViewDto[] = [
@@ -4128,6 +4144,11 @@ let previewTelegramPrefs: TelegramPrefsDto = {
   per_event_templates: false,
   template: "{emoji} TickLite: {event} ({duration})\n📌 {task}",
   event_templates: {},
+  jedi_morning_anchor_enabled: false,
+  jedi_morning_time: "08:30",
+  jedi_evening_crowbar_enabled: false,
+  jedi_evening_time: "21:00",
+  jedi_inbound_polling_enabled: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -4325,4 +4346,110 @@ export async function applyJediMigrationHint(
 export async function createWaitingFollowupTask(sourceUid: string): Promise<ItemDetailDto | null> {
   if (!isTauriRuntime()) return null;
   return await invoke<ItemDetailDto | null>("create_waiting_followup_task_cmd", { sourceUid });
+}
+
+export interface JediTimerSnapshotDto {
+  kind: "review_5m" | "review_15m" | "crowbar_90s" | "brake_15m" | "silence_2m" | "silence_4m" | string;
+  item_uid: string | null;
+  item_title: string | null;
+  running: boolean;
+  remaining_secs: number;
+  total_secs: number;
+  started_at_ms: number;
+}
+
+export interface PendingPomodoroSummaryDto {
+  id: string;
+  kind: "pomo_focus" | "review_5m" | "review_15m" | "brake_15m" | "silence_2m" | "silence_4m" | string;
+  item_uid: string | null;
+  item_title: string | null;
+  duration_secs: number;
+  completed_at_ms: number;
+}
+
+export interface GmailMailDaysDto {
+  count: number;
+  linear_days: number;
+  taguchi_days: number;
+  fetched_at_ms: number;
+  truncated: boolean;
+  connected: boolean;
+  account_label: string | null;
+  error: string | null;
+}
+
+export async function startJediTimer(
+  kind: string,
+  durationSecs: number,
+  itemUid: string | null = null,
+  itemTitle: string | null = null,
+): Promise<JediTimerSnapshotDto> {
+  if (!isTauriRuntime()) {
+    return {
+      kind,
+      item_uid: itemUid,
+      item_title: itemTitle,
+      running: true,
+      remaining_secs: durationSecs,
+      total_secs: durationSecs,
+      started_at_ms: Date.now(),
+    };
+  }
+  return await invoke<JediTimerSnapshotDto>("start_jedi_timer_cmd", {
+    kind,
+    itemUid,
+    itemTitle,
+    durationSecs,
+  });
+}
+
+export async function stopJediTimer(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return await invoke<boolean>("stop_jedi_timer_cmd");
+}
+
+export async function getJediTimer(): Promise<JediTimerSnapshotDto | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<JediTimerSnapshotDto | null>("get_jedi_timer_cmd");
+}
+
+export async function getPendingPomodoroSummary(): Promise<PendingPomodoroSummaryDto | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<PendingPomodoroSummaryDto | null>("get_pending_pomodoro_summary_cmd");
+}
+
+export async function dismissPendingPomodoroSummary(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return await invoke<boolean>("dismiss_pending_pomodoro_summary_cmd");
+}
+
+export async function applyJediReview2Windows(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>("apply_jedi_review_2windows_cmd");
+}
+
+export async function toggleJediFocusTunnel(active: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return active;
+  return await invoke<boolean>("toggle_jedi_focus_tunnel_cmd", { active });
+}
+
+export async function getJediFocusTunnelState(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>("get_jedi_focus_tunnel_state_cmd");
+}
+
+export async function getJediGmailMailDays(forceRefresh = false): Promise<GmailMailDaysDto> {
+  if (!isTauriRuntime()) {
+    return {
+      count: 0,
+      linear_days: 0,
+      taguchi_days: 0,
+      fetched_at_ms: Date.now(),
+      truncated: false,
+      connected: false,
+      account_label: null,
+      error: null,
+    };
+  }
+  return await invoke<GmailMailDaysDto>("get_jedi_gmail_mail_days_cmd", { forceRefresh });
 }

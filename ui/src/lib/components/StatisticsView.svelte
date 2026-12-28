@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
     api,
     isTauriRuntime,
+    type GmailMailDaysDto,
     type StatisticsBundleDto,
     type StatsBreakdownRow,
     type StatsHeatmapCell,
@@ -41,6 +43,46 @@
   });
   let fatigueModalOpen = $state(false);
   let pruneModalOpen = $state(false);
+  let gmailMailDays = $state.raw<GmailMailDaysDto | null>(null);
+  let gmailLoading = $state(false);
+  let gmailError = $state<string | null>(null);
+  let wasStatsActive = false;
+
+  async function loadGmailMailDays(force = false) {
+    if (!jediEnabled || gmailLoading) return;
+    gmailLoading = true;
+    gmailError = null;
+    try {
+      gmailMailDays = await api.getJediGmailMailDays(force);
+    } catch (err) {
+      gmailError = String(err);
+      console.warn("[jedi] getJediGmailMailDays failed:", err);
+    } finally {
+      gmailLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (store.jediStatsOpenPrune) {
+      pruneModalOpen = true;
+      store.jediStatsOpenPrune = false;
+    }
+  });
+
+  $effect(() => {
+    const isNowActive = active;
+    const isJedi = jediEnabled;
+    if (isNowActive && isJedi && !wasStatsActive) {
+      untrack(() => {
+        const cur = gmailMailDays;
+        const stale = !cur || !cur.fetched_at_ms || Date.now() - cur.fetched_at_ms >= 30 * 60_000;
+        if (stale && !gmailLoading) {
+          void loadGmailMailDays(false);
+        }
+      });
+    }
+    wasStatsActive = isNowActive;
+  });
   let customFrom = $state(localIsoDate(new Date(Date.now() - 29 * 86400_000)));
   let customTo = $state(localIsoDate());
   let loading = $state(false);
@@ -941,6 +983,44 @@
                 {/if}
               </svg>
             </div>
+
+            {#if gmailMailDays?.connected}
+              <div class="panel-card">
+                <div class="panel-head">
+                  <h3>{t("jediGmailMailDaysTitle")}</h3>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <span class="kpi-hint tabular">{t("jediTaguchiLabel")}: {gmailMailDays.taguchi_days}</span>
+                    <button
+                      type="button"
+                      class="act-btn"
+                      disabled={gmailLoading}
+                      onclick={() => void loadGmailMailDays(true)}
+                      title={isEn() ? "Refresh Gmail mail-days" : "Обновить письмодни Gmail"}
+                    >
+                      {gmailLoading ? "…" : "↻"}
+                    </button>
+                  </div>
+                </div>
+                <svg viewBox="0 0 220 52" class="jedi-mini-svg">
+                  <text x="0" y="18" class="axis-txt">{isEn() ? "Inbox" : "Писем"}</text>
+                  <text x="80" y="18" class="axis-txt tabular">{gmailMailDays.count}{gmailMailDays.truncated ? "+" : ""}</text>
+                  <text x="0" y="38" class="axis-txt">{isEn() ? "Linear" : "Линейные"}</text>
+                  <text x="80" y="38" class="axis-txt tabular">{gmailMailDays.linear_days}</text>
+                </svg>
+                {#if gmailMailDays.error || gmailError}
+                  <div style="font-size:10.5px;color:var(--warn);margin-top:2px;">{gmailMailDays.error || gmailError}</div>
+                {/if}
+              </div>
+            {/if}
+            {#if !gmailMailDays?.connected && gmailError}
+              <div class="panel-card">
+                <div class="panel-head">
+                  <h3>{t("jediGmailMailDaysTitle")}</h3>
+                  <button type="button" class="act-btn" disabled={gmailLoading} onclick={() => void loadGmailMailDays(true)}>↻</button>
+                </div>
+                <div style="font-size:11px;color:var(--warn);">{gmailError}</div>
+              </div>
+            {/if}
           </div>
 
           <div class="jedi-noise-row">

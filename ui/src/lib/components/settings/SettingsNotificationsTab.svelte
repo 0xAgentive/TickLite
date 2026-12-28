@@ -646,7 +646,17 @@
   <div class="tg-head-row">
     <div>
       <div class="card-title" data-setting-id="tg_bot" class:setting-pulse={highlightedSettingId === "tg_bot"}>{isEn() ? "Telegram bot (Pomodoro & reminders)" : "Telegram-бот (Помодоро и напоминания)"}</div>
-      <div class="st-note">{isEn() ? "Outbound sending only (sendMessage) — no incoming message polling." : "Только исходящая отправка (`sendMessage`) без опроса входящих сообщений."}</div>
+      <div class="st-note">
+        {#if tgPrefs.jedi_inbound_polling_enabled}
+          {isEn()
+            ? "Outbound + opt-in inbound getUpdates for \"Thanks:\" and Inbox (409 backoff 10m)."
+            : "Исходящая отправка + опциональный опрос getUpdates для «Спасибо:» и Входящих (backoff 10м при 409)."}
+        {:else}
+          {isEn()
+            ? "Outbound sending (sendMessage) by default; inbound getUpdates is opt-in below."
+            : "По умолчанию только отправка (sendMessage); опрос getUpdates включается вручную ниже."}
+        {/if}
+      </div>
     </div>
     <label class="st-check">
       <input
@@ -781,6 +791,64 @@
         <span>{ev.emoji} {ev.label}</span>
       </label>
     {/each}
+  </div>
+
+  <div class="st-subhead">{isEn() ? "Jedi digests & inbound" : "Джедай-дайджесты и ответы"}</div>
+  <div class="tg-jedi-grid">
+    <div class="st-row">
+      <label class="st-check">
+        <input
+          type="checkbox"
+          class="p5-switch sm"
+          checked={Boolean(tgPrefs.jedi_morning_anchor_enabled)}
+          onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_morning_anchor_enabled: (e.currentTarget as HTMLInputElement).checked })}
+        />
+        <span>🌱 {isEn() ? "Morning Anchor (Top-3)" : "Утренний якорь (Топ-3)"}</span>
+      </label>
+      <input
+        class="st-num"
+        style="width:76px"
+        type="text"
+        value={tgPrefs.jedi_morning_time ?? "08:30"}
+        onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_morning_time: (e.currentTarget as HTMLInputElement).value.trim() || "08:30" })}
+      />
+    </div>
+    <div class="st-row">
+      <label class="st-check">
+        <input
+          type="checkbox"
+          class="p5-switch sm"
+          checked={Boolean(tgPrefs.jedi_evening_crowbar_enabled)}
+          onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_evening_crowbar_enabled: (e.currentTarget as HTMLInputElement).checked })}
+        />
+        <span>🔨 {isEn() ? "Evening Crowbar (90s)" : "Вечерний Гвоздодёр (90с)"}</span>
+      </label>
+      <input
+        class="st-num"
+        style="width:76px"
+        type="text"
+        value={tgPrefs.jedi_evening_time ?? "21:00"}
+        onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_evening_time: (e.currentTarget as HTMLInputElement).value.trim() || "21:00" })}
+      />
+    </div>
+    <div class="st-row">
+      <div>
+        <label class="st-check">
+          <input
+            type="checkbox"
+            class="p5-switch sm"
+            checked={Boolean(tgPrefs.jedi_inbound_polling_enabled)}
+            onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_inbound_polling_enabled: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>📥 {isEn() ? "Inbound replies (opt-in getUpdates)" : "Входящие ответы (opt-in getUpdates)"}</span>
+        </label>
+        <div class="st-note">
+          {isEn()
+            ? "\"Thanks: ...\" appends to Diary, other text goes to Inbox. Skips /commands. 10m backoff on HTTP 409 Conflict."
+            : "«Спасибо: …» дописывается в Дневник, остальной текст — во Входящие. Команды /… не перехватываются. Пауза 10 мин при 409 Conflict."}
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="tg-head-row" style="margin-top:4px">
@@ -928,6 +996,15 @@
     display: grid;
     grid-template-columns: repeat(2, 1fr);
     gap: 6px 12px;
+  }
+  .tg-jedi-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
   }
   .tg-preview-bubble {
     background: var(--bg-void);

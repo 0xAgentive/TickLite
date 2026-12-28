@@ -60,9 +60,28 @@ pub fn compute_statistics_bundle(
     exclude_anomalies: bool,
 ) -> Result<StatisticsBundleDto> {
     const ANOMALY_DURATION_SEC: i64 = 4 * 3600;
-    let tz = parse_tz(tz_name.or(Some("Europe/Moscow")));
+    let eff_tz = tz_name.map(str::trim).filter(|s| !s.is_empty());
+    let tz_opt = eff_tz.map(|t| parse_tz(Some(t)));
     let now_utc = Utc::now();
-    let local_today = now_utc.with_timezone(&tz).date_naive();
+    let local_today = crate::jedi::resolve_today_date(eff_tz);
+    let to_local_date = |dt: DateTime<Utc>| -> NaiveDate {
+        match tz_opt {
+            Some(tz) => dt.with_timezone(&tz).date_naive(),
+            None => dt.with_timezone(&chrono::Local).date_naive(),
+        }
+    };
+    let to_local_dt = |dt: DateTime<Utc>| -> (NaiveDate, u32, u32) {
+        match tz_opt {
+            Some(tz) => {
+                let l = dt.with_timezone(&tz);
+                (l.date_naive(), l.hour(), l.weekday().num_days_from_monday())
+            }
+            None => {
+                let l = dt.with_timezone(&chrono::Local);
+                (l.date_naive(), l.hour(), l.weekday().num_days_from_monday())
+            }
+        }
+    };
 
     let earliest_item_str: Option<String> = db
         .conn
@@ -80,7 +99,7 @@ pub fn compute_statistics_bundle(
         .into_iter()
         .flatten()
         .filter_map(|s| parse_utc(&s))
-        .map(|dt| dt.with_timezone(&tz).date_naive())
+        .map(to_local_date)
         .min()
         .unwrap_or(local_today - Duration::days(30));
 
@@ -120,8 +139,18 @@ pub fn compute_statistics_bundle(
     let prev_to = from_date - Duration::days(1);
     let prev_from = prev_to - Duration::days(span_days - 1);
 
+    let to_local_hm = |dt: DateTime<Utc>| -> String {
+        match tz_opt {
+            Some(tz) => dt.with_timezone(&tz).format("%H:%M").to_string(),
+            None => dt.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+        }
+    };
     let to_utc_ms = |d: NaiveDate| -> i64 {
-        from_civil_in_tz(d, NaiveTime::from_hms_opt(0, 0, 0).unwrap(), tz).timestamp_millis()
+        let mid = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+        match tz_opt {
+            Some(tz) => from_civil_in_tz(d, mid, tz).timestamp_millis(),
+            None => crate::jedi::local_civil_to_utc(d, mid).timestamp_millis(),
+        }
     };
     let cur_start_ms = to_utc_ms(from_date);
     let cur_end_ms = to_utc_ms(to_date + Duration::days(1));
@@ -246,7 +275,7 @@ pub fn compute_statistics_bundle(
             let (status, list_uid, prio_i, tags_raw, due_ms, cr_at, comp_at, upd_at) = row_res?;
             if let Some(cr_dt) = cr_at.as_deref().and_then(parse_utc) {
                 let ms = cr_dt.timestamp_millis();
-                let d = cr_dt.with_timezone(&tz).date_naive();
+                let d = to_local_date(cr_dt);
                 if ms >= cur_start_ms && ms < cur_end_ms {
                     cur_created += 1;
                 } else if ms >= prev_start_ms && ms < prev_end_ms {
@@ -275,8 +304,7 @@ pub fn compute_statistics_bundle(
                 continue;
             };
             let ms = comp_dt.timestamp_millis();
-            let comp_local = comp_dt.with_timezone(&tz);
-            let comp_date = comp_local.date_naive();
+            let (comp_date, comp_hour, comp_wd) = to_local_dt(comp_dt);
 
             if ms >= today_start_ms && ms < today_end_ms {
                 today_completed += 1;
@@ -294,12 +322,12 @@ pub fn compute_statistics_bundle(
 
             if ms >= cur_start_ms && ms < cur_end_ms {
                 cur_completed += 1;
-                let hr = comp_local.hour() as usize;
+                let hr = comp_hour as usize;
                 if hr < 24 {
                     hourly_tasks_done[hr] += 1;
                 }
                 *weekday_counts
-                    .entry(comp_local.weekday().num_days_from_monday())
+                    .entry(comp_wd)
                     .or_default() += 1;
                 *list_counts.entry(list_uid).or_default() += 1;
                 let p_key = match prio_i {
@@ -439,8 +467,7 @@ pub fn compute_statistics_bundle(
             }
             let Some(dt) = parse_utc(&en_at).or_else(|| parse_utc(&st_at)) else { continue };
             let ms = dt.timestamp_millis();
-            let local_dt = dt.with_timezone(&tz);
-            let local_d = local_dt.date_naive();
+            let (local_d, local_hour, _) = to_local_dt(dt);
 
             if ms >= yest_start_ms && ms < today_start_ms {
                 yest_pomo_count += 1;
@@ -457,7 +484,7 @@ pub fn compute_statistics_bundle(
             if ms >= cur_start_ms && ms < cur_end_ms {
                 cur_pomo_count += 1;
                 cur_focus_sec += dur_sec;
-                let hr = local_dt.hour() as usize;
+                let hr = local_hour as usize;
                 if hr < 24 {
                     hourly_focus_sec[hr] += dur_sec;
                 }
@@ -845,7 +872,7 @@ pub fn compute_statistics_bundle(
                     };
                     let ms = comp_dt.timestamp_millis();
                     if ms >= day_start_ms && ms < day_end_ms {
-                        let time_label = Some(comp_dt.with_timezone(&tz).format("%H:%M").to_string());
+                        let time_label = Some(to_local_hm(comp_dt));
                         completed_tasks.push(StatsDayTaskDto {
                             uid,
                             title,
@@ -865,7 +892,7 @@ pub fn compute_statistics_bundle(
                             let time_label = due_at
                                 .as_deref()
                                 .and_then(parse_utc)
-                                .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string());
+                                .map(&to_local_hm);
                             planned_tasks.push(StatsDayTaskDto {
                                 uid,
                                 title,
@@ -919,8 +946,8 @@ pub fn compute_statistics_bundle(
                 let Some(en_dt) = parse_utc(&en_at).or_else(|| parse_utc(&st_at)) else { continue };
                 let ms = en_dt.timestamp_millis();
                 if ms >= day_start_ms && ms < day_end_ms {
-                    let st_local = parse_utc(&st_at).unwrap_or(en_dt).with_timezone(&tz);
-                    let en_local = en_dt.with_timezone(&tz);
+                    let st_lbl = to_local_hm(parse_utc(&st_at).unwrap_or(en_dt));
+                    let en_lbl = to_local_hm(en_dt);
                     focus_sessions.push(StatsDaySessionDto {
                         id,
                         item_uid,
@@ -929,8 +956,8 @@ pub fn compute_statistics_bundle(
                         list_color,
                         started_at: st_at,
                         ended_at: en_at,
-                        start_label: st_local.format("%H:%M").to_string(),
-                        end_label: en_local.format("%H:%M").to_string(),
+                        start_label: st_lbl,
+                        end_label: en_lbl,
                         duration_min: (dur_sec / 60).max(1),
                         mode,
                     });

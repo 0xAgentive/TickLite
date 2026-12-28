@@ -305,6 +305,10 @@ pub struct DueReminderDto {
     #[serde(default)]
     pub due_at: Option<String>,
     #[serde(default)]
+    pub all_day: bool,
+    #[serde(default)]
+    pub is_work_scope: bool,
+    #[serde(default)]
     pub checklist: Vec<ChecklistItem>,
     #[serde(default)]
     pub subtasks: Vec<ItemSummaryDto>,
@@ -2093,14 +2097,21 @@ impl Database {
             [],
             |r| r.get(0),
         )?;
-        let today: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
-             WHERE i.status = 'open' AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
-               AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
-               AND i.due_epoch_ms IS NOT NULL AND i.due_epoch_ms < ?1",
-            [tomorrow_start_ms],
-            |r| r.get(0),
-        )?;
+        let prefs_sb = self.get_app_prefs().unwrap_or_default();
+        let today: i64 = if prefs_sb.jedi_mode != "off" {
+            crate::jedi::compute_jedi_metrics(self, tz_name)
+                .map(|m| m.must_today_count)
+                .unwrap_or(0)
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
+                 WHERE i.status = 'open' AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
+                   AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
+                   AND i.due_epoch_ms IS NOT NULL AND i.due_epoch_ms < ?1",
+                [tomorrow_start_ms],
+                |r| r.get(0),
+            )?
+        };
         let tomorrow: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
              WHERE i.status = 'open' AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
@@ -6758,9 +6769,12 @@ impl Database {
                     COALESCE(NULLIF(TRIM(i.content), ''), NULLIF(TRIM(i.desc_text), '')),
                     COALESCE(i.list_name, (SELECT l2.name FROM lists l2 WHERE l2.uid = i.list_uid)),
                     i.priority,
-                    i.due_at
+                    i.due_at,
+                    COALESCE(i.all_day, 0),
+                    COALESCE(l.is_work_scope, 0)
              FROM reminder_queue r
              JOIN items i ON i.uid = r.item_uid
+             LEFT JOIN lists l ON l.uid = i.list_uid
              LEFT JOIN checklist_items c ON c.item_uid = r.item_uid AND c.id = r.checklist_id
              WHERE r.status = 'pending'
                AND REPLACE(COALESCE(r.snoozed_until, r.trigger_at), '+00:00', 'Z') <= ?1
@@ -6792,6 +6806,8 @@ impl Database {
                     list_name: r.get(5)?,
                     priority: int_to_priority(prio_i).to_string(),
                     due_at: r.get(7)?,
+                    all_day: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                    is_work_scope: r.get::<_, i64>(9).unwrap_or(0) != 0,
                     checklist: Vec::new(),
                     subtasks: Vec::new(),
                 })

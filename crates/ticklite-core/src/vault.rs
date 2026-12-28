@@ -305,6 +305,29 @@ impl Database {
                             hc.op_at
                         ])?;
                     }
+                    PortableEntity::JediDailyReflection(ref_dto) => {
+                        tx.execute(
+                            "INSERT INTO jedi_daily_reflections(day_key, gratitude_yesterday, morning_freshness, subjective_minute_sec, inbox_zero_reached, no_list_day, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                             ON CONFLICT(day_key) DO UPDATE SET
+                               gratitude_yesterday = excluded.gratitude_yesterday,
+                               morning_freshness = excluded.morning_freshness,
+                               subjective_minute_sec = excluded.subjective_minute_sec,
+                               inbox_zero_reached = excluded.inbox_zero_reached,
+                               no_list_day = excluded.no_list_day,
+                               updated_at = excluded.updated_at",
+                            params![
+                                ref_dto.day_key,
+                                ref_dto.gratitude_yesterday,
+                                ref_dto.morning_freshness,
+                                ref_dto.subjective_minute_sec,
+                                if ref_dto.inbox_zero_reached { 1 } else { 0 },
+                                if ref_dto.no_list_day { 1 } else { 0 },
+                                ref_dto.created_at,
+                                ref_dto.updated_at,
+                            ],
+                        )?;
+                    }
                 }
             }
         }
@@ -615,6 +638,33 @@ impl Database {
                     status: r.get(5)?,
                     checkin_at: r.get(6)?,
                     op_at: r.get(7)?,
+                }))
+            })?;
+            for row in rows {
+                let entity: PortableEntity = row?;
+                serde_json::to_writer(&mut writer, &entity)?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+        }
+
+        // 6. Jedi Daily Reflections (local-only, never pushed to op_log)
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT day_key, gratitude_yesterday, morning_freshness, subjective_minute_sec,
+                        inbox_zero_reached, no_list_day, created_at, updated_at
+                 FROM jedi_daily_reflections ORDER BY day_key ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PortableEntity::JediDailyReflection(JediDailyReflectionDto {
+                    day_key: r.get(0)?,
+                    gratitude_yesterday: r.get(1)?,
+                    morning_freshness: r.get(2)?,
+                    subjective_minute_sec: r.get(3)?,
+                    inbox_zero_reached: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                    no_list_day: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
                 }))
             })?;
             for row in rows {
@@ -1197,6 +1247,63 @@ impl Database {
 
             std::fs::write(target_dir.join(file_name), md.as_bytes())?;
             written += 1;
+        }
+
+        // Export Jedi Daily Reflections to reflections/YYYY-MM-DD.md
+        let refl_dir = root.join("reflections");
+        let mut rstmt = self.conn.prepare(
+            "SELECT day_key, gratitude_yesterday, morning_freshness, subjective_minute_sec,
+                    inbox_zero_reached, no_list_day, created_at, updated_at
+             FROM jedi_daily_reflections ORDER BY day_key ASC",
+        )?;
+        let rrows = rstmt
+            .query_map([], |r| {
+                Ok(JediDailyReflectionDto {
+                    day_key: r.get(0)?,
+                    gratitude_yesterday: r.get(1)?,
+                    morning_freshness: r.get(2)?,
+                    subjective_minute_sec: r.get(3)?,
+                    inbox_zero_reached: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                    no_list_day: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !rrows.is_empty() {
+            std::fs::create_dir_all(&refl_dir)?;
+            for rf in rrows {
+                let safe_day: String = rf
+                    .day_key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if safe_day.is_empty() {
+                    continue;
+                }
+                let mut md = String::new();
+                md.push_str("---\nschema_version: 2\nkind: jedi_daily_reflection\n");
+                md.push_str(&format!("day_key: {safe_day}\n"));
+                if let Some(mf) = rf.morning_freshness {
+                    md.push_str(&format!("morning_freshness: {mf}\n"));
+                }
+                if let Some(sm) = rf.subjective_minute_sec {
+                    md.push_str(&format!("subjective_minute_sec: {sm:.2}\n"));
+                }
+                md.push_str(&format!(
+                    "inbox_zero_reached: {}\nno_list_day: {}\n",
+                    rf.inbox_zero_reached, rf.no_list_day
+                ));
+                md.push_str("---\n\n");
+                md.push_str(&format!("# Рефлексия дня {safe_day}\n\n"));
+                if !rf.gratitude_yesterday.trim().is_empty() {
+                    md.push_str("## Спасибо вчерашнему себе\n\n");
+                    md.push_str(rf.gratitude_yesterday.trim());
+                    md.push('\n');
+                }
+                std::fs::write(refl_dir.join(format!("{safe_day}.md")), md.as_bytes())?;
+                written += 1;
+            }
         }
         Ok(written)
     }
@@ -4547,6 +4654,51 @@ mod tests {
         db.export_item_to_obsidian(&created.uid, &vault_dir, &data_dir, &prefs).unwrap();
         let conflicts_dir = vault_dir.join("_conflicts");
         assert!(conflicts_dir.is_dir(), "expected _conflicts backup directory on single-item overwrite");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn portable_ndjson_and_markdown_export_preserve_jedi_daily_reflections() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_jedi_vault_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ndjson_path = tmp.join("entities.ndjson");
+        let md_dir = tmp.join("md");
+
+        let mut src = Database::open_in_memory("jedi-vault-src").unwrap();
+        src.ensure_default_inbox().unwrap();
+        let refl = JediDailyReflectionDto {
+            day_key: "2026-12-28".into(),
+            gratitude_yesterday: "Закрыл Итерацию 1 спокойно\nСделал прогулку".into(),
+            morning_freshness: Some(8),
+            subjective_minute_sec: Some(58.4),
+            inbox_zero_reached: true,
+            no_list_day: false,
+            created_at: 1000,
+            updated_at: 2000,
+        };
+        src.save_jedi_reflection(&refl).unwrap();
+
+        let exported = src.export_portable_ndjson(&ndjson_path).unwrap();
+        assert!(exported >= 1);
+
+        let mut dst = Database::open_in_memory("jedi-vault-dst").unwrap();
+        dst.ensure_default_inbox().unwrap();
+        dst.import_portable_ndjson(&ndjson_path).unwrap();
+        let got = dst.get_jedi_reflection("2026-12-28").unwrap();
+        assert_eq!(got.day_key, "2026-12-28");
+        assert_eq!(got.gratitude_yesterday, refl.gratitude_yesterday);
+        assert_eq!(got.morning_freshness, Some(8));
+        assert_eq!(got.subjective_minute_sec, Some(58.4));
+        assert!(got.inbox_zero_reached);
+        assert!(!got.no_list_day);
+
+        let md_count = src.export_markdown_vault(&md_dir).unwrap();
+        assert!(md_count >= 1);
+        let refl_md = md_dir.join("reflections").join("2026-12-28.md");
+        assert!(refl_md.is_file(), "expected {}", refl_md.display());
+        let raw = std::fs::read_to_string(&refl_md).unwrap();
+        assert!(raw.contains("Закрыл Итерацию 1 спокойно"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

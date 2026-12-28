@@ -275,6 +275,38 @@ class QuickBallService : Service() {
     } else {
       startForeground(NOTIF_ID, notif)
     }
+
+    // Enrich QuickBall notification subtitle asynchronously with Top-3 anchor count/first task
+    // when Jedi mode is enabled (1 tap on the floating bubble still opens quick_add directly!).
+    val appCtx = applicationContext ?: this
+    NativeDbExecutor.submit(appCtx) {
+      try {
+        val prefs = ReminderScheduler.loadAppPrefsJson(appCtx) ?: return@submit
+        val jediMode = prefs.optString("jedi_mode", "off").trim().lowercase()
+        if (jediMode == "off") return@submit
+        val limit = prefs.optInt("jedi_must_today_limit", 3).coerceIn(1, 4)
+        val vac = prefs.optBoolean("jedi_vacation_mode", false)
+        val (cnt, items) = TodayWidgetProvider.loadJediMustTodayTasks(appCtx, limit, vac)
+        val firstTitle = items.firstOrNull()?.title?.take(42)
+        val enrichedBody = when {
+          cnt == 0 -> if (isEn) "Must Today is clear — tap bubble to capture" else "«Надо сегодня» пусто — тап для ввода"
+          firstTitle != null -> if (isEn) "Must Today ($cnt): $firstTitle" else "Надо сегодня ($cnt): $firstTitle"
+          else -> if (isEn) "Must Today: $cnt" else "Надо сегодня: $cnt"
+        }
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return@submit
+        val updated = NotificationCompat.Builder(appCtx, CHANNEL_ID)
+          .setSmallIcon(R.drawable.ic_stat_ticklite)
+          .setColor(accent)
+          .setContentTitle(title)
+          .setContentText(enrichedBody)
+          .setOngoing(true)
+          .setPriority(NotificationCompat.PRIORITY_LOW)
+          .setContentIntent(hidePi)
+          .build()
+        if (isRunning) nm.notify(NOTIF_ID, updated)
+      } catch (_: Throwable) {
+      }
+    }
   }
 
   private fun dp(v: Int): Int {

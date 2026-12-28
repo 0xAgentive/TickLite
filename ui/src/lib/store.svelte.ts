@@ -105,6 +105,11 @@ export class AppStore {
   habits = $state.raw<HabitViewDto[]>([]);
   jediMetrics = $state.raw<JediMetricsDto | null>(null);
   jediTodayReflection = $state.raw<JediDailyReflectionDto | null>(null);
+  jediCrowbarOpen = $state(false);
+  jediInboxDigestOpen = $state(false);
+  jediPomoTargetTab = $state<"pomo" | "stopwatch" | "brake" | "subj_min" | null>(null);
+  jediStatsOpenPrune = $state(false);
+  jediFocusTunnelActive = $state(false);
   appPrefs = $state.raw<AppPrefsDto>(defaultAppPrefs());
   viewPrefs = $state.raw<ViewPrefsDto>({
     view_mode: "list",
@@ -782,6 +787,7 @@ export class AppStore {
           ? loaded.jedi_hide_achievement_score
           : true,
       jedi_migration_prompt_dismissed: Boolean(loaded.jedi_migration_prompt_dismissed),
+      jedi_calendar_meetings_only: Boolean(loaded.jedi_calendar_meetings_only),
     };
     this.applyTheme(this.appPrefs.theme);
     if (this.appPrefs.jedi_mode !== "off") {
@@ -822,6 +828,7 @@ export class AppStore {
         jedi_hide_sidebar_counts: true,
         jedi_hide_achievement_score: true,
         jedi_quiet_alarms: true,
+        jedi_calendar_meetings_only: true,
       });
     } else {
       await this.saveAppPrefs({ jedi_mode: "custom" });

@@ -692,9 +692,12 @@
     return m;
   });
 
+  let meetingsOnly = $derived((store.appPrefs.jedi_mode ?? "off") !== "off" && Boolean(store.appPrefs.jedi_calendar_meetings_only));
+  let visibleCalItems = $derived(meetingsOnly ? calItems.filter((it) => !it.all_day) : calItems);
+
   let itemsByDay = $derived.by(() => {
     const map = new Map<string, ItemSummaryDto[]>();
-    for (const it of calItems) {
+    for (const it of visibleCalItems) {
       if (!it.due_at) continue;
       const d = new Date(it.due_at);
       if (Number.isNaN(d.getTime())) continue;
@@ -727,7 +730,7 @@
     const winStart = new Date(gridDates[0].getFullYear(), gridDates[0].getMonth(), gridDates[0].getDate()).getTime();
     const dayMs = 86_400_000;
     const totalDays = gridDates.length;
-    return calItems
+    return visibleCalItems
       .map((it) => {
         const endRef = it.due_at ? new Date(it.due_at) : null;
         if (!endRef || Number.isNaN(endRef.getTime())) return null;
@@ -851,6 +854,16 @@
         <input type="checkbox" bind:checked={includeCompleted} />
         {t("completedToggle")}
       </label>
+      {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+        <label class="comp-toggle" title={t("jediCalendarMeetingsOnly")}>
+          <input
+            type="checkbox"
+            checked={meetingsOnly}
+            onchange={(e) => void store.saveAppPrefs({ jedi_calendar_meetings_only: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          {t("jediCalendarMeetingsOnly")}
+        </label>
+      {/if}
       {#if store.appPrefs.enabled_modules.ai_agent}
         <button
           type="button"
