@@ -33,11 +33,72 @@
   let unlistenWg: (() => void) | null = null;
   let unlistenPin: (() => void) | null = null;
 
-  // BL-013 + BL-065: Popout header Window Groups controls & edge-clamped tooltips
+  // BL-013 + BL-065 + BL-172: Popout header Window Groups controls, customizable toolbar & edge-clamped tooltips
   let wgDropOpen = $state(false);
   let wgCreateOpen = $state(false);
+  let toolbarCustomizeOpen = $state(false);
   let newGroupName = $state("");
   let headerTip = $state<{ title: string; desc?: string; hotkey?: string; x: number; y: number } | null>(null);
+
+  const POPOUT_ACTION_META: { id: string; labelRu: string; labelEn: string }[] = [
+    { id: "create_group", labelRu: "Создать группу (+)", labelEn: "Create group (+)" },
+    { id: "groups_menu", labelRu: "Меню групп окон", labelEn: "Window groups menu" },
+    { id: "detach_group", labelRu: "Убрать окно из группы", labelEn: "Remove window from group" },
+    { id: "minimize_group", labelRu: "Свернуть группу", labelEn: "Minimize group" },
+    { id: "close_group", labelRu: "Закрыть группу", labelEn: "Close group" },
+    { id: "pick_window", labelRu: "Прикрепить окно кликом", labelEn: "Attach window by click" },
+    { id: "group_editor", labelRu: "Состав и хоткей", labelEn: "Members & hotkey" },
+    { id: "toggle_dock", labelRu: "Показать/скрыть Mini-Dock", labelEn: "Toggle Mini-Dock" },
+    { id: "pin", labelRu: "Закрепить поверх (F12)", labelEn: "Pin on top (F12)" },
+  ];
+
+  let activeToolbarActions = $derived.by(() => {
+    const raw = store.appPrefs.popout_toolbar_actions;
+    const valid = new Set(POPOUT_ACTION_META.map((a) => a.id));
+    if (Array.isArray(raw)) {
+      return raw.filter((id) => valid.has(id));
+    }
+    return POPOUT_ACTION_META.map((a) => a.id);
+  });
+
+  function togglePopoutToolbarAction(actionId: string) {
+    const cur = [...activeToolbarActions];
+    const next = cur.includes(actionId)
+      ? cur.filter((id) => id !== actionId)
+      : [...cur, actionId];
+    void store.saveAppPrefs({ popout_toolbar_actions: next });
+  }
+
+  function movePopoutToolbarAction(actionId: string, dir: -1 | 1) {
+    const cur = [...activeToolbarActions];
+    const idx = cur.indexOf(actionId);
+    if (idx < 0) return;
+    const swap = idx + dir;
+    if (swap < 0 || swap >= cur.length) return;
+    [cur[idx], cur[swap]] = [cur[swap], cur[idx]];
+    void store.saveAppPrefs({ popout_toolbar_actions: cur });
+  }
+
+  function resetPopoutToolbarActions() {
+    void store.saveAppPrefs({ popout_toolbar_actions: POPOUT_ACTION_META.map((a) => a.id) });
+  }
+
+  async function detachFromActiveGroups() {
+    const targets = [...memberGroupsList];
+    if (targets.length === 0) return;
+    try {
+      for (const grp of targets) {
+        await api.toggleWindowInGroup(grp.id, currentWinLabel);
+      }
+      await store.refreshWindowGroups();
+      const names = targets.map((g) => g.name).join(", ");
+      store.showToast(
+        isEn() ? `Removed window from: ${names}` : `Окно убрано из: ${names}`,
+      );
+    } catch (err) {
+      store.showToast(isEn() ? `Detach error: ${err}` : `Ошибка открепления: ${err}`);
+    }
+  }
 
   function showHeaderTip(e: MouseEvent | FocusEvent, title: string, desc?: string, hotkey?: string) {
     const el = e.currentTarget as HTMLElement | null;
@@ -75,25 +136,53 @@
   async function syncPopoutState(fromEvent = false) {
     try {
       syncError = null;
-      await Promise.all([store.refreshAppPrefs(), store.refreshSidebar(), store.refreshWindowGroups()]);
-      if (route === "#popout/calendar") {
-        popKind = "calendar";
-        popId = "calendar";
-        await store.refreshDatePresets();
-        store.invalidateCache();
+      // BL-184: Slim per-popKind hydration to avoid cloning full sidebar/items/focus history into every WebView2 isolate
+      if (route === "#popout/window-group-editor" || route.startsWith("#popout/window-group-editor/")) {
+        popKind = "window-group-editor";
+        const raw = route.startsWith("#popout/window-group-editor/")
+          ? route.replace("#popout/window-group-editor/", "")
+          : "";
+        const decoded = raw ? decodeURIComponent(raw) : "";
+        popWgId = decoded && decoded !== "new" ? decoded : null;
+        popId = popWgId ?? "";
+        await Promise.all([store.refreshAppPrefs(), store.refreshWindowGroups()]);
       } else if (route === "#popout/pomodoro") {
         popKind = "pomodoro";
         popId = "pomodoro";
-        await store.refreshFocus();
+        const [, , snap, log] = await Promise.all([
+          store.refreshAppPrefs(),
+          store.refreshWindowGroups(),
+          api.getFocusSnapshot(),
+          api.listFocusLog(40),
+        ]);
+        store.focus = snap;
+        store.focusLog = log;
       } else if (route === "#popout/habits") {
         popKind = "habits";
         popId = "habits";
-        await store.refreshHabits();
+        await Promise.all([store.refreshAppPrefs(), store.refreshWindowGroups(), store.refreshHabits()]);
+      } else if (route === "#popout/calendar") {
+        popKind = "calendar";
+        popId = "calendar";
+        await Promise.all([
+          store.refreshAppPrefs(),
+          store.refreshSidebar(),
+          store.refreshWindowGroups(),
+          store.refreshDatePresets(),
+        ]);
+        store.invalidateCache();
       } else if (route.startsWith("#popout/item/")) {
         popKind = "item";
         const uid = decodeURIComponent(route.replace("#popout/item/", ""));
         popId = uid;
-        await Promise.all([store.refreshDatePresets(), store.refreshFocus()]);
+        const [, , , , focusSnap] = await Promise.all([
+          store.refreshAppPrefs(),
+          store.refreshSidebar(),
+          store.refreshWindowGroups(),
+          store.refreshDatePresets(),
+          api.getFocusSnapshot().catch(() => null),
+        ]);
+        if (focusSnap) store.focus = focusSnap;
         if (isTauriRuntime() && currentWinLabel && currentWinLabel !== "popout") {
           void api.updatePopoutTarget(currentWinLabel, "item", uid).catch(() => {});
         }
@@ -109,20 +198,15 @@
           return;
         }
         await store.selectItem(uid);
-      } else if (route === "#popout/window-group-editor" || route.startsWith("#popout/window-group-editor/")) {
-        popKind = "window-group-editor";
-        const raw = route.startsWith("#popout/window-group-editor/")
-          ? route.replace("#popout/window-group-editor/", "")
-          : "";
-        const decoded = raw ? decodeURIComponent(raw) : "";
-        popWgId = decoded && decoded !== "new" ? decoded : null;
-        popId = popWgId ?? "";
       } else if (route.startsWith("#popout/view/")) {
         popKind = "view";
         const rawToken = decodeURIComponent(route.replace("#popout/view/", ""));
         const view = parseViewToken(route.replace("#popout/view/", ""));
         popId = rawToken;
         await Promise.all([
+          store.refreshAppPrefs(),
+          store.refreshSidebar(),
+          store.refreshWindowGroups(),
           store.refreshDatePresets(),
           store.refreshFilters(),
           store.refreshTemplates(),
@@ -164,25 +248,36 @@
       listen<string>("items:changed", (e) => {
         if (e.payload === "prefs") pendingPrefs = true;
         else pendingItems = true;
+        const lastPayload = e.payload;
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(async () => {
           const doPrefs = pendingPrefs;
           const doItems = pendingItems;
           pendingPrefs = false;
           pendingItems = false;
-          if (e.payload !== "sync" && e.payload !== "ai_apply" && e.payload !== "ai_rollback" && store.isRecentLocalMutation()) return;
+          // BL-173: NEVER suppress "prefs" broadcasts across sibling popout windows!
           if (doPrefs) {
             await store.refreshAppPrefs();
           }
           if (doItems) {
+            if (lastPayload !== "sync" && lastPayload !== "ai_apply" && lastPayload !== "ai_rollback" && store.isRecentLocalMutation()) return;
             await syncPopoutState(true);
           }
-        }, 150);
+        }, 120);
       }).then((fn) => {
         unlistenChanged = fn;
       });
       listen<FocusSnapshot>("pomo:tick", (e) => {
-        store.focus = e.payload;
+        // BL-183: Ignore 1Hz ticks on unrelated or hidden popout windows
+        if (document.hidden) return;
+        const snap = e.payload;
+        if (
+          popKind === "pomodoro" ||
+          popKind === "view" ||
+          (popKind === "item" && snap?.linked_item_uid === popId)
+        ) {
+          store.focus = snap;
+        }
       }).then((fn) => {
         unlistenPomo = fn;
       });
@@ -473,223 +568,293 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <div class="popout-shell">
-  <header class="popout-bar" class:with-wc={isTauriRuntime()} data-tauri-drag-region>
+  {#if !store.appPrefs.popout_hide_top_bar || popKind !== "item"}
+  <header
+    class="popout-bar"
+    class:with-wc={isTauriRuntime()}
+    data-tauri-drag-region
+    oncontextmenu={(e) => {
+      if (popKind === "window-group-editor") return;
+      e.preventDefault();
+      toolbarCustomizeOpen = !toolbarCustomizeOpen;
+      wgDropOpen = false;
+      wgCreateOpen = false;
+    }}
+  >
     <span class="pop-badge" data-tauri-drag-region title={windowTitle}>
       {windowTitle}
     </span>
 
     <div class="pop-right">
       {#if popKind !== "window-group-editor"}
-      <div
-        class="wg-pop-wrap"
-        use:popoverScope={{ id: "popout-wg-create", open: wgCreateOpen, close: () => (wgCreateOpen = false) }}
-      >
-        <button
-          type="button"
-          class="icon-hdr-btn"
-          class:active={wgCreateOpen}
-          onclick={() => {
-            wgDropOpen = false;
-            newGroupName = windowTitle;
-            wgCreateOpen = !wgCreateOpen;
-          }}
-          onmouseenter={(e) => showHeaderTip(
-            e,
-            isEn() ? "New group + attach windows" : "Новая группа и прикрепление окон",
-            isEn() ? "Create group with this window, then click other windows to attach" : "Создать группу и сразу прикреплять другие окна кликами",
-          )}
-          onmouseleave={hideHeaderTip}
-          aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
-        >
-          <Icon name="plus" size={14} />
-        </button>
-        {#if wgCreateOpen}
-          <form class="wg-drop wg-create hairline-panel" onsubmit={submitQuickGroup}>
-            <div class="wg-drop-hd">{isEn() ? "New window group" : "Новая группа окон"}</div>
-            <input type="text" bind:value={newGroupName} placeholder={isEn() ? "Group name..." : "Название группы..."} autofocus />
-            <div class="wg-cr-acts">
-              <button type="button" class="mini-btn" onclick={() => (wgCreateOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
-              <button type="submit" class="mini-btn ok">{isEn() ? "Create & attach" : "Создать и прикрепить"}</button>
-            </div>
-          </form>
-        {/if}
-      </div>
-
-      <div
-        class="wg-pop-wrap"
-        use:popoverScope={{ id: "popout-wg-drop", open: wgDropOpen, close: () => (wgDropOpen = false) }}
-      >
-        <button
-          type="button"
-          class="icon-hdr-btn"
-          class:active={wgDropOpen || memberGroupsList.length > 0}
-          onclick={() => {
-            wgCreateOpen = false;
-            wgDropOpen = !wgDropOpen;
-          }}
-          onmouseenter={(e) => showHeaderTip(
-            e,
-            memberGroupsList.length > 0
-              ? (isEn() ? `Groups: ${memberGroupsList.map((g) => g.name).join(", ")}` : `Группы: ${memberGroupsList.map((g) => g.name).join(", ")}`)
-              : (isEn() ? "Window groups" : "Группы окон"),
-            isEn() ? "Membership & workspace actions" : "Состав и действия рабочей группы",
-          )}
-          onmouseleave={hideHeaderTip}
-          aria-label={isEn() ? "Window groups" : "Группы окон"}
-        >
-          {#if memberGroupsList.length > 0}<span class="wg-hdr-dot"></span>{/if}
-          <Icon name="window-group" size={14} />
-        </button>
-        {#if wgDropOpen}
-          <div class="wg-drop hairline-panel" role="menu">
-            {#if activeTargetGroup}
-              <div class="wg-drop-hd">{isEn() ? `Group: ${activeTargetGroup.name}` : `Группа: ${activeTargetGroup.name}`}</div>
-              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}>
-                <span class="wg-row-l"><Icon name="minimize" size={12} /> {isEn() ? "Minimize group (taskbar)" : "Свернуть группу (в панель задач)"}</span>
-              </button>
-              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}>
-                <span class="wg-row-l"><Icon name="close" size={12} /> {isEn() ? "Close group (keep positions)" : "Закрыть группу (сохранить позиции)"}</span>
-              </button>
-              <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; void triggerPickExternalWindow(); }}>
-                <span class="wg-row-l"><Icon name="crosshair" size={12} /> {isEn() ? "Attach window by click" : "Прикрепить окно кликом"}</span>
-              </button>
-              <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupPin(activeTargetGroup!)}>
-                <span class="wg-row-l"><Icon name="pin" size={12} /> {groupPinned ? (isEn() ? "Unpin entire group" : "Открепить всю группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу")}</span>
-              </button>
-              <button type="button" class="wg-drop-row" onclick={() => { const gid = activeTargetGroup!.id; wgDropOpen = false; void api.openWindowGroupEditor(gid); }}>
-                <span class="wg-row-l"><Icon name="sliders" size={12} /> {isEn() ? "Members & hotkey…" : "Состав и хоткей…"}</span>
-              </button>
-              <div class="wg-sep"></div>
-            {/if}
-            <div class="wg-drop-hd">{isEn() ? "This window membership" : "Участие этого окна"}</div>
-            {#if store.windowGroups.length === 0}
-              <div class="wg-empty">{isEn() ? "No groups yet" : "Пока нет групп"}</div>
-            {:else}
-              {#each store.windowGroups as grp (grp.id)}
-                {@const included = isThisWindowInGroup(grp)}
-                <button type="button" class="wg-drop-row" class:included onclick={() => void toggleInGroup(grp)}>
-                  <span class="truncate">{grp.name} ({grp.windows.length})</span>
-                  {#if included}<Icon name="check" size={12} color="var(--accent-text)" />{/if}
-                </button>
-              {/each}
-            {/if}
-            <div class="wg-sep"></div>
-            <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; newGroupName = windowTitle; wgCreateOpen = true; }}>
-              <span class="wg-row-l"><Icon name="plus" size={12} /> {isEn() ? "New group with this window" : "Новая группа с этим окном"}</span>
+      {#each activeToolbarActions as actId (actId)}
+        {#if actId === "create_group"}
+          <div
+            class="wg-pop-wrap"
+            use:popoverScope={{ id: "popout-wg-create", open: wgCreateOpen, close: () => (wgCreateOpen = false) }}
+          >
+            <button
+              type="button"
+              class="icon-hdr-btn"
+              class:active={wgCreateOpen}
+              onclick={() => {
+                wgDropOpen = false;
+                toolbarCustomizeOpen = false;
+                newGroupName = windowTitle;
+                wgCreateOpen = !wgCreateOpen;
+              }}
+              onmouseenter={(e) => showHeaderTip(
+                e,
+                isEn() ? "New group + attach windows" : "Новая группа и прикрепление окон",
+                isEn() ? "Create group with this window, then click other windows to attach" : "Создать группу и сразу прикреплять другие окна кликами",
+              )}
+              onmouseleave={hideHeaderTip}
+              aria-label={isEn() ? "Create new window group" : "Создать новую группу окон"}
+            >
+              <Icon name="plus" size={14} />
             </button>
-            <button type="button" class="wg-drop-row" onclick={() => void toggleMiniDockVisibility()}>
-              <span class="wg-row-l"><Icon name="external-link" size={12} /> {store.appPrefs.show_window_dock ? (isEn() ? "Hide floating Mini-Dock" : "Скрыть плавающий Mini-Dock") : (isEn() ? "Show floating Mini-Dock" : "Показать плавающий Mini-Dock")}</span>
-            </button>
-            {#if activeTargetGroup}
-              <button type="button" class="wg-drop-row muted" onclick={() => void rememberGroupPositions(activeTargetGroup!)}>
-                <span class="wg-row-l"><Icon name="refresh" size={12} /> {isEn() ? "Save positions now (auto-saved)" : "Сохранить позиции (авто)"}</span>
-              </button>
+            {#if wgCreateOpen}
+              <form class="wg-drop wg-create hairline-panel" onsubmit={submitQuickGroup}>
+                <div class="wg-drop-hd">{isEn() ? "New window group" : "Новая группа окон"}</div>
+                <input type="text" bind:value={newGroupName} placeholder={isEn() ? "Group name..." : "Название группы..."} autofocus />
+                <div class="wg-cr-acts">
+                  <button type="button" class="mini-btn" onclick={() => (wgCreateOpen = false)}>{isEn() ? "Cancel" : "Отмена"}</button>
+                  <button type="submit" class="mini-btn ok">{isEn() ? "Create & attach" : "Создать и прикрепить"}</button>
+                </div>
+              </form>
             {/if}
           </div>
+        {:else if actId === "groups_menu"}
+          <div
+            class="wg-pop-wrap"
+            use:popoverScope={{ id: "popout-wg-drop", open: wgDropOpen, close: () => (wgDropOpen = false) }}
+          >
+            <button
+              type="button"
+              class="icon-hdr-btn"
+              class:active={wgDropOpen || memberGroupsList.length > 0}
+              onclick={() => {
+                wgCreateOpen = false;
+                toolbarCustomizeOpen = false;
+                wgDropOpen = !wgDropOpen;
+              }}
+              onmouseenter={(e) => showHeaderTip(
+                e,
+                memberGroupsList.length > 0
+                  ? (isEn() ? `Groups: ${memberGroupsList.map((g) => g.name).join(", ")}` : `Группы: ${memberGroupsList.map((g) => g.name).join(", ")}`)
+                  : (isEn() ? "Window groups" : "Группы окон"),
+                isEn() ? "Membership & workspace actions" : "Состав и действия рабочей группы",
+              )}
+              onmouseleave={hideHeaderTip}
+              aria-label={isEn() ? "Window groups" : "Группы окон"}
+            >
+              {#if memberGroupsList.length > 0}<span class="wg-hdr-dot"></span>{/if}
+              <Icon name="window-group" size={14} />
+            </button>
+            {#if wgDropOpen}
+              <div class="wg-drop hairline-panel" role="menu">
+                {#if activeTargetGroup}
+                  <div class="wg-drop-hd">{isEn() ? `Group: ${activeTargetGroup.name}` : `Группа: ${activeTargetGroup.name}`}</div>
+                  <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}>
+                    <span class="wg-row-l"><Icon name="minimize" size={12} /> {isEn() ? "Minimize group (taskbar)" : "Свернуть группу (в панель задач)"}</span>
+                  </button>
+                  <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}>
+                    <span class="wg-row-l"><Icon name="close" size={12} /> {isEn() ? "Close group (keep positions)" : "Закрыть группу (сохранить позиции)"}</span>
+                  </button>
+                  <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; void triggerPickExternalWindow(); }}>
+                    <span class="wg-row-l"><Icon name="crosshair" size={12} /> {isEn() ? "Attach window by click" : "Прикрепить окно кликом"}</span>
+                  </button>
+                  <button type="button" class="wg-drop-row" onclick={() => void toggleMemberGroupPin(activeTargetGroup!)}>
+                    <span class="wg-row-l"><Icon name="pin" size={12} /> {groupPinned ? (isEn() ? "Unpin entire group" : "Открепить всю группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу")}</span>
+                  </button>
+                  <button type="button" class="wg-drop-row" onclick={() => { const gid = activeTargetGroup!.id; wgDropOpen = false; void api.openWindowGroupEditor(gid); }}>
+                    <span class="wg-row-l"><Icon name="sliders" size={12} /> {isEn() ? "Members & hotkey…" : "Состав и хоткей…"}</span>
+                  </button>
+                  <div class="wg-sep"></div>
+                {/if}
+                <div class="wg-drop-hd">{isEn() ? "This window membership" : "Участие этого окна"}</div>
+                {#if store.windowGroups.length === 0}
+                  <div class="wg-empty">{isEn() ? "No groups yet" : "Пока нет групп"}</div>
+                {:else}
+                  {#each store.windowGroups as grp (grp.id)}
+                    {@const included = isThisWindowInGroup(grp)}
+                    <button type="button" class="wg-drop-row" class:included onclick={() => void toggleInGroup(grp)}>
+                      <span class="truncate">{grp.name} ({grp.windows.length})</span>
+                      {#if included}<Icon name="check" size={12} color="var(--accent-text)" />{/if}
+                    </button>
+                  {/each}
+                {/if}
+                <div class="wg-sep"></div>
+                <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; newGroupName = windowTitle; wgCreateOpen = true; }}>
+                  <span class="wg-row-l"><Icon name="plus" size={12} /> {isEn() ? "New group with this window" : "Новая группа с этим окном"}</span>
+                </button>
+                <button type="button" class="wg-drop-row" onclick={() => void toggleMiniDockVisibility()}>
+                  <span class="wg-row-l"><Icon name="external-link" size={12} /> {store.appPrefs.show_window_dock ? (isEn() ? "Hide floating Mini-Dock" : "Скрыть плавающий Mini-Dock") : (isEn() ? "Show floating Mini-Dock" : "Показать плавающий Mini-Dock")}</span>
+                </button>
+                <button type="button" class="wg-drop-row" onclick={() => { wgDropOpen = false; toolbarCustomizeOpen = true; }}>
+                  <span class="wg-row-l"><Icon name="settings" size={12} /> {isEn() ? "Customize toolbar…" : "Настроить кнопки панели…"}</span>
+                </button>
+                {#if activeTargetGroup}
+                  <button type="button" class="wg-drop-row muted" onclick={() => void rememberGroupPositions(activeTargetGroup!)}>
+                    <span class="wg-row-l"><Icon name="refresh" size={12} /> {isEn() ? "Save positions now (auto-saved)" : "Сохранить позиции (авто)"}</span>
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {:else if actId === "detach_group" && memberGroupsList.length > 0}
+          <button
+            type="button"
+            class="icon-hdr-btn detach-btn"
+            onclick={() => void detachFromActiveGroups()}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              isEn() ? "Remove from group" : "Убрать из группы",
+              isEn() ? `Detach from: ${memberGroupsList.map((g) => g.name).join(", ")}` : `Исключить окно из: ${memberGroupsList.map((g) => g.name).join(", ")}`,
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Remove window from group" : "Убрать окно из группы"}
+          >
+            <Icon name="logout" size={13} />
+          </button>
+        {:else if actId === "minimize_group" && activeTargetGroup}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              isEn() ? "Minimize group" : "Свернуть группу",
+              isEn() ? "Keep in taskbar for instant restore" : "Оставить в панели задач для быстрого возврата",
+              activeTargetGroup?.hotkey || undefined,
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Minimize group" : "Свернуть группу"}
+          >
+            <Icon name="layers" size={13} />
+          </button>
+        {:else if actId === "close_group" && activeTargetGroup}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              isEn() ? "Close group completely" : "Закрыть группу полностью",
+              isEn() ? "Close TickLite windows; keep members & positions saved" : "Закрыть окна TickLite; состав и координаты сохранятся",
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Close group completely" : "Закрыть группу полностью"}
+          >
+            <Icon name="x-circle" size={13} />
+          </button>
+        {:else if actId === "pick_window"}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            class:picking={picking}
+            disabled={picking}
+            onclick={() => void triggerPickExternalWindow()}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              isEn() ? "Attach window by click" : "Прикрепить окно кликом",
+              isEn() ? "Click any window on screen (Esc to cancel)" : "Кликните по любому окну (Esc — отмена)",
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу"}
+          >
+            <Icon name="crosshair" size={13} />
+          </button>
+        {:else if actId === "group_editor"}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            onclick={() => void api.openWindowGroupEditor(activeTargetGroup?.id ?? null)}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              isEn() ? "Members & hotkey" : "Состав и хоткей",
+              isEn() ? "Open Window Group settings" : "Открыть настройку группы окон",
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Configure group members" : "Настройка состава группы"}
+          >
+            <Icon name="sliders" size={13} />
+          </button>
+        {:else if actId === "toggle_dock"}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            class:active={store.appPrefs.show_window_dock}
+            onclick={() => void toggleMiniDockVisibility()}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              store.appPrefs.show_window_dock ? (isEn() ? "Hide Mini-Dock" : "Скрыть Mini-Dock") : (isEn() ? "Show Mini-Dock" : "Показать Mini-Dock"),
+              isEn() ? "Toggle floating workspace bar" : "Показать/скрыть плавающую панель групп",
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Toggle Mini-Dock" : "Переключить Mini-Dock"}
+          >
+            <Icon name="external-link" size={13} />
+          </button>
+        {:else if actId === "pin"}
+          <button
+            type="button"
+            class="icon-hdr-btn"
+            class:active={alwaysOnTop}
+            onclick={togglePinTop}
+            onmouseenter={(e) => showHeaderTip(
+              e,
+              memberGroup
+                ? (alwaysOnTop ? (isEn() ? "Unpin group" : "Открепить группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу"))
+                : (alwaysOnTop ? (isEn() ? "Unpin window" : "Открепить окно") : (isEn() ? "Keep on top" : "Закрепить поверх")),
+              isEn() ? "Keep above other windows (auto-saves group positions)" : "Удерживать поверх других окон",
+              "F12",
+            )}
+            onmouseleave={hideHeaderTip}
+            aria-label={isEn() ? "Pin on top (F12)" : "Закрепить поверх (F12)"}
+          >
+            <Icon name="pin" size={13} />
+          </button>
         {/if}
-      </div>
+      {/each}
 
-      {#if activeTargetGroup}
-        <button
-          type="button"
-          class="icon-hdr-btn"
-          onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "hide")}
-          onmouseenter={(e) => showHeaderTip(
-            e,
-            isEn() ? "Minimize group" : "Свернуть группу",
-            isEn() ? "Keep in taskbar for instant restore" : "Оставить в панели задач для быстрого возврата",
-            activeTargetGroup?.hotkey || undefined,
-          )}
-          onmouseleave={hideHeaderTip}
-          aria-label={isEn() ? "Minimize group" : "Свернуть группу"}
+      {#if toolbarCustomizeOpen}
+        <div
+          class="wg-drop wg-customize hairline-panel"
+          use:popoverScope={{ id: "popout-toolbar-customize", open: toolbarCustomizeOpen, close: () => (toolbarCustomizeOpen = false) }}
+          onclick={(e) => e.stopPropagation()}
         >
-          <Icon name="layers" size={13} />
-        </button>
-        <button
-          type="button"
-          class="icon-hdr-btn"
-          onclick={() => void toggleMemberGroupVisibility(activeTargetGroup!, "close")}
-          onmouseenter={(e) => showHeaderTip(
-            e,
-            isEn() ? "Close group completely" : "Закрыть группу полностью",
-            isEn() ? "Close TickLite windows; keep members & positions saved" : "Закрыть окна TickLite; состав и координаты сохранятся",
-          )}
-          onmouseleave={hideHeaderTip}
-          aria-label={isEn() ? "Close group completely" : "Закрыть группу полностью"}
-        >
-          <Icon name="x-circle" size={13} />
-        </button>
+          <div class="wg-drop-hd">{isEn() ? "Popout toolbar buttons" : "Кнопки панели окна"}</div>
+          {#each [...activeToolbarActions, ...POPOUT_ACTION_META.map((a) => a.id).filter((id) => !activeToolbarActions.includes(id))] as aid (aid)}
+            {@const meta = POPOUT_ACTION_META.find((a) => a.id === aid)}
+            {#if meta}
+              {@const checked = activeToolbarActions.includes(aid)}
+              {@const idx = activeToolbarActions.indexOf(aid)}
+              <div class="wg-cust-row">
+                <label class="wg-cust-lbl">
+                  <input type="checkbox" {checked} onchange={() => togglePopoutToolbarAction(aid)} />
+                  <span>{isEn() ? meta.labelEn : meta.labelRu}</span>
+                </label>
+                {#if checked}
+                  <div class="wg-cust-move">
+                    <button type="button" disabled={idx <= 0} onclick={() => movePopoutToolbarAction(aid, -1)}>↑</button>
+                    <button type="button" disabled={idx >= activeToolbarActions.length - 1} onclick={() => movePopoutToolbarAction(aid, 1)}>↓</button>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          {/each}
+          <div class="wg-sep"></div>
+          <div class="wg-cr-acts">
+            <button type="button" class="mini-btn" onclick={resetPopoutToolbarActions}>{isEn() ? "Reset" : "Сброс"}</button>
+            <button type="button" class="mini-btn ok" onclick={() => (toolbarCustomizeOpen = false)}>{isEn() ? "Done" : "Готово"}</button>
+          </div>
+        </div>
       {/if}
-
-      <button
-        type="button"
-        class="icon-hdr-btn"
-        class:picking={picking}
-        disabled={picking}
-        onclick={() => void triggerPickExternalWindow()}
-        onmouseenter={(e) => showHeaderTip(
-          e,
-          isEn() ? "Attach window by click" : "Прикрепить окно кликом",
-          isEn() ? "Click any window on screen (Esc to cancel)" : "Кликните по любому окну (Esc — отмена)",
-        )}
-        onmouseleave={hideHeaderTip}
-        aria-label={isEn() ? "Attach window to group by click" : "Прикрепить окно кликом в группу"}
-      >
-        <Icon name="crosshair" size={13} />
-      </button>
-
-      <button
-        type="button"
-        class="icon-hdr-btn"
-        onclick={() => void api.openWindowGroupEditor(activeTargetGroup?.id ?? null)}
-        onmouseenter={(e) => showHeaderTip(
-          e,
-          isEn() ? "Members & hotkey" : "Состав и хоткей",
-          isEn() ? "Open Window Group settings" : "Открыть настройку группы окон",
-        )}
-        onmouseleave={hideHeaderTip}
-        aria-label={isEn() ? "Configure group members" : "Настройка состава группы"}
-      >
-        <Icon name="sliders" size={13} />
-      </button>
-
-      <button
-        type="button"
-        class="icon-hdr-btn"
-        class:active={store.appPrefs.show_window_dock}
-        onclick={() => void toggleMiniDockVisibility()}
-        onmouseenter={(e) => showHeaderTip(
-          e,
-          store.appPrefs.show_window_dock ? (isEn() ? "Hide Mini-Dock" : "Скрыть Mini-Dock") : (isEn() ? "Show Mini-Dock" : "Показать Mini-Dock"),
-          isEn() ? "Toggle floating workspace bar" : "Показать/скрыть плавающую панель групп",
-        )}
-        onmouseleave={hideHeaderTip}
-        aria-label={isEn() ? "Toggle Mini-Dock" : "Переключить Mini-Dock"}
-      >
-        <Icon name="external-link" size={13} />
-      </button>
-
-      <button
-        type="button"
-        class="icon-hdr-btn"
-        class:active={alwaysOnTop}
-        onclick={togglePinTop}
-        onmouseenter={(e) => showHeaderTip(
-          e,
-          memberGroup
-            ? (alwaysOnTop ? (isEn() ? "Unpin group" : "Открепить группу") : (isEn() ? "Pin entire group" : "Закрепить всю группу"))
-            : (alwaysOnTop ? (isEn() ? "Unpin window" : "Открепить окно") : (isEn() ? "Keep on top" : "Закрепить поверх")),
-          isEn() ? "Keep above other windows (auto-saves group positions)" : "Удерживать поверх других окон",
-          "F12",
-        )}
-        onmouseleave={hideHeaderTip}
-        aria-label={isEn() ? "Pin on top (F12)" : "Закрепить поверх (F12)"}
-      >
-        <Icon name="pin" size={13} />
-      </button>
       {/if}
     </div>
   </header>
+  {/if}
   <WindowControls />
 
   {#if picking}
@@ -1060,6 +1225,49 @@
   .wg-drop-row.muted {
     color: var(--ink-muted);
     font-size: 11px;
+  }
+  .wg-customize {
+    position: fixed;
+    top: 38px;
+    right: 12px;
+    z-index: 170;
+    width: 248px;
+  }
+  .wg-cust-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 3px 6px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .wg-cust-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .wg-cust-move {
+    display: inline-flex;
+    gap: 2px;
+  }
+  .wg-cust-move button {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: var(--bg-interactive);
+    color: var(--ink-secondary);
+    font-size: 10px;
+  }
+  .wg-cust-move button:disabled {
+    opacity: 0.3;
+  }
+  .detach-btn:hover {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
   }
   @media (max-width: 390px) {
     .pin-lbl {

@@ -1110,6 +1110,32 @@ fn default_haptic_intensity() -> String {
     "medium".into()
 }
 
+pub fn default_popout_toolbar_actions() -> Vec<String> {
+    vec![
+        "create_group".into(),
+        "groups_menu".into(),
+        "detach_group".into(),
+        "minimize_group".into(),
+        "close_group".into(),
+        "pick_window".into(),
+        "group_editor".into(),
+        "toggle_dock".into(),
+        "pin".into(),
+    ]
+}
+
+pub fn default_window_dock_actions() -> Vec<String> {
+    vec![
+        "create_group".into(),
+        "pin_group".into(),
+        "pick_window".into(),
+        "group_editor".into(),
+        "minimize_all".into(),
+        "close_except_main".into(),
+        "collapse".into(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiPrefsDto {
@@ -1277,6 +1303,14 @@ pub struct AppPrefsDto {
     pub haptic_intensity: String, // "off" | "light" | "medium" | "strong"
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub popout_hide_top_bar: bool,
+    #[serde(default = "default_popout_toolbar_actions")]
+    pub popout_toolbar_actions: Vec<String>,
+    #[serde(default = "default_window_dock_actions")]
+    pub window_dock_actions: Vec<String>,
+    #[serde(default)]
+    pub show_completed_global: bool,
 }
 
 impl Default for AppPrefsDto {
@@ -1354,6 +1388,10 @@ impl Default for AppPrefsDto {
             haptic_enabled: true,
             haptic_intensity: default_haptic_intensity(),
             auto_check_updates: true,
+            popout_hide_top_bar: false,
+            popout_toolbar_actions: default_popout_toolbar_actions(),
+            window_dock_actions: default_window_dock_actions(),
+            show_completed_global: false,
         }
     }
 }

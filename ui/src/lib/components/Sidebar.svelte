@@ -206,11 +206,12 @@
         platform.caps.window_groups &&
         store.windowGroups.length > 0 &&
         typeof document !== "undefined" &&
-        document.visibilityState === "visible"
+        document.visibilityState === "visible" &&
+        document.hasFocus()
       ) {
         void store.refreshWindowGroupStatuses().catch(() => {});
       }
-    }, 3000);
+    }, 10000);
     const onFocus = () => {
       if (platform.caps.window_groups && store.windowGroups.length > 0) {
         void store.refreshWindowGroupStatuses().catch(() => {});
@@ -2083,14 +2084,12 @@
     stroke: var(--rail-ring-fill);
     stroke-width: 2.4;
     stroke-linecap: round;
-    transition: stroke-dashoffset 0.35s linear;
   }
   .pomo-rail-btn.pomo-break .pomo-rail-ring .pr-fill {
     stroke: var(--pomo-break-border);
   }
   .pomo-rail-btn.pomo-running .pomo-rail-ring {
     filter: none;
-    animation: railRingPulse 2.2s ease-in-out infinite;
   }
   .pomo-rail-badge {
     position: absolute;
@@ -2115,10 +2114,6 @@
     background: var(--pomo-break-bg);
     border: 1px solid var(--pomo-break-border);
     color: var(--pomo-break-fg);
-  }
-  @keyframes railRingPulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.72; }
   }
   .flt-create {
     background: var(--bg-elevated);

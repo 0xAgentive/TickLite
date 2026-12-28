@@ -619,9 +619,10 @@ fn call_tool(
                 let existing = db
                     .get_item_detail(uid)?
                     .with_context(|| format!("Задача не найдена: {uid}"))?;
-                let updated = if want_completed && existing.status != "completed" {
-                    db.toggle_complete(uid)?
-                } else if !want_completed && existing.status != "open" {
+                let updated = if want_completed {
+                    let (det, _) = db.complete_item_with_cascade(uid)?;
+                    det
+                } else if existing.status != "open" {
                     db.set_item_status(uid, "open")?
                 } else {
                     Some(existing)

@@ -6,7 +6,7 @@
     type MobileSwipeActionId,
     type ParsedQuickAdd,
   } from "../api";
-  import { formatDueBadgeText, isTaskOverdue } from "../dateFormat";
+  import { formatDateTimeByPrefs, formatDueBadgeText, isTaskOverdue } from "../dateFormat";
   import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
@@ -609,9 +609,10 @@
   function isSubtaskVisibleInDateView(sub: ItemSummaryDto): boolean {
     const vk = store.currentView.kind;
     if (vk !== "today" && vk !== "tomorrow" && vk !== "next7_days") return true;
-    if (!sub.due_at) return true;
-    const dueDt = new Date(sub.due_at);
-    if (Number.isNaN(dueDt.getTime())) return true;
+    const effectiveDue = sub.due_at ?? sub.start_at;
+    if (!effectiveDue) return false;
+    const dueDt = new Date(effectiveDue);
+    if (Number.isNaN(dueDt.getTime())) return false;
     const subKey = localDateKey(dueDt);
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -1048,14 +1049,66 @@
     }
 
     let orderedGroups = Array.from(groups.entries());
+    const loc = localeCode();
     if (groupBy === "date") {
       const ovKey = t("overdueBucket");
-      const overdueEntry = orderedGroups.filter(([k]) => k === ovKey || k === "Просрочено" || k === "Overdue");
-      const others = orderedGroups.filter(([k]) => k !== ovKey && k !== "Просрочено" && k !== "Overdue");
+      const noDateLbl = t("noDate");
+      const todayLbl = t("today");
+      const tomLbl = t("tomorrow");
+      const isOverdueKey = (k: string) => k === ovKey || k === "Просрочено" || k === "Overdue";
+      const overdueEntry = orderedGroups.filter(([k]) => isOverdueKey(k));
+      const others = orderedGroups.filter(([k]) => !isOverdueKey(k));
+      others.sort((a, b) => {
+        const ka = a[0];
+        const kb = b[0];
+        if (ka === noDateLbl && kb !== noDateLbl) return 1;
+        if (kb === noDateLbl && ka !== noDateLbl) return -1;
+        if (ka === todayLbl && kb !== todayLbl) return -1;
+        if (kb === todayLbl && ka !== todayLbl) return 1;
+        if (ka === tomLbl && kb !== tomLbl) return -1;
+        if (kb === tomLbl && ka !== tomLbl) return 1;
+        const da = a[1].items[0]?.due_at ? Date.parse(a[1].items[0].due_at) : Number.MAX_SAFE_INTEGER;
+        const db = b[1].items[0]?.due_at ? Date.parse(b[1].items[0].due_at) : Number.MAX_SAFE_INTEGER;
+        return da - db;
+      });
       orderedGroups =
         store.appPrefs.defaults.overdue_position === "bottom"
           ? [...others, ...overdueEntry]
           : [...overdueEntry, ...others];
+    } else if (groupBy === "list") {
+      const listOrder = new Map<string, number>();
+      (store.sidebar?.lists ?? []).forEach((l, idx) => listOrder.set(l.uid, idx));
+      orderedGroups.sort((a, b) => {
+        const ia = listOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER;
+        const ib = listOrder.get(b[0]) ?? Number.MAX_SAFE_INTEGER;
+        if (ia !== ib) return ia - ib;
+        return a[1].title.localeCompare(b[1].title, loc);
+      });
+    } else if (groupBy === "priority") {
+      orderedGroups.sort((a, b) => prioRank(b[0]) - prioRank(a[0]));
+    } else if (groupBy === "section") {
+      orderedGroups.sort((a, b) => {
+        if (a[0] === "none" && b[0] !== "none") return 1;
+        if (b[0] === "none" && a[0] !== "none") return -1;
+        return a[1].title.localeCompare(b[1].title, loc);
+      });
+    } else if (groupBy === "tag") {
+      const noTagLbl = t("noTag");
+      const tagOrder = new Map<string, { idx: number; pinned: boolean }>();
+      (store.sidebar?.tags ?? []).forEach((tg, idx) => {
+        tagOrder.set(`#${tg.label}`, { idx, pinned: Boolean(tg.pinned) });
+      });
+      orderedGroups.sort((a, b) => {
+        if (a[0] === noTagLbl && b[0] !== noTagLbl) return 1;
+        if (b[0] === noTagLbl && a[0] !== noTagLbl) return -1;
+        const ma = tagOrder.get(a[0]);
+        const mb = tagOrder.get(b[0]);
+        if (ma && mb) {
+          if (ma.pinned !== mb.pinned) return ma.pinned ? -1 : 1;
+          return ma.idx - mb.idx;
+        }
+        return a[1].title.localeCompare(b[1].title, loc);
+      });
     }
 
     for (const [gKey, grp] of orderedGroups) {
@@ -1336,7 +1389,8 @@
       return;
     }
     const recompute = () => {
-      if (!document.documentElement.classList.contains("is-mobile-ui") && window.innerWidth > 520) {
+      const isMob = document.documentElement.classList.contains("is-mobile-ui");
+      if (!isMob && (paneWidth === 0 || paneWidth >= 340)) {
         hideMobileTitle = false;
         return;
       }
@@ -1347,7 +1401,7 @@
         reserved += ch.getBoundingClientRect().width + 4;
       }
       const remaining = avail - reserved;
-      hideMobileTitle = remaining < 58;
+      hideMobileTitle = isMob ? remaining < 58 : remaining < 36;
     };
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(recompute) : null;
     ro?.observe(hl);
@@ -1504,6 +1558,17 @@
     await store.refreshAfterMutation();
   }
 
+  let suppressViewDateChip = $derived(
+    (store.currentView.kind === "today" ||
+      store.currentView.kind === "tomorrow" ||
+      store.currentView.kind === "next7_days") &&
+      Boolean(qaDueAt || nlpPreview?.due_at),
+  );
+
+  function formatQaDateChip(iso: string | null, allDay: boolean): string {
+    return formatDateTimeByPrefs(iso, allDay, store.appPrefs.date_time, false);
+  }
+
   function formatDueBadge(iso: string | null, allDay: boolean, status?: string): { text: string; overdue: boolean } {
     return formatDueBadgeText(iso, allDay, store.appPrefs.date_time, status);
   }
@@ -1556,6 +1621,7 @@
 <section
   class="task-pane"
   class:fluid
+  class:compact-hdr={paneWidth > 0 && paneWidth < 520}
   class:wrap-rows={useFlowLayout}
   bind:clientWidth={paneWidth}
   style={!fluid && width ? `width: ${width}px; flex: 0 0 ${width}px;` : ""}
@@ -1580,9 +1646,9 @@
           <Icon name="chevrons-right" size={16} />
         </button>
       {/if}
-      <h2 bind:this={titleMeasureEl} class:mob-title-hidden={hideMobileTitle} title={store.viewTitle()}>{store.viewTitle()}</h2>
-      <span class="badge tabular" title={store.viewTitle()}>{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
-      {#if store.canNavBack || store.canNavForward}
+      <h2 bind:this={titleMeasureEl} data-tauri-drag-region class:mob-title-hidden={hideMobileTitle} title={store.viewTitle()}>{store.viewTitle()}</h2>
+      <span class="badge tabular" data-tauri-drag-region title={store.viewTitle()}>{mergedItems.length}{store.hasMoreItems ? "+" : ""}</span>
+      {#if (store.canNavBack || store.canNavForward) && (compactDrawerMode || !store.selectedDetail || store.detailDismissed || paneWidth >= 460 || paneWidth === 0)}
         <div class="tl-hist-grp" role="group" aria-label={isEn() ? "Navigation history" : "История переходов"}>
           <button
             type="button"
@@ -1818,7 +1884,7 @@
               </button>
             </span>
           {/if}
-          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip}
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip && !suppressViewDateChip}
             <span class="qa-chip ctx-chip" title={isEn() ? "Current view context (click × to add without binding)" : "Контекст текущего раздела (нажмите ×, чтобы добавить без привязки)"}>
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "sparkles"} size={11} />
               <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
@@ -1842,13 +1908,13 @@
           {#if qaDueAt}
             <span class="qa-chip accent">
               <Icon name="clock" size={11} />
-              <span>{formatDueBadge(qaDueAt, qaAllDay).text}</span>
+              <span>{formatQaDateChip(qaDueAt, qaAllDay)}</span>
               <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
             </span>
           {:else if nlpPreview?.due_at}
             <span class="qa-chip accent">
               <Icon name="clock" size={11} />
-              <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatDueBadge(nlpPreview.due_at, nlpPreview.all_day).text}</span>
+              <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatQaDateChip(nlpPreview.due_at, nlpPreview.all_day)}</span>
             </span>
           {/if}
           {#if qaPriority !== "none"}
@@ -2744,7 +2810,7 @@
               </button>
             </span>
           {/if}
-          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip}
+          {#if (viewCtx.label || contextTagLabel) && !ignoreViewContext && !qaDupViewChip && !suppressViewDateChip}
             <span class="qa-chip ctx-chip">
               <Icon name={contextTagLabel ? "tag" : viewCtx.kind === "note" ? "note" : "calendar"} size={11} />
               <span>{contextTagLabel ? `#${contextTagLabel}` : viewCtx.label}</span>
@@ -2754,13 +2820,13 @@
           {#if qaDueAt}
             <span class="qa-chip accent">
               <Icon name="clock" size={11} />
-              <span>{formatDueBadge(qaDueAt, qaAllDay).text}</span>
+              <span>{formatQaDateChip(qaDueAt, qaAllDay)}</span>
               <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
             </span>
           {:else if nlpPreview?.due_at}
             <span class="qa-chip accent">
               <Icon name="clock" size={11} />
-              <span>{nlpPreview.matched_text || formatDueBadge(nlpPreview.due_at, nlpPreview.all_day).text}</span>
+              <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatQaDateChip(nlpPreview.due_at, nlpPreview.all_day)}</span>
             </span>
           {/if}
           {#if qaPriority !== "none" || (nlpPreview && nlpPreview.priority !== "none")}
@@ -2932,8 +2998,18 @@
   .header-left {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+  .task-pane.compact-hdr .fold-lbl {
+    display: none;
+  }
+  .task-pane.compact-hdr .fold-pill-btn {
+    padding: 0 5px;
+    min-width: 26px;
+    justify-content: center;
   }
   .mobile-menu-btn,
   .mobile-search-btn {
@@ -2965,6 +3041,8 @@
     align-items: center;
     gap: 4px;
     position: relative;
+    flex-shrink: 0;
+    margin-left: 6px;
   }
   .hdr-icon-btn {
     width: 28px;

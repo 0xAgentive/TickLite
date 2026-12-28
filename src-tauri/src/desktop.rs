@@ -19,7 +19,7 @@ use ticklite_core::{
 use crate::diag;
 use crate::SharedState;
 
-const SHARED_BROWSER_ARGS: &str = "--js-flags=--max-old-space-size=128 --disable-features=msWebOOUI,msPdfOOUI,Translate,BackForwardCache --disable-background-networking --disable-component-update";
+const SHARED_BROWSER_ARGS: &str = "--process-per-site --js-flags=--max-old-space-size=128 --disable-features=msWebOOUI,msPdfOOUI,Translate,BackForwardCache --disable-background-networking --disable-component-update";
 const DARK_BG: tauri::window::Color = tauri::window::Color(0x07, 0x07, 0x08, 255);
 pub const APP_AUMID: &str = "app.ticklite.client";
 
@@ -31,6 +31,12 @@ static POPOUT_SAVE_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 static GROUP_SHORTCUT_MAP: OnceLock<Mutex<HashMap<Shortcut, String>>> = OnceLock::new();
 static BUILTIN_SHORTCUTS: OnceLock<(Shortcut, Shortcut, Shortcut, Shortcut)> = OnceLock::new();
 static OBSIDIAN_SYNC_BUSY: AtomicBool = AtomicBool::new(false);
+static OBSIDIAN_PREFS_DIRTY: AtomicBool = AtomicBool::new(true);
+static OBSIDIAN_ENABLED_CACHE: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_obsidian_prefs_dirty() {
+    OBSIDIAN_PREFS_DIRTY.store(true, Ordering::SeqCst);
+}
 static PENDING_TOASTS: OnceLock<Mutex<Vec<ToastOverlayPayload>>> = OnceLock::new();
 static TOAST_OVERLAY_READY: AtomicBool = AtomicBool::new(false);
 const TOAST_TTL_SECS: i64 = 90;
@@ -830,6 +836,7 @@ pub fn window_control_action(app: &AppHandle, label: &str, action: &str) -> Resu
                     }
                 }
             }
+            resume_webview(&win);
             let _ = win.set_focus();
             Ok(true)
         }
@@ -862,6 +869,7 @@ pub fn open_popout_window_with_bounds(
         } else {
             let _ = win.unminimize();
         }
+        resume_webview(&win);
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(label);
@@ -966,8 +974,25 @@ pub fn open_popout_window_with_bounds(
                         g.remove(&destroyed_label);
                     }
                 }
+                if let Some(suspended) = SUSPENDED_POPOUTS.get() {
+                    if let Ok(mut s) = suspended.lock() {
+                        if s.remove(&destroyed_label) {
+                            SUSPENDED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            tauri::WindowEvent::Focused(true) => {
+                if !ev_win.is_minimized().unwrap_or(false) {
+                    resume_webview(&ev_win);
+                }
             }
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                if matches!(event, tauri::WindowEvent::Resized(_))
+                    && !ev_win.is_minimized().unwrap_or(false)
+                {
+                    resume_webview(&ev_win);
+                }
                 let gens = POPOUT_SAVE_GEN.get_or_init(|| Mutex::new(HashMap::new()));
                 let next_gen = if let Ok(mut g) = gens.lock() {
                     let entry = g.entry(destroyed_label.clone()).or_insert(0);
@@ -1239,11 +1264,19 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
     };
 
     if let Some(dock) = app.get_webview_window("window_dock") {
-        if saved_pos.is_some() {
-            let _ = dock.set_position(tauri::PhysicalPosition::new(def_x, def_y));
-        }
+        // BL-178: Never reset an already-open dock back to saved_pos during unrelated window openings.
+        // Only clamp its actual current position if genuinely off-screen (e.g. monitor disconnected).
         #[cfg(target_os = "windows")]
-        apply_dock_noactivate_style(&dock, true);
+        {
+            if let (Ok(pos), Ok(sz)) = (dock.outer_position(), dock.outer_size()) {
+                let (cx, cy, _, _) = clamp_to_virtual_screen(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
+                if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+                    let _ = dock.set_position(tauri::PhysicalPosition::new(cx, cy));
+                }
+            }
+            let is_vis = dock.is_visible().unwrap_or(false);
+            apply_dock_noactivate_style(&dock, !is_vis);
+        }
         #[cfg(not(target_os = "windows"))]
         let _ = dock.show();
         return;
@@ -1283,6 +1316,13 @@ pub fn resize_window_dock(app: &AppHandle, width: f64, height: f64) -> Result<()
         let h = height.clamp(30.0, 760.0);
         dock.set_size(tauri::LogicalSize::new(w, h))
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(sz)) = (dock.outer_position(), dock.outer_size()) {
+            let (cx, cy, _, _) = clamp_to_virtual_screen(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
+            if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+                let _ = dock.set_position(tauri::PhysicalPosition::new(cx, cy));
+            }
+        }
     }
     Ok(())
 }
@@ -2697,6 +2737,121 @@ pub fn refresh_group_layout_from_desktop(app: &AppHandle, mut grp: WindowGroupDt
     grp
 }
 
+static SUSPENDED_POPOUTS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static SUSPENDED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn try_suspend_webview(win: &WebviewWindow) {
+    let label = win.label().to_string();
+    if label == "main" || label == "window_dock" || label == "toast_overlay" {
+        return;
+    }
+    // Insert synchronously BEFORE dispatching onto the UI thread so a fast resume cancels this suspend.
+    let inserted = SUSPENDED_POPOUTS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .map(|mut s| s.insert(label.clone()))
+        .unwrap_or(false);
+    if inserted {
+        SUSPENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let win_chk = win.clone();
+    if let Err(e) = win.with_webview(move |wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+        let still_suspended = SUSPENDED_POPOUTS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map(|s| s.contains(&label))
+            .unwrap_or(false);
+        if !still_suspended || !win_chk.is_minimized().unwrap_or(false) {
+            if let Some(set) = SUSPENDED_POPOUTS.get() {
+                if let Ok(mut s) = set.lock() {
+                    if s.remove(&label) {
+                        SUSPENDED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            return;
+        }
+        let controller = wv.controller();
+        if let Err(err) = controller.SetIsVisible(false) {
+            diag::log_err("desktop.try_suspend_webview.SetIsVisible", &err);
+        }
+        match controller.CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_3>()) {
+            Ok(core3) => {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|res, _suspended| {
+                    if let Err(err) = res {
+                        diag::log_err("desktop.try_suspend_webview.completed", &err);
+                    }
+                    Ok(())
+                }));
+                if let Err(err) = core3.TrySuspend(&handler) {
+                    diag::log_err("desktop.try_suspend_webview.TrySuspend", &err);
+                }
+            }
+            Err(err) => {
+                diag::log_err("desktop.try_suspend_webview.cast", &err);
+            }
+        }
+    }) {
+        diag::log_err("desktop.try_suspend_webview.with_webview", &e);
+        if let Some(set) = SUSPENDED_POPOUTS.get() {
+            if let Ok(mut s) = set.lock() {
+                if s.remove(win.label()) {
+                    SUSPENDED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resume_webview(win: &WebviewWindow) {
+    if SUSPENDED_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let label = win.label().to_string();
+    let was_suspended = SUSPENDED_POPOUTS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|mut s| {
+            let removed = s.remove(&label);
+            if removed {
+                SUSPENDED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            removed
+        })
+        .unwrap_or(false);
+    if !was_suspended {
+        return;
+    }
+    if let Err(e) = win.with_webview(|wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows_core::Interface;
+        let controller = wv.controller();
+        if let Err(err) = controller.SetIsVisible(true) {
+            diag::log_err("desktop.resume_webview.SetIsVisible", &err);
+        }
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                if let Err(err) = core3.Resume() {
+                    diag::log_err("desktop.resume_webview.Resume", &err);
+                }
+            }
+        }
+    }) {
+        diag::log_err("desktop.resume_webview.with_webview", &e);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn try_suspend_webview(_win: &WebviewWindow) {}
+
+#[cfg(not(target_os = "windows"))]
+fn resume_webview(_win: &WebviewWindow) {}
+
 pub fn toggle_window_group_by_id(
     app: &AppHandle,
     state: &SharedState,
@@ -2843,6 +2998,9 @@ pub fn toggle_window_group_by_id(
                             unsafe {
                                 ShowWindow(h as HWND, SW_MINIMIZE);
                             }
+                            try_suspend_webview(&w);
+                        } else {
+                            try_suspend_webview(&w);
                         }
                         continue;
                     }
@@ -2854,6 +3012,15 @@ pub fn toggle_window_group_by_id(
                 }
             }
         } else {
+            // BL-184: Resume any suspended WebView2 popouts before bringing them forward
+            for &(idx, _h) in &existing_pairs {
+                let m = &grp.windows[idx];
+                if m.kind == "ticklite" {
+                    if let Some(w) = resolve_ticklite_window_for_member(app, m) {
+                        resume_webview(&w);
+                    }
+                }
+            }
             let mut live_pairs: Vec<(usize, isize)> = existing_pairs;
             let mut db_hwnds_dirty = false;
             for idx in missing_ticklite_indices {
@@ -3462,9 +3629,15 @@ pub(crate) fn try_acquire_obsidian_sync_guard() -> Option<ObsidianSyncGuard> {
 }
 
 pub fn poll_obsidian_sync_tick(app_bg: &AppHandle, state: &SharedState) {
+    if !OBSIDIAN_PREFS_DIRTY.load(Ordering::SeqCst) && !OBSIDIAN_ENABLED_CACHE.load(Ordering::SeqCst) {
+        return;
+    }
     let obs_job = state.db.lock().ok().and_then(|db| {
         let prefs = db.get_app_prefs().ok()?;
-        if !prefs.obsidian.auto_sync_enabled || prefs.obsidian.vault_dir.trim().is_empty() {
+        let enabled = prefs.obsidian.auto_sync_enabled && !prefs.obsidian.vault_dir.trim().is_empty();
+        OBSIDIAN_ENABLED_CACHE.store(enabled, Ordering::SeqCst);
+        OBSIDIAN_PREFS_DIRTY.store(false, Ordering::SeqCst);
+        if !enabled {
             return None;
         }
         Some((

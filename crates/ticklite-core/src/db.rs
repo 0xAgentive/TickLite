@@ -1112,15 +1112,21 @@ impl Database {
     }
 
     fn collect_descendant_uids_tx(tx: &Connection, root_uid: &str, only_open: bool) -> Result<Vec<String>> {
-        let status_clause = if only_open { "AND c.status = 'open'" } else { "AND c.status != 'trashed'" };
+        let outer_filter = if only_open {
+            "WHERE i.status = 'open'"
+        } else {
+            "WHERE i.status != 'trashed'"
+        };
         let sql = format!(
             "WITH RECURSIVE desc_tree(uid, depth) AS (
-                SELECT c.uid, 1 FROM items c WHERE c.parent_uid = ?1 {status_clause}
+                SELECT c.uid, 1 FROM items c WHERE c.parent_uid = ?1 AND c.status != 'trashed'
                 UNION ALL
                 SELECT c.uid, dt.depth + 1 FROM items c JOIN desc_tree dt ON c.parent_uid = dt.uid
-                WHERE dt.depth < 12 {status_clause}
+                WHERE dt.depth < 12 AND c.status != 'trashed'
              )
-             SELECT uid FROM desc_tree"
+             SELECT DISTINCT dt.uid FROM desc_tree dt
+             JOIN items i ON i.uid = dt.uid
+             {outer_filter}"
         );
         let mut stmt = tx.prepare(&sql)?;
         let rows = stmt
@@ -1686,14 +1692,17 @@ impl Database {
         match req.action.as_str() {
             "complete" => {
                 for uid in &uids {
-                    let is_open: bool = self
+                    let prev_status: Option<String> = self
                         .conn
-                        .query_row("SELECT status = 'open' FROM items WHERE uid = ?1", [uid], |r| r.get::<_, i64>(0))
-                        .optional()?
-                        .map(|v| v != 0)
-                        .unwrap_or(false);
-                    if is_open && self.toggle_complete(uid)?.is_some() {
-                        updated_count += 1;
+                        .query_row("SELECT status FROM items WHERE uid = ?1", [uid], |r| r.get(0))
+                        .optional()?;
+                    if let Some(st) = prev_status {
+                        if st != "trashed" {
+                            let (_det, cascaded) = self.complete_item_with_cascade(uid)?;
+                            if st != "completed" || !cascaded.is_empty() {
+                                updated_count += 1;
+                            }
+                        }
                     }
                 }
                 return Ok(updated_count);
@@ -2911,7 +2920,7 @@ impl Database {
         Ok(det)
     }
 
-    pub fn toggle_complete_with_cascade(&mut self, uid: &str) -> Result<(Option<ItemDetailDto>, Vec<String>)> {
+    pub fn complete_item_with_cascade(&mut self, uid: &str) -> Result<(Option<ItemDetailDto>, Vec<String>)> {
         let cascade = self
             .get_app_prefs()
             .map(|p| p.cascade_parent_changes)
@@ -2938,11 +2947,15 @@ impl Database {
         let Some((status, repeat_rrule, start_at, due_at, all_day, timezone, _reminders_json)) = row else {
             return Ok((None, Vec::new()));
         };
+        if status == "trashed" {
+            return Ok((None, Vec::new()));
+        }
 
         let now = Utc::now().to_rfc3339();
         let hlc = self.next_hlc();
         let tx = self.conn.savepoint()?;
         let mut cascaded_uids: Vec<String> = Vec::new();
+        let mut mutated = false;
 
         if status == "open" {
             // Check recurrence rollover
@@ -2995,6 +3008,9 @@ impl Database {
                     }
                 }
             }
+        }
+
+        if status != "completed" {
             tx.execute(
                 "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
                 params![uid, now],
@@ -3009,46 +3025,69 @@ impl Database {
                 OpKind::Patch,
                 &serde_json::json!({"status": "completed", "completed_at": now, "updated_at": now}),
             )?;
-            if cascade {
-                let kids = Self::collect_descendant_uids_tx(&tx, uid, true)?;
-                for kid_uid in kids {
-                    tx.execute(
-                        "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
-                        params![kid_uid, now],
-                    )?;
-                    tx.execute("DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'", [&kid_uid])?;
-                    Self::record_activity_conn(&tx, &kid_uid, "completed", Some("cascade"))?;
-                    Self::append_op_tx(
-                        &tx,
-                        &hlc,
-                        "item",
-                        &kid_uid,
-                        OpKind::Patch,
-                        &serde_json::json!({"status": "completed", "completed_at": now, "updated_at": now}),
-                    )?;
-                    cascaded_uids.push(kid_uid);
-                }
+            mutated = true;
+        }
+
+        if cascade {
+            let kids = Self::collect_descendant_uids_tx(&tx, uid, true)?;
+            for kid_uid in kids {
+                tx.execute(
+                    "UPDATE items SET status = 'completed', completed_at = ?2, updated_at = ?2 WHERE uid = ?1",
+                    params![kid_uid, now],
+                )?;
+                tx.execute("DELETE FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending'", [&kid_uid])?;
+                Self::record_activity_conn(&tx, &kid_uid, "completed", Some("cascade"))?;
+                Self::append_op_tx(
+                    &tx,
+                    &hlc,
+                    "item",
+                    &kid_uid,
+                    OpKind::Patch,
+                    &serde_json::json!({"status": "completed", "completed_at": now, "updated_at": now}),
+                )?;
+                cascaded_uids.push(kid_uid);
+                mutated = true;
             }
-        } else {
-            tx.execute(
-                "UPDATE items SET status = 'open', completed_at = NULL, updated_at = ?2 WHERE uid = ?1",
-                params![uid, now],
-            )?;
-            Self::rebuild_pending_reminders_for_item_tx(&tx, uid)?;
-            Self::record_activity_conn(&tx, uid, "reopened", None)?;
-            Self::append_op_tx(
-                &tx,
-                &hlc,
-                "item",
-                uid,
-                OpKind::Patch,
-                &serde_json::json!({"status": "open", "completed_at": null, "updated_at": now}),
-            )?;
         }
 
         tx.commit()?;
-        self.persist_hlc()?;
+        if mutated {
+            self.persist_hlc()?;
+        }
         Ok((self.get_item_detail(uid)?, cascaded_uids))
+    }
+
+    pub fn toggle_complete_with_cascade(&mut self, uid: &str) -> Result<(Option<ItemDetailDto>, Vec<String>)> {
+        let status: Option<String> = self
+            .conn
+            .query_row("SELECT status FROM items WHERE uid = ?1", [uid], |r| r.get(0))
+            .optional()?;
+        let Some(st) = status else {
+            return Ok((None, Vec::new()));
+        };
+        if st == "open" {
+            return self.complete_item_with_cascade(uid);
+        }
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let tx = self.conn.savepoint()?;
+        tx.execute(
+            "UPDATE items SET status = 'open', completed_at = NULL, updated_at = ?2 WHERE uid = ?1",
+            params![uid, now],
+        )?;
+        Self::rebuild_pending_reminders_for_item_tx(&tx, uid)?;
+        Self::record_activity_conn(&tx, uid, "reopened", None)?;
+        Self::append_op_tx(
+            &tx,
+            &hlc,
+            "item",
+            uid,
+            OpKind::Patch,
+            &serde_json::json!({"status": "open", "completed_at": null, "updated_at": now}),
+        )?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok((self.get_item_detail(uid)?, Vec::new()))
     }
 
     pub fn reopen_items_batch(&mut self, uids: &[String]) -> Result<usize> {
@@ -3859,7 +3898,8 @@ impl Database {
 
     pub fn set_item_status(&mut self, uid: &str, target_status: &str) -> Result<Option<ItemDetailDto>> {
         if target_status == "completed" {
-            return self.toggle_complete(uid);
+            let (det, _) = self.complete_item_with_cascade(uid)?;
+            return Ok(det);
         }
         let now = Utc::now().to_rfc3339();
         let hlc = self.next_hlc();
@@ -5844,6 +5884,56 @@ impl Database {
         tx.commit()?;
         self.persist_hlc()?;
         Ok(grp)
+    }
+
+    pub fn reorder_window_groups(&mut self, ordered_ids: &[String]) -> Result<Vec<WindowGroupDto>> {
+        let existing = self.list_window_groups()?;
+        let mut by_id: HashMap<String, WindowGroupDto> = existing
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let mut ordered: Vec<WindowGroupDto> = Vec::with_capacity(by_id.len());
+        let mut seen = HashSet::new();
+        for id in ordered_ids {
+            if seen.insert(id.clone()) {
+                if let Some(grp) = by_id.remove(id) {
+                    ordered.push(grp);
+                }
+            }
+        }
+        let mut leftovers: Vec<WindowGroupDto> = by_id.into_values().collect();
+        leftovers.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+        ordered.extend(leftovers);
+
+        let tx = self.conn.transaction()?;
+        let mut any_changed = false;
+        for (idx, grp) in ordered.iter_mut().enumerate() {
+            let next_so = ((idx as i64) + 1) * 100;
+            if grp.sort_order != next_so {
+                grp.sort_order = next_so;
+                grp.updated_at = now.clone();
+                tx.execute(
+                    "UPDATE window_groups SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![grp.id, grp.sort_order, grp.updated_at],
+                )?;
+                Self::append_op_tx(
+                    &tx,
+                    &hlc,
+                    "window_group",
+                    &grp.id,
+                    OpKind::Upsert,
+                    &serde_json::to_value(&*grp)?,
+                )?;
+                any_changed = true;
+            }
+        }
+        tx.commit()?;
+        if any_changed {
+            self.persist_hlc()?;
+        }
+        Ok(ordered)
     }
 
     pub fn delete_window_group(&mut self, id: &str) -> Result<bool> {
@@ -12930,5 +13020,131 @@ impl Database {
         self.conn.execute("DELETE FROM op_log", [])?;
         let _ = self.conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", []);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch17_tests {
+    use super::*;
+
+    fn test_db() -> Database {
+        let db = Database::open_in_memory("test_dev").unwrap();
+        let _ = db.default_inbox_uid().unwrap();
+        db
+    }
+
+    #[test]
+    fn bl167_cascade_completes_through_completed_mid_child_and_respects_pref() {
+        let mut db = test_db();
+        let inbox = db.default_inbox_uid().unwrap();
+        let parent = db
+            .upsert_item(UpsertItemInput {
+                uid: None,
+                kind: Some("task".into()),
+                title: "Parent".into(),
+                desc: None,
+                content: None,
+                list_uid: inbox.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let mid_done = db.create_subtask(&parent.uid, "Mid done").unwrap();
+        let grandchild = db.create_subtask(&mid_done.uid, "Grandchild open").unwrap();
+        let open_child = db.create_subtask(&parent.uid, "Child open").unwrap();
+
+        // Complete middle child first
+        let _ = db.complete_item_with_cascade(&mid_done.uid).unwrap();
+        // Reopen grandchild directly to simulate a lingering open descendant under a completed intermediate node
+        let _ = db.set_item_status(&grandchild.uid, "open").unwrap();
+        assert_eq!(db.get_item_detail(&mid_done.uid).unwrap().unwrap().status, "completed");
+        assert_eq!(db.get_item_detail(&grandchild.uid).unwrap().unwrap().status, "open");
+
+        // Completing parent MUST cascade through mid_done to grandchild AND open_child
+        let (p_done, cascaded) = db.toggle_complete_with_cascade(&parent.uid).unwrap();
+        assert_eq!(p_done.unwrap().status, "completed");
+        assert!(cascaded.contains(&open_child.uid), "open_child must cascade");
+        assert!(cascaded.contains(&grandchild.uid), "grandchild under completed mid_done must cascade");
+        assert_eq!(db.get_item_detail(&grandchild.uid).unwrap().unwrap().status, "completed");
+
+        // Undo restores exact cascaded batch
+        let reopened = db.reopen_items_batch(&[parent.uid.clone(), open_child.uid.clone(), grandchild.uid.clone()]).unwrap();
+        assert_eq!(reopened, 3);
+        assert_eq!(db.get_item_detail(&grandchild.uid).unwrap().unwrap().status, "open");
+
+        // set_item_status("completed") is idempotent and cascades even on already-completed parent
+        let _ = db.set_item_status(&parent.uid, "completed").unwrap();
+        assert_eq!(db.get_item_detail(&grandchild.uid).unwrap().unwrap().status, "completed");
+        let _ = db.set_item_status(&grandchild.uid, "open").unwrap();
+        let _ = db.set_item_status(&parent.uid, "completed").unwrap();
+        assert_eq!(db.get_item_detail(&grandchild.uid).unwrap().unwrap().status, "completed");
+
+        // bulk_update_items("complete") never reopens an already-completed parent
+        let _ = db.bulk_update_items(&BulkItemActionDto {
+            uids: vec![parent.uid.clone()],
+            action: "complete".into(),
+            due_at: None,
+            all_day: None,
+            list_uid: None,
+            priority: None,
+            tag: None,
+        }).unwrap();
+        assert_eq!(db.get_item_detail(&parent.uid).unwrap().unwrap().status, "completed");
+
+        // cascade_parent_changes = false guard
+        let mut prefs = db.get_app_prefs().unwrap();
+        prefs.cascade_parent_changes = false;
+        db.save_app_prefs(&prefs).unwrap();
+        let _ = db.set_item_status(&parent.uid, "open").unwrap();
+        let _ = db.set_item_status(&open_child.uid, "open").unwrap();
+        let (_, cascaded_off) = db.complete_item_with_cascade(&parent.uid).unwrap();
+        assert!(cascaded_off.is_empty());
+        assert_eq!(db.get_item_detail(&open_child.uid).unwrap().unwrap().status, "open");
+    }
+
+    #[test]
+    fn bl172_173_174_prefs_and_window_group_reorder() {
+        let mut db = test_db();
+        let mut prefs = db.get_app_prefs().unwrap();
+        assert!(!prefs.popout_hide_top_bar);
+        assert!(!prefs.show_completed_global);
+        assert!(prefs.popout_toolbar_actions.contains(&"detach_group".to_string()));
+        assert!(prefs.window_dock_actions.contains(&"collapse".to_string()));
+
+        prefs.popout_hide_top_bar = true;
+        prefs.show_completed_global = true;
+        prefs.popout_toolbar_actions = vec!["detach_group".into(), "pin".into()];
+        prefs.window_dock_actions = vec!["create_group".into(), "collapse".into()];
+        db.save_app_prefs(&prefs).unwrap();
+
+        let loaded = db.get_app_prefs().unwrap();
+        assert!(loaded.popout_hide_top_bar);
+        assert!(loaded.show_completed_global);
+        assert_eq!(loaded.popout_toolbar_actions, vec!["detach_group", "pin"]);
+        assert_eq!(loaded.window_dock_actions, vec!["create_group", "collapse"]);
+
+        let g1 = db.save_window_group(WindowGroupDto { id: "g1".into(), name: "First".into(), hotkey: "".into(), sort_order: 100, windows: vec![], created_at: "".into(), updated_at: "".into() }).unwrap();
+        let g2 = db.save_window_group(WindowGroupDto { id: "g2".into(), name: "Second".into(), hotkey: "".into(), sort_order: 200, windows: vec![], created_at: "".into(), updated_at: "".into() }).unwrap();
+        let g3 = db.save_window_group(WindowGroupDto { id: "g3".into(), name: "Third".into(), hotkey: "".into(), sort_order: 300, windows: vec![], created_at: "".into(), updated_at: "".into() }).unwrap();
+
+        let reordered = db.reorder_window_groups(&[g3.id.clone(), g1.id.clone(), g2.id.clone()]).unwrap();
+        assert_eq!(
+            reordered.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            vec!["g3", "g1", "g2"]
+        );
+        let from_db = db.list_window_groups().unwrap();
+        assert_eq!(
+            from_db.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            vec!["g3", "g1", "g2"]
+        );
     }
 }

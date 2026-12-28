@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     api,
     type DesktopWindowInfoDto,
@@ -38,6 +38,7 @@
     exeText: string;
   }
 
+  let activeGroupId = $state<string | null>(groupId);
   let loading = $state(true);
   let saving = $state(false);
   let deleting = $state(false);
@@ -47,7 +48,35 @@
   let groupSortOrder = $state(0);
   let createdAt = $state(new Date().toISOString());
   let includeExternal = $state(true);
+  let searchQuery = $state("");
   let rows = $state<SelectableRow[]>([]);
+  let initialSnapshot = $state("");
+  let initialSelectedKeys = $state<Set<string>>(new Set());
+  let pendingSwitchTarget = $state<string | "__new__" | null>(null);
+
+  function computeDraftSig(): string {
+    const sel = rows
+      .filter((r) => r.checked)
+      .map((r) => `${r.key}:${r.pinned ? 1 : 0}`)
+      .sort()
+      .join("|");
+    return `${groupName.trim()}::${groupHotkey.trim()}::${sel}`;
+  }
+
+  let isDirty = $derived(initialSnapshot !== "" && computeDraftSig() !== initialSnapshot);
+
+  let lastPropGroupId: string | null = groupId;
+  $effect(() => {
+    const incoming = groupId;
+    if (incoming === lastPropGroupId) return;
+    lastPropGroupId = incoming;
+    const dirtyNow = untrack(() => isDirty);
+    if (!dirtyNow) {
+      activeGroupId = incoming;
+      pendingSwitchTarget = null;
+      void loadData(false);
+    }
+  });
 
   function tickliteKey(targetKind: string | null | undefined, targetId: string | null | undefined, label?: string | null): string {
     return `tl:${targetKind ?? ""}:${targetId ?? label ?? ""}`;
@@ -112,7 +141,7 @@
 
       nextRows.push({
         key,
-        checked: prev ? prev.checked : matched !== null || (!groupId && w.kind === "ticklite"),
+        checked: prev ? prev.checked : matched !== null || (!activeGroupId && w.kind === "ticklite"),
         pinned: prev ? prev.pinned : matched ? matched.member.always_on_top : w.always_on_top,
         offline: false,
         minimized: Boolean(w.is_minimized),
@@ -160,8 +189,8 @@
       store.windowGroups = groups;
 
       if (!preserveDraftSelections) {
-        if (groupId) {
-          const found = groups.find((g) => g.id === groupId);
+        if (activeGroupId) {
+          const found = groups.find((g) => g.id === activeGroupId);
           if (found) {
             groupName = found.name;
             groupHotkey = found.hotkey;
@@ -181,11 +210,23 @@
         }
       }
 
-      rows = buildRowsFromData(
+      const built = buildRowsFromData(
         desktopWindows,
         currentGroupMembers,
         preserveDraftSelections ? rows : undefined,
       );
+      rows = built;
+      // BL-175: Snapshot initial selection so rows partition cleanly (selected on top)
+      // WITHOUT jumping mid-click while user toggles checkboxes or refreshes PC windows!
+      if (!preserveDraftSelections) {
+        initialSelectedKeys = new Set(built.filter((r) => r.checked).map((r) => r.key));
+        const sel = built
+          .filter((r) => r.checked)
+          .map((r) => `${r.key}:${r.pinned ? 1 : 0}`)
+          .sort()
+          .join("|");
+        initialSnapshot = `${groupName.trim()}::${groupHotkey.trim()}::${sel}`;
+      }
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
@@ -193,11 +234,64 @@
     }
   }
 
-  const visibleRows = $derived(
-    includeExternal
-      ? rows
-      : rows.filter((r) => (r.live ? r.live.kind === "ticklite" : r.existing?.kind === "ticklite")),
-  );
+  function requestSwitchGroup(targetId: string | "__new__") {
+    const normalized = targetId === "__new__" ? null : targetId;
+    if (normalized === activeGroupId) return;
+    if (isDirty) {
+      pendingSwitchTarget = targetId;
+      return;
+    }
+    activeGroupId = normalized;
+    pendingSwitchTarget = null;
+    void loadData(false);
+  }
+
+  async function confirmSwitch(saveFirst: boolean) {
+    const tgt = pendingSwitchTarget;
+    if (!tgt) return;
+    if (saveFirst) {
+      const ok = await handleSave(true);
+      if (!ok) return;
+    }
+    activeGroupId = tgt === "__new__" ? null : tgt;
+    pendingSwitchTarget = null;
+    await loadData(false);
+  }
+
+  async function reorderSwitcherGroup(gid: string, dir: -1 | 1) {
+    const ids = store.windowGroups.map((g) => g.id);
+    const idx = ids.indexOf(gid);
+    if (idx < 0) return;
+    const swap = idx + dir;
+    if (swap < 0 || swap >= ids.length) return;
+    [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+    try {
+      store.windowGroups = await api.reorderWindowGroups(ids);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMsg = msg;
+      void api.logClientEvent("error", "wge_reorder_group", msg);
+    }
+  }
+
+  const filteredRows = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (!includeExternal && (r.live ? r.live.kind !== "ticklite" : r.existing?.kind !== "ticklite")) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        r.labelText.toLowerCase().includes(q) ||
+        r.exeText.toLowerCase().includes(q) ||
+        (r.live?.explorer_path ?? r.existing?.explorer_path ?? "").toLowerCase().includes(q)
+      );
+    });
+  });
+
+  const inGroupRows = $derived(filteredRows.filter((r) => initialSelectedKeys.has(r.key)));
+  const availableRows = $derived(filteredRows.filter((r) => !initialSelectedKeys.has(r.key)));
+  const visibleRows = $derived([...inGroupRows, ...availableRows]);
 
   const selectedCount = $derived(rows.filter((r) => r.checked).length);
 
@@ -240,12 +334,12 @@
     return null;
   }
 
-  async function handleSave() {
-    if (saving) return;
+  async function handleSave(keepOpen = false): Promise<boolean> {
+    if (saving) return false;
     const trimmed = groupName.trim();
     if (!trimmed) {
       errorMsg = isEn() ? "Enter a group name." : "Введите название группы.";
-      return;
+      return false;
     }
     saving = true;
     errorMsg = null;
@@ -257,7 +351,7 @@
 
       const now = new Date().toISOString();
       const id =
-        groupId ||
+        activeGroupId ||
         (typeof crypto !== "undefined" && crypto.randomUUID
           ? crypto.randomUUID()
           : `wg-${Date.now()}`);
@@ -274,23 +368,29 @@
 
       const saved = await api.saveWindowGroup(dto);
       await store.refreshWindowGroups();
+      activeGroupId = saved.id;
+      initialSelectedKeys = new Set(rows.filter((r) => r.checked).map((r) => r.key));
+      initialSnapshot = computeDraftSig();
       onsaved?.(saved);
-      onclose?.();
+      if (!keepOpen) onclose?.();
+      return true;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
+      return false;
     } finally {
       saving = false;
     }
   }
 
   async function handleDelete() {
-    if (!groupId || deleting) return;
+    if (!activeGroupId || deleting) return;
     deleting = true;
     errorMsg = null;
     try {
-      await api.deleteWindowGroup(groupId);
+      const delId = activeGroupId;
+      await api.deleteWindowGroup(delId);
       await store.refreshWindowGroups();
-      ondeleted?.(groupId);
+      ondeleted?.(delId);
       onclose?.();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
@@ -305,6 +405,50 @@
 </script>
 
 <div class="wge-root" class:is-popout={mode === "popout"}>
+  {#if store.windowGroups.length > 0 || activeGroupId === null}
+    <div class="wge-switcher" role="tablist" aria-label={isEn() ? "Window groups" : "Группы окон"}>
+      {#each store.windowGroups as grp, idx (grp.id)}
+        <div class="wge-tab-wrap" class:active={activeGroupId === grp.id}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeGroupId === grp.id}
+            class="wge-tab"
+            class:active={activeGroupId === grp.id}
+            onclick={() => requestSwitchGroup(grp.id)}
+          >
+            <span class="wge-tab-name">{grp.name}</span>
+            <span class="wge-tab-cnt tabular">{grp.windows.length}</span>
+            {#if grp.hotkey}<span class="wge-tab-hk">{grp.hotkey}</span>{/if}
+          </button>
+          {#if activeGroupId === grp.id && store.windowGroups.length > 1}
+            <button type="button" class="wge-tab-mv" disabled={idx <= 0} onclick={() => void reorderSwitcherGroup(grp.id, -1)} title={isEn() ? "Move left" : "Сдвинуть выше"}>‹</button>
+            <button type="button" class="wge-tab-mv" disabled={idx >= store.windowGroups.length - 1} onclick={() => void reorderSwitcherGroup(grp.id, 1)} title={isEn() ? "Move right" : "Сдвинуть ниже"}>›</button>
+          {/if}
+        </div>
+      {/each}
+      <button
+        type="button"
+        class="wge-tab wge-tab-new"
+        class:active={activeGroupId === null}
+        onclick={() => requestSwitchGroup("__new__")}
+      >
+        + {isEn() ? "New group" : "Новая группа"}
+      </button>
+    </div>
+  {/if}
+
+  {#if pendingSwitchTarget !== null}
+    <div class="wge-dirty-banner" role="alert">
+      <span>{isEn() ? "You have unsaved changes in this group." : "В текущей группе есть несохранённые изменения."}</span>
+      <div class="wge-dirty-acts">
+        <button type="button" class="wge-btn primary sm" onclick={() => void confirmSwitch(true)}>{isEn() ? "Save & switch" : "Сохранить и перейти"}</button>
+        <button type="button" class="wge-btn ghost sm" onclick={() => void confirmSwitch(false)}>{isEn() ? "Discard" : "Не сохранять"}</button>
+        <button type="button" class="wge-btn ghost sm" onclick={() => (pendingSwitchTarget = null)}>{isEn() ? "Cancel" : "Отмена"}</button>
+      </div>
+    </div>
+  {/if}
+
   {#if errorMsg}
     <div class="wge-err">{errorMsg}</div>
   {/if}
@@ -342,8 +486,65 @@
       <input type="checkbox" bind:checked={includeExternal} />
       <span>{isEn() ? "Show external windows" : "Показывать сторонние окна"}</span>
     </label>
+    <input
+      type="search"
+      class="wge-search"
+      bind:value={searchQuery}
+      placeholder={isEn() ? "Filter windows..." : "Поиск окна..."}
+    />
     <span class="wge-counter">{isEn() ? `Selected: ${selectedCount}` : `Выбрано: ${selectedCount}`}</span>
   </div>
+
+  {#snippet renderRow(row: SelectableRow)}
+    <div
+      class="wge-row"
+      class:selected={row.checked}
+      class:offline={row.offline}
+      onclick={() => toggleRow(row.key)}
+      role="checkbox"
+      aria-checked={row.checked}
+      tabindex="0"
+      onkeydown={(e) => {
+        if (e.key === " " || e.key === "Enter") {
+          e.preventDefault();
+          toggleRow(row.key);
+        }
+      }}
+    >
+      <input
+        type="checkbox"
+        checked={row.checked}
+        onclick={(e) => e.stopPropagation()}
+        onchange={() => toggleRow(row.key)}
+      />
+      <span class="wge-exe" class:is-tl={row.exeText === "TickLite"}>{row.exeText}</span>
+      <div class="wge-main-col">
+        <span class="wge-title" title={row.labelText}>{row.labelText}</span>
+        {#if (row.live?.explorer_path ?? row.existing?.explorer_path)}
+          <span class="wge-subpath" title={row.live?.explorer_path ?? row.existing?.explorer_path ?? ""}>
+            📁 {row.live?.explorer_path ?? row.existing?.explorer_path}
+          </span>
+        {/if}
+      </div>
+      {#if row.offline}
+        <span class="wge-badge offline" title={isEn() ? "App is not currently running; position saved in group" : "Приложение сейчас не запущено; позиция сохранена в группе"}>{isEn() ? "offline" : "оффлайн"}</span>
+      {:else if row.minimized}
+        <span class="wge-badge minimized" title={isEn() ? "Window is minimized; will restore to saved position" : "Окно свёрнуто; при восстановлении откроется на сохранённой позиции"}>{isEn() ? "minimized" : "свёрнуто"}</span>
+      {/if}
+      <button
+        type="button"
+        class="wge-pin"
+        class:pinned={row.pinned}
+        title={row.pinned ? (isEn() ? "Pinned on top of all windows" : "Закреплено поверх всех окон") : (isEn() ? "Pin on top when showing group" : "Закрепить поверх всех окон при показе группы")}
+        onclick={(e) => {
+          e.stopPropagation();
+          toggleRowPinned(row.key);
+        }}
+      >
+        <Icon name="pin" size={12} />
+      </button>
+    </div>
+  {/snippet}
 
   <div class="wge-list">
     {#if loading && rows.length === 0}
@@ -351,61 +552,23 @@
     {:else if visibleRows.length === 0}
       <div class="wge-empty">{isEn() ? "No windows available to select." : "Нет доступных окон для выбора."}</div>
     {:else}
-      {#each visibleRows as row (row.key)}
-        <div
-          class="wge-row"
-          class:selected={row.checked}
-          class:offline={row.offline}
-          onclick={() => toggleRow(row.key)}
-          role="checkbox"
-          aria-checked={row.checked}
-          tabindex="0"
-          onkeydown={(e) => {
-            if (e.key === " " || e.key === "Enter") {
-              e.preventDefault();
-              toggleRow(row.key);
-            }
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={row.checked}
-            onclick={(e) => e.stopPropagation()}
-            onchange={() => toggleRow(row.key)}
-          />
-          <span class="wge-exe" class:is-tl={row.exeText === "TickLite"}>{row.exeText}</span>
-          <div class="wge-main-col">
-            <span class="wge-title" title={row.labelText}>{row.labelText}</span>
-            {#if (row.live?.explorer_path ?? row.existing?.explorer_path)}
-              <span class="wge-subpath" title={row.live?.explorer_path ?? row.existing?.explorer_path ?? ""}>
-                📁 {row.live?.explorer_path ?? row.existing?.explorer_path}
-              </span>
-            {/if}
-          </div>
-          {#if row.offline}
-            <span class="wge-badge offline" title={isEn() ? "App is not currently running; position saved in group" : "Приложение сейчас не запущено; позиция сохранена в группе"}>{isEn() ? "offline" : "оффлайн"}</span>
-          {:else if row.minimized}
-            <span class="wge-badge minimized" title={isEn() ? "Window is minimized; will restore to saved position" : "Окно свёрнуто; при восстановлении откроется на сохранённой позиции"}>{isEn() ? "minimized" : "свёрнуто"}</span>
-          {/if}
-          <button
-            type="button"
-            class="wge-pin"
-            class:pinned={row.pinned}
-            title={row.pinned ? (isEn() ? "Pinned on top of all windows" : "Закреплено поверх всех окон") : (isEn() ? "Pin on top when showing group" : "Закрепить поверх всех окон при показе группы")}
-            onclick={(e) => {
-              e.stopPropagation();
-              toggleRowPinned(row.key);
-            }}
-          >
-            <Icon name="pin" size={12} />
-          </button>
-        </div>
-      {/each}
+      {#if inGroupRows.length > 0}
+        <div class="wge-sec-hdr">{isEn() ? `In group (${inGroupRows.length})` : `В группе (${inGroupRows.length})`}</div>
+        {#each inGroupRows as row (row.key)}
+          {@render renderRow(row)}
+        {/each}
+      {/if}
+      {#if availableRows.length > 0}
+        <div class="wge-sec-hdr">{isEn() ? `Available windows (${availableRows.length})` : `Доступные окна (${availableRows.length})`}</div>
+        {#each availableRows as row (row.key)}
+          {@render renderRow(row)}
+        {/each}
+      {/if}
     {/if}
   </div>
 
   <div class="wge-footer">
-    {#if groupId}
+    {#if activeGroupId}
       <button
         type="button"
         class="wge-btn danger"
@@ -724,5 +887,116 @@
   .wge-btn:disabled {
     opacity: 0.5;
     cursor: default;
+  }
+  .wge-btn.sm {
+    height: 26px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+  .wge-switcher {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+  .wge-tab-wrap {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    flex-shrink: 0;
+  }
+  .wge-tab-wrap.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .wge-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .wge-tab.active {
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .wge-tab-new {
+    border: 1px dashed var(--border-default);
+    border-radius: 7px;
+    flex-shrink: 0;
+  }
+  .wge-tab-new.active {
+    border-style: solid;
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .wge-tab-cnt {
+    font-size: 10px;
+    color: var(--ink-muted);
+    background: var(--bg-canvas);
+    padding: 0 4px;
+    border-radius: 4px;
+  }
+  .wge-tab-hk {
+    font-size: 9.5px;
+    color: var(--ink-muted);
+    border: 1px solid var(--border-subtle);
+    padding: 0 4px;
+    border-radius: 3px;
+  }
+  .wge-tab-mv {
+    width: 18px;
+    height: 22px;
+    color: var(--ink-muted);
+    font-size: 12px;
+  }
+  .wge-tab-mv:hover:not(:disabled) {
+    color: var(--ink-primary);
+  }
+  .wge-tab-mv:disabled {
+    opacity: 0.3;
+  }
+  .wge-dirty-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--warn) 14%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+    font-size: 12px;
+  }
+  .wge-dirty-acts {
+    display: inline-flex;
+    gap: 6px;
+  }
+  .wge-search {
+    min-width: 120px;
+    flex: 1;
+    max-width: 220px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    color: var(--ink-primary);
+    font-size: 11.5px;
+  }
+  .wge-sec-hdr {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.35px;
+    color: var(--ink-muted);
+    padding: 4px 2px 1px;
   }
 </style>

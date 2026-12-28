@@ -204,6 +204,23 @@
       </div>
     </div>
   {/if}
+
+  <div class="rec-syntax-hint">
+    <div class="rec-sh-title">{isEn() ? "Natural triggers (Quick-Add)" : "Триггеры в тексте (Быстрый ввод)"}</div>
+    <div class="rec-sh-list">
+      {#if isEn()}
+        <span><code>daily</code> · <code>weekdays</code> · <code>weekends</code></span>
+        <span><code>every mon and wed</code> · <code>every 2 weeks</code></span>
+        <span><code>monthly on the 29th</code> · <code>last day of month</code></span>
+        <span><code>yearly Jan 30</code></span>
+      {:else}
+        <span><code>ежедневно</code> · <code>по будням</code> · <code>по выходным</code></span>
+        <span><code>по пн и ср</code> · <code>каждые 2 недели</code> · <code>раз в 3 дня</code></span>
+        <span><code>ежемесячно 29-го числа</code> · <code>двадцать девятого числа</code></span>
+        <span><code>в последний день месяца</code> · <code>ежегодно 30 января</code></span>
+      {/if}
+    </div>
+  </div>
 </div>
 
 <style>
@@ -411,5 +428,36 @@
   }
   .rec-btn.primary:hover {
     background: var(--btn-primary-hover);
+  }
+  .rec-syntax-hint {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .rec-sh-title {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.35px;
+    color: var(--ink-muted);
+  }
+  .rec-sh-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 10.5px;
+    color: var(--ink-secondary);
+    line-height: 1.35;
+  }
+  .rec-sh-list code {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--accent-text);
   }
 </style>

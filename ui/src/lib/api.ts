@@ -1297,7 +1297,33 @@ export interface AppPrefsDto {
   haptic_enabled?: boolean;
   haptic_intensity?: "off" | "light" | "medium" | "strong";
   auto_check_updates?: boolean;
+  popout_hide_top_bar?: boolean;
+  popout_toolbar_actions?: string[];
+  window_dock_actions?: string[];
+  show_completed_global?: boolean;
 }
+
+export const DEFAULT_POPOUT_TOOLBAR_ACTIONS: string[] = [
+  "create_group",
+  "groups_menu",
+  "detach_group",
+  "minimize_group",
+  "close_group",
+  "pick_window",
+  "group_editor",
+  "toggle_dock",
+  "pin",
+];
+
+export const DEFAULT_WINDOW_DOCK_ACTIONS: string[] = [
+  "create_group",
+  "pin_group",
+  "pick_window",
+  "group_editor",
+  "minimize_all",
+  "close_except_main",
+  "collapse",
+];
 
 export interface TaskTemplateDto {
   id: string;
@@ -1688,6 +1714,10 @@ export function defaultAppPrefs(): AppPrefsDto {
     haptic_enabled: true,
     haptic_intensity: "medium",
     auto_check_updates: true,
+    popout_hide_top_bar: false,
+    popout_toolbar_actions: [...DEFAULT_POPOUT_TOOLBAR_ACTIONS],
+    window_dock_actions: [...DEFAULT_WINDOW_DOCK_ACTIONS],
+    show_completed_global: false,
   };
 }
 
@@ -3026,6 +3056,25 @@ export const api = {
       return saved;
     }
     return invoke("save_window_group", { group });
+  },
+  async reorderWindowGroups(orderedIds: string[]): Promise<WindowGroupDto[]> {
+    if (!isTauriRuntime()) {
+      const byId = new Map(previewWindowGroups.map((g) => [g.id, g]));
+      const next: WindowGroupDto[] = [];
+      for (const id of orderedIds) {
+        const g = byId.get(id);
+        if (g) {
+          next.push({ ...g, sort_order: (next.length + 1) * 100 });
+          byId.delete(id);
+        }
+      }
+      for (const rest of byId.values()) {
+        next.push({ ...rest, sort_order: (next.length + 1) * 100 });
+      }
+      previewWindowGroups = next;
+      return next;
+    }
+    return invoke("reorder_window_groups", { orderedIds });
   },
   async deleteWindowGroup(id: string): Promise<boolean> {
     if (!isTauriRuntime()) {

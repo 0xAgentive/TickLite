@@ -1246,7 +1246,6 @@
     stroke-width: 5;
     stroke-linecap: round;
     stroke-dasharray: 603.18;
-    transition: stroke-dashoffset 0.35s linear;
   }
   .ring-inner {
     position: absolute;

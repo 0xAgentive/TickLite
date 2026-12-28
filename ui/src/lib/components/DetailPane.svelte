@@ -1196,8 +1196,30 @@
     view = new EditorView({ state: createEditorState(initialText), parent: editorHost });
   }
 
+  let showCompletedInCard = $derived(
+    standalone
+      ? Boolean(store.appPrefs.show_completed_global)
+      : Boolean(store.viewPrefs.show_completed),
+  );
+
+  $effect(() => {
+    if (!isFullscreen) return;
+    return store.pushBackHandler(() => {
+      if (!isFullscreen) return false;
+      isFullscreen = false;
+      return true;
+    });
+  });
+
   async function toggleViewMode() {
     const next = viewMode === "edit" ? "read" : "edit";
+    if (next === "read") {
+      await flushPendingSave();
+      if (view) {
+        view.destroy();
+        view = undefined;
+      }
+    }
     await store.saveAppPrefs({ detail_view_mode: next });
     if (next === "edit") {
       await tick();
@@ -1243,6 +1265,39 @@
   function handleReadViewClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    // BL-176: Fenced code/text card Copy & Collapse/Expand buttons
+    const codeToggleBtn = target.closest("button.md-code-toggle") as HTMLButtonElement | null;
+    if (codeToggleBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = codeToggleBtn.closest(".md-code-card");
+      if (card) {
+        const collapsed = card.classList.toggle("is-collapsed");
+        codeToggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      }
+      return;
+    }
+    const codeCopyBtn = target.closest("button.md-code-copy") as HTMLButtonElement | null;
+    if (codeCopyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = codeCopyBtn.closest(".md-code-card");
+      const rawText = card?.querySelector("pre code")?.textContent ?? "";
+      void navigator.clipboard?.writeText(rawText).then(() => {
+        const lbl = codeCopyBtn.querySelector(".md-code-copy-lbl");
+        if (lbl) {
+          const prev = lbl.textContent ?? "Copy";
+          lbl.textContent = "✓";
+          setTimeout(() => {
+            lbl.textContent = prev;
+          }, 1200);
+        }
+        store.showToast(isEn() ? "Copied to clipboard" : "Скопировано в буфер");
+      }).catch((err) => {
+        store.showToast(isEn() ? `Copy failed: ${err}` : `Ошибка копирования: ${err}`);
+      });
+      return;
+    }
     const copyBtn = target.closest("button.md-copy-link[data-copy-target]") as HTMLButtonElement | null;
     if (copyBtn) {
       e.preventDefault();
@@ -1275,16 +1330,18 @@
 
   function handleReadViewDblClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("input, a, button")) return;
-    const selText = window.getSelection()?.toString().trim() ?? "";
-    if (selText.length > 0 && target?.closest("p, li, h1, h2, h3, h4, code, pre, td, blockquote")) return;
+    if (target?.closest("input, a, button, .md-copy-link, .md-code-btn, .md-code-hdr, .md-code-body, .md-pre, .md-task-chk, .md-task-lbl")) return;
+    e.stopPropagation();
+    // BL-168: Native browser double-click selects a word BEFORE dblclick fires,
+    // so never block edit toggle on non-empty selection inside paragraphs/empty placeholders.
+    window.getSelection()?.removeAllRanges();
     void toggleViewMode();
   }
 
   function handleEditViewDblClick(e: MouseEvent) {
     if (viewMode !== "edit") return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest("input, a, button, .cm-gutter, .cm-line")) return;
+    if (target?.closest("input, a, button, .cm-gutter, .cm-line, .md-read-view")) return;
     const selText = window.getSelection()?.toString().trim() ?? "";
     if (selText.length > 0) return;
     void toggleViewMode();
@@ -1343,10 +1400,16 @@
         saveStatus = "idle";
         activityList = [];
         contentDraft = nextBody;
-        mountEditor(nextBody);
+        // BL-184: Lazy-mount CodeMirror 6 ONLY in Edit mode (0 hidden EditorView instances in Read mode)
+        if (viewMode === "edit") {
+          mountEditor(nextBody);
+        } else if (view) {
+          view.destroy();
+          view = undefined;
+        }
       } else if (!dirtyFields.has("content")) {
         contentDraft = nextBody;
-        if (view) {
+        if (viewMode === "edit" && view) {
           const curDoc = view.state.doc.toString();
           if (curDoc !== nextBody) {
             if (view.hasFocus) {
@@ -1472,10 +1535,17 @@
 
   $effect(() => {
     const host = editorHost;
+    const mode = viewMode;
     void sectionOrder;
-    if (!host || !store.selectedDetail) return;
+    if (mode !== "edit" || !host || !store.selectedDetail) {
+      if (view) {
+        view.destroy();
+        view = undefined;
+      }
+      return;
+    }
     if (!view || view.dom.parentElement !== host) {
-      mountEditor(contentDraft || store.selectedDetail.content || store.selectedDetail.desc || "");
+      mountEditor(contentDraft);
     }
   });
 
@@ -1693,7 +1763,9 @@
     lastBaseDetail = store.selectedDetail;
     saveErrorMsg = req.error;
     saveStatus = "error";
-    mountEditor(req.drafts.content);
+    if (viewMode === "edit") {
+      mountEditor(req.drafts.content);
+    }
   });
 
   async function flushPendingSave() {
@@ -2263,7 +2335,7 @@
       </div>
     {/if}
 
-    <div class="detail-top compact-header" class:with-wc={isTauriRuntime() && platform.caps.is_desktop && !standalone && !hideWcTop && (!store.aiPanelOpen || compactOverlay)} data-tauri-drag-region>
+    <div class="detail-top compact-header" class:with-wc={isTauriRuntime() && platform.caps.is_desktop && ((!standalone && !hideWcTop && (!store.aiPanelOpen || compactOverlay)) || (standalone && Boolean(store.appPrefs.popout_hide_top_bar)))} data-tauri-drag-region>
       {#if !standalone || compactOverlay}
         <button
           type="button"
@@ -2290,29 +2362,6 @@
           <Icon name={isExpanded ? "minimize" : "maximize"} size={13} />
         </button>
       {/if}
-
-      <div class="hdr-hist-grp" role="group" aria-label={isEn() ? "Task navigation history" : "История переходов"}>
-        <button
-          type="button"
-          class="hdr-btn hdr-hist"
-          disabled={!canGoBack()}
-          onclick={() => goHistory(-1)}
-          aria-label={isEn() ? "Back" : "Назад"}
-          title={canGoBack() ? `${isEn() ? "Back" : "Назад"}: ${goBackTitle()}` : (isEn() ? "Back (Alt+←)" : "Назад (Alt+←)")}
-        >
-          <Icon name="arrow-left" size={14} strokeWidth={2.2} />
-        </button>
-        <button
-          type="button"
-          class="hdr-btn hdr-hist"
-          disabled={!canGoForward()}
-          onclick={() => goHistory(1)}
-          aria-label={isEn() ? "Forward" : "Вперёд"}
-          title={canGoForward() ? `${isEn() ? "Forward" : "Вперёд"}: ${goForwardTitle()}` : (isEn() ? "Forward (Alt+→)" : "Вперёд (Alt+→)")}
-        >
-          <Icon name="arrow-right" size={14} strokeWidth={2.2} />
-        </button>
-      </div>
 
       {#if det.kind !== "note"}
         <button
@@ -2389,6 +2438,29 @@
           {/if}
         </div>
       {/if}
+
+      <div class="hdr-hist-grp" role="group" aria-label={isEn() ? "Task navigation history" : "История переходов"}>
+        <button
+          type="button"
+          class="hdr-btn hdr-hist"
+          disabled={!canGoBack()}
+          onclick={() => goHistory(-1)}
+          aria-label={isEn() ? "Back" : "Назад"}
+          title={canGoBack() ? `${isEn() ? "Back" : "Назад"}: ${goBackTitle()}` : (isEn() ? "Back (Alt+←)" : "Назад (Alt+←)")}
+        >
+          <Icon name="arrow-left" size={14} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          class="hdr-btn hdr-hist"
+          disabled={!canGoForward()}
+          onclick={() => goHistory(1)}
+          aria-label={isEn() ? "Forward" : "Вперёд"}
+          title={canGoForward() ? `${isEn() ? "Forward" : "Вперёд"}: ${goForwardTitle()}` : (isEn() ? "Forward (Alt+→)" : "Вперёд (Alt+→)")}
+        >
+          <Icon name="arrow-right" size={14} strokeWidth={2.2} />
+        </button>
+      </div>
 
       <div class="top-right" role="presentation" onclick={(e) => e.stopPropagation()}>
         <div
@@ -2956,12 +3028,17 @@
 
     {#each sectionOrder as secId (secId)}
       {#if secId === "notes"}
-        <div class="notes-section" class:collapsed={notesCollapsed}>
-          <div class="notes-head">
-            <button type="button" class="notes-collapse-btn" onclick={toggleNotesCollapsed}>
-              <Icon name={notesCollapsed ? "chevron-right" : "chevron-down"} size={12} />
-              <span>{t("notesAndDesc")}</span>
-            </button>
+        {@const isNoteEmptyRead = viewMode === "read" && !contentDraft.trim() && !isFullscreen}
+        <div class="notes-section" class:collapsed={notesCollapsed} class:is-fullscreen={isFullscreen}>
+          <div class="notes-head" class:with-wc={isFullscreen && isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region={isFullscreen ? "" : undefined}>
+            {#if isFullscreen}
+              <div class="fs-note-title truncate" data-tauri-drag-region>{titleDraft || det.title}</div>
+            {:else}
+              <button type="button" class="notes-collapse-btn" onclick={toggleNotesCollapsed}>
+                <Icon name={notesCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+                <span>{t("notesAndDesc")}</span>
+              </button>
+            {/if}
             <div class="notes-head-acts">
               <button
                 type="button"
@@ -2984,32 +3061,33 @@
               </button>
             </div>
           </div>
-          {#if !notesCollapsed}
+          {#if !notesCollapsed || isFullscreen}
             <div
               class="notes-body"
-              class:is-auto={notesManualHeight === null && !isFullscreen}
+              class:is-auto={notesManualHeight === null && !isFullscreen && !isNoteEmptyRead}
+              class:is-empty-note={isNoteEmptyRead}
               class:is-expanded-note={isFullscreen}
               bind:this={notesBodyEl}
               ondblclick={handleEditViewDblClick}
-              style={isFullscreen
+              style={isFullscreen || isNoteEmptyRead
                 ? undefined
                 : notesManualHeight !== null
                   ? (viewMode === "read" ? `min-height: ${notesManualHeight}px;` : `height: ${notesManualHeight}px;`)
                   : undefined}
             >
-              <div
-                class="editor-box"
-                class:no-line-numbers={!store.appPrefs.editor_show_line_numbers}
-                class:is-auto={notesManualHeight === null && !isFullscreen}
-                style:display={viewMode === "edit" ? "block" : "none"}
-                style={isFullscreen
-                  ? "height: 100%;"
-                  : notesManualHeight !== null
-                    ? `height: ${notesManualHeight}px;`
-                    : undefined}
-                bind:this={editorHost}
-              ></div>
-              {#if viewMode === "read"}
+              {#if viewMode === "edit"}
+                <div
+                  class="editor-box"
+                  class:no-line-numbers={!store.appPrefs.editor_show_line_numbers}
+                  class:is-auto={notesManualHeight === null && !isFullscreen}
+                  style={isFullscreen
+                    ? "height: 100%;"
+                    : notesManualHeight !== null
+                      ? `height: ${notesManualHeight}px;`
+                      : undefined}
+                  bind:this={editorHost}
+                ></div>
+              {:else}
                 <div
                   class="md-read-view"
                   role="region"
@@ -3021,7 +3099,7 @@
                 </div>
               {/if}
             </div>
-            {#if !isFullscreen}
+            {#if !isFullscreen && !isNoteEmptyRead}
             <div
               class="notes-resize-handle"
               class:active={resizingNotes}
@@ -3038,13 +3116,17 @@
         </div>
 
       {:else if secId === "subtasks"}
+        {@const visibleSubtasks = showCompletedInCard ? det.subtasks : det.subtasks.filter((s) => s.status !== "completed" && s.status !== "cancelled")}
         <div class="subtasks-box">
           <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
             <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
             <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
           </button>
           {#if !subtasksCollapsed}
-            {#each det.subtasks as sub (sub.uid)}
+            <form class="chk-add" onsubmit={addSubtask}>
+              <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
+            </form>
+            {#each visibleSubtasks as sub (sub.uid)}
               {@const subDue = overdueBadge(sub.due_at, Boolean(sub.all_day), sub.status)}
               {@const subPrio = prioMeta(sub.priority)}
               <div
@@ -3060,13 +3142,7 @@
                   class:checked={sub.status === "completed"}
                   style="border-color: {sub.status === 'completed' ? 'var(--chk-done-border)' : subPrio.color};"
                   onclick={async () => {
-                    const prevDone = sub.status === "completed";
-                    const res = await api.toggleComplete(sub.uid);
-                    if (!prevDone && res?.status === "completed") {
-                      store.playDoneSound();
-                      triggerHaptic("complete");
-                    }
-                    await store.refreshAfterMutation(det.uid);
+                    await store.toggleComplete(sub.uid);
                   }}
                 >
                   {#if sub.status === "completed"}
@@ -3130,9 +3206,6 @@
                 {/if}
               </div>
             {/each}
-            <form class="chk-add" onsubmit={addSubtask}>
-              <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
-            </form>
           {/if}
         </div>
 
@@ -3143,6 +3216,9 @@
             <span>{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</span>
           </button>
           {#if !checklistCollapsed}
+          <form class="chk-add" onsubmit={addCheck}>
+            <input type="text" bind:value={newCheckTitle} placeholder={t("addChecklistItem")} />
+          </form>
           {#each det.checklist as chk, cIdx (chk.id)}
             <div
               class="chk-row"
@@ -3321,9 +3397,6 @@
               </div>
             {/if}
           {/each}
-          <form class="chk-add" onsubmit={addCheck}>
-            <input type="text" bind:value={newCheckTitle} placeholder={t("addChecklistItem")} />
-          </form>
           {#if checklistPromptUid === det.uid && det.status === "open" && det.checklist.length > 0 && det.checklist.every((c) => c.completed)}
             <div class="chk-complete-banner">
               <span>{isEn() ? `All items completed (${det.checklist.length}/${det.checklist.length}). Complete this task?` : `Все пункты выполнены (${det.checklist.length}/${det.checklist.length}). Завершить задачу?`}</span>
@@ -3486,6 +3559,20 @@
           <Icon name="folder" size={13} /> {det.list_name ?? det.list_uid}
         </button>
         <div class="footer-btns">
+          {#if platform.caps.multi_window}
+            <button
+              type="button"
+              class="ft-btn"
+              class:active={Boolean(store.appPrefs.popout_hide_top_bar)}
+              onclick={() => void store.saveAppPrefs({ popout_hide_top_bar: !store.appPrefs.popout_hide_top_bar })}
+              title={store.appPrefs.popout_hide_top_bar
+                ? (isEn() ? "Show popout top dock bar (all windows)" : "Показать верхний док во всех окнах")
+                : (isEn() ? "Hide popout top dock bar (all windows)" : "Скрыть верхний док во всех окнах")}
+              aria-label={isEn() ? "Toggle popout top dock bar (all windows)" : "Скрыть/показать верхний док во всех окнах"}
+            >
+              <Icon name="panel-top" size={13} />
+            </button>
+          {/if}
           <button
             type="button"
             class="ft-btn"
@@ -3966,7 +4053,6 @@
   .hdr-pomo.is-running {
     border-color: var(--accent);
     box-shadow: none;
-    animation: hdrPomoPulse 2s ease-in-out infinite;
   }
   .hdr-pomo.is-break {
     border-color: var(--pomo-break-border);
@@ -3991,10 +4077,6 @@
     border-radius: 50%;
     background: var(--accent);
     box-shadow: none;
-  }
-  @keyframes hdrPomoPulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.72; }
   }
   .actions-scroll {
     max-height: 70vh;
@@ -4548,24 +4630,162 @@
     overflow: hidden;
   }
   .notes-body.is-auto {
-    min-height: 64px;
+    min-height: 44px;
     max-height: min(42vh, 380px);
     overflow-y: auto;
+  }
+  .notes-body.is-empty-note {
+    min-height: 0;
+    height: auto;
+    overflow: hidden;
+  }
+  .notes-body.is-empty-note .md-read-view {
+    padding: 9px 12px;
+    max-height: none;
+  }
+  .notes-body.is-empty-note :global(.md-empty) {
+    margin: 0;
+    line-height: 1.35;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+  }
+  /* BL-177: True full-window distraction-free Note Reader/Editor */
+  .notes-section.is-fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    background: var(--bg-canvas);
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+  }
+  .notes-section.is-fullscreen .notes-head {
+    height: 44px;
+    flex-shrink: 0;
+    padding: 0 14px;
+    background: var(--bg-void);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .notes-section.is-fullscreen .notes-head.with-wc {
+    padding-right: 124px;
+  }
+  .fs-note-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    min-width: 0;
+    flex: 1;
   }
   .notes-body.is-expanded-note {
     flex: 1;
     min-height: 0;
-    height: calc(100vh - 220px);
+    height: auto;
     max-height: none;
+    border: none;
+    border-radius: 0;
+    background: var(--bg-canvas);
     overflow-y: auto;
-    padding: 4px 0;
+    padding: 0;
   }
-  .notes-body.is-expanded-note .md-read-view,
-  .notes-body.is-expanded-note :global(.cm-scroller) {
-    max-width: 72ch;
+  .notes-body.is-expanded-note .md-read-view {
+    max-width: 82ch;
+    max-height: none;
     margin: 0 auto;
+    padding: 24px 24px 64px;
     font-size: 15px;
     line-height: 1.65;
+  }
+  .notes-body.is-expanded-note :global(.cm-scroller) {
+    max-width: 82ch;
+    margin: 0 auto;
+    padding: 18px 20px 64px;
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  /* BL-176: Collapsible & wrappable fenced code/text cards */
+  .md-read-view :global(.md-code-card) {
+    margin: 8px 0;
+    border-radius: 9px;
+    border: 1px solid var(--border-default);
+    background: color-mix(in srgb, var(--bg-elevated) 82%, var(--bg-void));
+    overflow: hidden;
+  }
+  .md-read-view :global(.md-code-hdr) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 30px;
+    padding: 0 8px 0 10px;
+    background: color-mix(in srgb, var(--bg-interactive) 70%, var(--bg-void));
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    user-select: none;
+  }
+  .md-read-view :global(.md-code-card.is-collapsed .md-code-hdr) {
+    border-bottom-color: transparent;
+  }
+  .md-read-view :global(.md-code-lang-pill) {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+  .md-read-view :global(.md-code-actions) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .md-read-view :global(.md-code-btn) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .md-read-view :global(.md-code-btn:hover) {
+    color: var(--ink-primary);
+    background: var(--bg-interactive);
+    border-color: var(--border-subtle);
+  }
+  .md-read-view :global(.md-code-card.is-collapsed .md-code-chev) {
+    transform: rotate(-90deg);
+  }
+  .md-read-view :global(.md-code-card.is-collapsed .md-code-body) {
+    display: none;
+  }
+  .md-read-view :global(pre.md-code-body) {
+    margin: 0;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-x: auto;
+  }
+  .md-read-view :global(.md-code-card.is-wrap pre.md-code-body),
+  .md-read-view :global(.md-code-card.is-wrap pre.md-code-body code) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: hidden;
   }
   .notes-head-acts {
     display: inline-flex;

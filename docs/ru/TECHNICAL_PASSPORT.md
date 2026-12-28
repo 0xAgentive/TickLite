@@ -2,8 +2,8 @@
 
 # TickLite — Полный технический паспорт системы
 
-> **Статус документа:** актуально по состоянию кода на релиз `v0.7.1` (2026-12-26).  
-> **Версия workspace / Tauri:** `0.7.1` (`app.ticklite.client`).  
+> **Статус документа:** актуально по состоянию кода на релиз `v0.8.0` (2026-12-28).  
+> **Версия workspace / Tauri:** `0.8.0` (`app.ticklite.client`).  
 > **См. также:** [QUICKSTART.md](QUICKSTART.md), [AGENT_DEPLOY_PROMPT.md](AGENT_DEPLOY_PROMPT.md), [MIGRATION_TICKTICK.md](MIGRATION_TICKTICK.md).
 
 ---
@@ -213,7 +213,7 @@ flowchart LR
 
 ---
 
-## 6. Реестр Tauri IPC команд (171 команда)
+## 6. Реестр Tauri IPC команд (172 команды)
 
 Все команды зарегистрированы в `generate_handler![]` в `src-tauri/src/lib.rs`:
 
@@ -230,7 +230,7 @@ flowchart LR
 - **Интеграции и миграция (12):** `list_integrations`, `save_integration_connection`, `delete_integration_connection`, `list_external_calendar_events`, `start_integration_oauth`, `sync_integration_now`, `import_portable_vault`, `export_portable_ndjson`, `export_markdown_vault`, `detect_ticktick_desktop_db`, `import_ticktick_desktop_db`, `import_ticktick_csv`.
 - **Синхронизация и аккаунты (10):** `push_full_snapshot`, `pull_full_snapshot`, `get_sync_config`, `get_sync_pairing_uri`, `save_sync_config`, `login_sync_account`, `get_sync_account_me`, `logout_sync_account`, `drain_native_pending_actions`, `trigger_sync_now`.
 - **Telegram (4):** `get_telegram_prefs`, `save_telegram_prefs`, `test_telegram_notification`, `detect_local_telegram_config`.
-- **Окна, Window Groups и Mini-Dock (24):** `open_popout_window`, `update_popout_target`, `window_control_action`, `is_window_maximized`, `get_platform_capabilities`, `toggle_window_pin`, `toggle_window_pin_smart`, `pin_window_group`, `show_and_recenter_window_dock`, `list_desktop_windows`, `list_window_groups`, `get_window_groups_status`, `save_window_group`, `delete_window_group`, `capture_window_group`, `toggle_window_group`, `update_window_group_layout`, `pick_window_for_group`, `open_window_group_editor`, `resize_window_dock`, `save_window_dock_pos`, `set_window_dock_visible`, `toggle_window_in_group`, `quick_create_group_for_window`.
+- **Окна, Window Groups и Mini-Dock (25):** `open_popout_window`, `update_popout_target`, `window_control_action`, `is_window_maximized`, `get_platform_capabilities`, `toggle_window_pin`, `toggle_window_pin_smart`, `pin_window_group`, `show_and_recenter_window_dock`, `list_desktop_windows`, `list_window_groups`, `get_window_groups_status`, `save_window_group`, `reorder_window_groups`, `delete_window_group`, `capture_window_group`, `toggle_window_group`, `update_window_group_layout`, `pick_window_for_group`, `open_window_group_editor`, `resize_window_dock`, `save_window_dock_pos`, `set_window_dock_visible`, `toggle_window_in_group`, `quick_create_group_for_window`.
 - **MCP и AI-агент (12):** `get_mcp_status`, `set_entity_ai_protected`, `ai_remote_worker_status`, `ai_list_models`, `ai_register_mcp`, `ai_register_claude_mcp`, `ai_propose_changes` *(поддерживает `run_id`)*, `ai_apply_proposal`, `ai_rollback_run`, `ai_list_runs`, `ai_cancel_run`, `ai_launch_tui`.
 
 ---

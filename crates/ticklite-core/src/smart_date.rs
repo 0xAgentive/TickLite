@@ -35,6 +35,10 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
     let mut date: Option<NaiveDate> = None;
     let mut time: Option<NaiveTime> = None;
     let mut repeat_rrule: Option<String> = None;
+    let mut pending_freq: Option<&'static str> = None;
+    let mut pending_interval: u32 = 1;
+    let mut pending_byday: Vec<(&'static str, Weekday)> = Vec::new();
+    let mut pending_bymonthday: Option<i32> = None;
     let mut rel_offset_mins: Option<i64> = None;
     let mut matched_parts: Vec<String> = Vec::new();
 
@@ -83,55 +87,315 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
             continue;
         }
 
-        // Repeat phrases
+        // Repeat phrases: "ежедневно" / "daily"
         if matches!(lower.as_str(), "ежедневно" | "daily") {
-            repeat_rrule = Some("RRULE:FREQ=DAILY;INTERVAL=1".to_string());
-            if date.is_none() {
-                date = Some(today);
-            }
+            pending_freq = Some("DAILY");
+            pending_interval = 1;
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
         }
+        // "еженедельно" / "weekly"
         if matches!(lower.as_str(), "еженедельно" | "weekly") {
-            repeat_rrule = Some("RRULE:FREQ=WEEKLY;INTERVAL=1".to_string());
-            if date.is_none() {
-                date = Some(today);
-            }
+            pending_freq = Some("WEEKLY");
+            pending_interval = 1;
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
         }
+        // "ежемесячно" / "monthly"
         if matches!(lower.as_str(), "ежемесячно" | "monthly") {
-            repeat_rrule = Some("RRULE:FREQ=MONTHLY;INTERVAL=1".to_string());
-            if date.is_none() {
-                date = Some(today);
+            pending_freq = Some("MONTHLY");
+            pending_interval = 1;
+            matched_parts.push(tok.to_string());
+            i += 1;
+            if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i..], false) {
+                pending_bymonthday = Some(day_val);
+                matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                i += consumed;
             }
+            continue;
+        }
+        // "ежегодно" / "yearly" / "annually"
+        if matches!(lower.as_str(), "ежегодно" | "yearly" | "annually") {
+            pending_freq = Some("YEARLY");
+            pending_interval = 1;
+            matched_parts.push(tok.to_string());
+            i += 1;
+            continue;
+        }
+        // "weekdays" / "weekends"
+        if matches!(lower.as_str(), "weekdays") {
+            pending_freq = Some("WEEKLY");
+            pending_interval = 1;
+            pending_byday = vec![
+                ("MO", Weekday::Mon),
+                ("TU", Weekday::Tue),
+                ("WE", Weekday::Wed),
+                ("TH", Weekday::Thu),
+                ("FR", Weekday::Fri),
+            ];
+            matched_parts.push(tok.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(lower.as_str(), "weekends") {
+            pending_freq = Some("WEEKLY");
+            pending_interval = 1;
+            pending_byday = vec![("SA", Weekday::Sat), ("SU", Weekday::Sun)];
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
         }
 
-        // "каждый день" / "every day" / "каждую пятницу"
-        if matches!(lower.as_str(), "каждый" | "каждую" | "каждое" | "every") && i + 1 < raw_tokens.len() {
+        // "по будням" / "по выходным" / "по пн и ср" / "по пн, ср, пт"
+        if lower == "по" && i + 1 < raw_tokens.len() {
             let next_l = strip_punct(raw_tokens[i + 1]).to_lowercase();
-            if matches!(next_l.as_str(), "день" | "day") {
-                repeat_rrule = Some("RRULE:FREQ=DAILY;INTERVAL=1".to_string());
-                if date.is_none() {
-                    date = Some(today);
+            if matches!(next_l.as_str(), "будням" | "будним") {
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = vec![
+                    ("MO", Weekday::Mon),
+                    ("TU", Weekday::Tue),
+                    ("WE", Weekday::Wed),
+                    ("TH", Weekday::Thu),
+                    ("FR", Weekday::Fri),
+                ];
+                let mut consumed = 2;
+                if i + 2 < raw_tokens.len() && strip_punct(raw_tokens[i + 2]).to_lowercase() == "дням" {
+                    consumed = 3;
                 }
+                matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                i += consumed;
+                continue;
+            }
+            if matches!(next_l.as_str(), "выходным") {
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = vec![("SA", Weekday::Sat), ("SU", Weekday::Sun)];
                 matched_parts.push(format!("{tok} {}", raw_tokens[i + 1]));
                 i += 2;
                 continue;
             }
-            if let Some((code, wd)) = parse_ru_en_weekday(&next_l) {
-                repeat_rrule = Some(format!("RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY={code}"));
-                if date.is_none() {
-                    date = Some(next_weekday(today, wd, true));
+            if let Some(first_wd) = parse_ru_en_weekday(&next_l) {
+                let mut wds = vec![first_wd];
+                let mut j = i + 2;
+                while j < raw_tokens.len() {
+                    let t = strip_punct(raw_tokens[j]).to_lowercase();
+                    if matches!(t.as_str(), "и" | "and") && j + 1 < raw_tokens.len() {
+                        let nw = strip_punct(raw_tokens[j + 1]).to_lowercase();
+                        if let Some(wd) = parse_ru_en_weekday(&nw) {
+                            if !wds.iter().any(|x| x.0 == wd.0) {
+                                wds.push(wd);
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(wd) = parse_ru_en_weekday(&t) {
+                        if !wds.iter().any(|x| x.0 == wd.0) {
+                            wds.push(wd);
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    break;
                 }
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = wds;
+                matched_parts.push(raw_tokens[i..j].join(" "));
+                i = j;
+                continue;
+            }
+        }
+
+        // "раз в N дня/недели/месяца/года"
+        if lower == "раз" && i + 2 < raw_tokens.len() && strip_punct(raw_tokens[i + 1]).to_lowercase() == "в" {
+            let mut n_val = 1u32;
+            let mut unit_idx = i + 2;
+            if let Ok(parsed_n) = strip_punct(raw_tokens[i + 2]).parse::<u32>() {
+                if parsed_n >= 1 && i + 3 < raw_tokens.len() {
+                    n_val = parsed_n.min(99);
+                    unit_idx = i + 3;
+                }
+            }
+            let unit = strip_punct(raw_tokens[unit_idx]).to_lowercase();
+            if let Some(freq) = parse_repeat_unit(&unit) {
+                pending_freq = Some(freq);
+                pending_interval = n_val;
+                matched_parts.push(raw_tokens[i..=unit_idx].join(" "));
+                i = unit_idx + 1;
+                if freq == "MONTHLY" {
+                    if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i..], false) {
+                        pending_bymonthday = Some(day_val);
+                        matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                        i += consumed;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // "каждый/каждую/каждое/каждого/каждые/every ..."
+        if matches!(lower.as_str(), "каждый" | "каждую" | "каждое" | "каждого" | "каждые" | "every") && i + 1 < raw_tokens.len() {
+            let next_l = strip_punct(raw_tokens[i + 1]).to_lowercase();
+
+            // "every weekday" / "every weekend"
+            if matches!(next_l.as_str(), "weekday" | "weekdays") {
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = vec![
+                    ("MO", Weekday::Mon),
+                    ("TU", Weekday::Tue),
+                    ("WE", Weekday::Wed),
+                    ("TH", Weekday::Thu),
+                    ("FR", Weekday::Fri),
+                ];
                 matched_parts.push(format!("{tok} {}", raw_tokens[i + 1]));
                 i += 2;
                 continue;
+            }
+            if matches!(next_l.as_str(), "weekend" | "weekends") {
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = vec![("SA", Weekday::Sat), ("SU", Weekday::Sun)];
+                matched_parts.push(format!("{tok} {}", raw_tokens[i + 1]));
+                i += 2;
+                continue;
+            }
+
+            // "каждые N дней/недель/месяцев/лет" / "every N days/weeks/months/years"
+            if i + 2 < raw_tokens.len() {
+                if let Ok(n) = next_l.parse::<u32>() {
+                    let unit = strip_punct(raw_tokens[i + 2]).to_lowercase();
+                    if n >= 1 {
+                        if let Some(freq) = parse_repeat_unit(&unit) {
+                            pending_freq = Some(freq);
+                            pending_interval = n.min(99);
+                            matched_parts.push(raw_tokens[i..i + 3].join(" "));
+                            i += 3;
+                            if freq == "MONTHLY" {
+                                if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i..], false) {
+                                    pending_bymonthday = Some(day_val);
+                                    matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                                    i += consumed;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // "каждый день/неделю/месяц/год" / "every day/week/month/year"
+            if let Some(freq) = parse_repeat_unit(&next_l) {
+                pending_freq = Some(freq);
+                pending_interval = 1;
+                matched_parts.push(format!("{tok} {}", raw_tokens[i + 1]));
+                i += 2;
+                if freq == "MONTHLY" {
+                    if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i..], false) {
+                        pending_bymonthday = Some(day_val);
+                        matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                        i += consumed;
+                    }
+                }
+                continue;
+            }
+
+            // "каждую пятницу" / "every mon and wed"
+            if let Some(first_wd) = parse_ru_en_weekday(&next_l) {
+                let mut wds = vec![first_wd];
+                let mut j = i + 2;
+                while j < raw_tokens.len() {
+                    let t = strip_punct(raw_tokens[j]).to_lowercase();
+                    if matches!(t.as_str(), "и" | "and") && j + 1 < raw_tokens.len() {
+                        let nw = strip_punct(raw_tokens[j + 1]).to_lowercase();
+                        if let Some(wd) = parse_ru_en_weekday(&nw) {
+                            if !wds.iter().any(|x| x.0 == wd.0) {
+                                wds.push(wd);
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(wd) = parse_ru_en_weekday(&t) {
+                        if !wds.iter().any(|x| x.0 == wd.0) {
+                            wds.push(wd);
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                pending_freq = Some("WEEKLY");
+                pending_interval = 1;
+                pending_byday = wds;
+                matched_parts.push(raw_tokens[i..j].join(" "));
+                i = j;
+                continue;
+            }
+
+            // "каждое 29 число" / "каждого 29-го числа" / "каждого двадцать девятого числа" / "every 29th"
+            if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i + 1..], false) {
+                pending_freq = Some("MONTHLY");
+                pending_interval = 1;
+                pending_bymonthday = Some(day_val);
+                matched_parts.push(raw_tokens[i..i + 1 + consumed].join(" "));
+                i += 1 + consumed;
+                continue;
+            }
+        }
+
+        // If MONTHLY repeat is already pending, allow a following day clause like "ежемесячно ... 29-го числа"
+        if pending_freq == Some("MONTHLY") && pending_bymonthday.is_none() {
+            if let Some((day_val, consumed)) = parse_monthly_day_clause(&raw_tokens[i..], false) {
+                pending_bymonthday = Some(day_val);
+                matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                i += consumed;
+                continue;
+            }
+        }
+
+        // "в последний день месяца" / "last day of [the] month"
+        if lower == "last" && i + 3 < raw_tokens.len() {
+            let n1 = strip_punct(raw_tokens[i + 1]).to_lowercase();
+            let n2 = strip_punct(raw_tokens[i + 2]).to_lowercase();
+            if n1 == "day" && n2 == "of" {
+                let mut m_idx = i + 3;
+                if strip_punct(raw_tokens[m_idx]).to_lowercase() == "the" && m_idx + 1 < raw_tokens.len() {
+                    m_idx += 1;
+                }
+                if strip_punct(raw_tokens[m_idx]).to_lowercase().starts_with("month") {
+                    pending_freq = Some("MONTHLY");
+                    pending_interval = 1;
+                    pending_bymonthday = Some(-1);
+                    let consumed = m_idx + 1 - i;
+                    matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                    i += consumed;
+                    continue;
+                }
+            }
+        }
+        if lower == "в" && i + 2 < raw_tokens.len() {
+            let n1 = strip_punct(raw_tokens[i + 1]).to_lowercase();
+            let n2 = strip_punct(raw_tokens[i + 2]).to_lowercase();
+            if n1 == "последний" && n2 == "день" {
+                let mut consumed = 3;
+                if i + 3 < raw_tokens.len() && strip_punct(raw_tokens[i + 3]).to_lowercase().starts_with("месяц") {
+                    consumed = 4;
+                    pending_freq = Some("MONTHLY");
+                    pending_interval = 1;
+                }
+                if pending_freq == Some("MONTHLY") {
+                    pending_bymonthday = Some(-1);
+                    matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                    i += consumed;
+                    continue;
+                }
             }
         }
 
@@ -203,8 +467,8 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
             }
         }
 
-        // Russian day + month name: "18 декабря" / "18 дек" / "5 января 2027"
-        if let Ok(day_num) = lower.parse::<u32>() {
+        // Russian/EN day + month name: "18 декабря" / "30 января" / "5 января 2027" / "30th January"
+        if let Some(day_num) = parse_day_number_or_ordinal(&lower) {
             if (1..=31).contains(&day_num) && i + 1 < raw_tokens.len() {
                 let mon_str = strip_punct(raw_tokens[i + 1]).to_lowercase();
                 if let Some(month_num) = parse_ru_month(&mon_str) {
@@ -221,19 +485,45 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
                     let resolved = if let Some(y) = explicit_year {
                         NaiveDate::from_ymd_opt(y, month_num, day_num)
                     } else {
-                        NaiveDate::from_ymd_opt(today.year(), month_num, day_num).map(|cand| {
-                            if cand < today {
-                                NaiveDate::from_ymd_opt(today.year() + 1, month_num, day_num).unwrap_or(cand)
-                            } else {
-                                cand
-                            }
-                        })
+                        next_month_day_occurrence(today, month_num, day_num)
                     };
                     if let Some(d) = resolved {
                         date = Some(d);
                         matched_parts.push(raw_tokens[i..i + consumed].join(" "));
                         i += consumed;
                         continue;
+                    }
+                }
+            }
+        }
+
+        // EN month + day: "Jan 30" / "January 30th" / "Jan 30 2027"
+        if let Some(month_num) = parse_ru_month(&lower) {
+            if i + 1 < raw_tokens.len() {
+                let day_tok = strip_punct(raw_tokens[i + 1]).to_lowercase();
+                if let Some(day_num) = parse_day_number_or_ordinal(&day_tok) {
+                    if (1..=31).contains(&day_num) {
+                        let mut consumed = 2;
+                        let mut explicit_year: Option<i32> = None;
+                        if i + 2 < raw_tokens.len() {
+                            if let Ok(y) = strip_punct(raw_tokens[i + 2]).parse::<i32>() {
+                                if (2020..=2100).contains(&y) {
+                                    explicit_year = Some(y);
+                                    consumed = 3;
+                                }
+                            }
+                        }
+                        let resolved = if let Some(y) = explicit_year {
+                            NaiveDate::from_ymd_opt(y, month_num, day_num)
+                        } else {
+                            next_month_day_occurrence(today, month_num, day_num)
+                        };
+                        if let Some(d) = resolved {
+                            date = Some(d);
+                            matched_parts.push(raw_tokens[i..i + consumed].join(" "));
+                            i += consumed;
+                            continue;
+                        }
                     }
                 }
             }
@@ -273,27 +563,18 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
         // Time-of-day hints
         if matches!(lower.as_str(), "утром" | "morning") && time.is_none() {
             time = NaiveTime::from_hms_opt(9, 0, 0);
-            if date.is_none() {
-                date = Some(today);
-            }
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
         }
         if matches!(lower.as_str(), "днём" | "днем" | "noon") && time.is_none() {
             time = NaiveTime::from_hms_opt(13, 0, 0);
-            if date.is_none() {
-                date = Some(today);
-            }
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
         }
         if matches!(lower.as_str(), "вечером" | "tonight" | "evening") && time.is_none() {
             time = NaiveTime::from_hms_opt(19, 0, 0);
-            if date.is_none() {
-                date = Some(today);
-            }
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
@@ -321,9 +602,6 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
             }
             if let Some(t) = parse_hhmm(&next_l) {
                 time = Some(t);
-                if date.is_none() {
-                    date = Some(today);
-                }
                 matched_parts.push(format!("{tok} {}", raw_tokens[i + 1]));
                 i += 2;
                 continue;
@@ -348,9 +626,6 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
                     }
                     if let Some(t) = NaiveTime::from_hms_opt(final_h, 0, 0) {
                         time = Some(t);
-                        if date.is_none() {
-                            date = Some(today);
-                        }
                         matched_parts.push(raw_tokens[i..i + consumed].join(" "));
                         i += consumed;
                         continue;
@@ -370,9 +645,6 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
         // Standalone HH:MM or 9am/14:00
         if let Some(t) = parse_hhmm(&lower) {
             time = Some(t);
-            if date.is_none() {
-                date = Some(today);
-            }
             matched_parts.push(tok.to_string());
             i += 1;
             continue;
@@ -380,6 +652,33 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
 
         keep_tokens.push(tok.to_string());
         i += 1;
+    }
+
+    // Build final RRULE and resolve next matching occurrence date if not explicitly set
+    if let Some(freq) = pending_freq {
+        let mut rrule_parts = vec![format!("FREQ={freq}"), format!("INTERVAL={pending_interval}")];
+        if freq == "WEEKLY" && !pending_byday.is_empty() {
+            rrule_parts.insert(1, "WKST=MO".to_string());
+            let codes: Vec<&str> = pending_byday.iter().map(|(c, _)| *c).collect();
+            rrule_parts.push(format!("BYDAY={}", codes.join(",")));
+            if date.is_none() {
+                date = pending_byday
+                    .iter()
+                    .map(|(_, wd)| next_weekday(today, *wd, true))
+                    .min();
+            }
+        } else if freq == "MONTHLY" {
+            if let Some(md) = pending_bymonthday {
+                rrule_parts.push(format!("BYMONTHDAY={md}"));
+                if date.is_none() {
+                    date = Some(next_month_day(today, md));
+                }
+            }
+        }
+        repeat_rrule = Some(format!("RRULE:{}", rrule_parts.join(";")));
+        if date.is_none() {
+            date = Some(today);
+        }
     }
 
     let clean_title = if keep_tokens.is_empty() {
@@ -498,16 +797,223 @@ fn parse_hhmm(s: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(h, m, 0)
 }
 
+fn next_month_day_occurrence(today: NaiveDate, month_num: u32, day_num: u32) -> Option<NaiveDate> {
+    for year_off in 0..=8 {
+        if let Some(cand) = NaiveDate::from_ymd_opt(today.year() + year_off, month_num, day_num) {
+            if cand >= today {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn next_month_day(from: NaiveDate, month_day: i32) -> NaiveDate {
+    if month_day == -1 {
+        // Last day of current month (always >= from)
+        let next_m = from.year() * 12 + (from.month0() as i32) + 1;
+        let first_next = NaiveDate::from_ymd_opt(next_m.div_euclid(12), (next_m.rem_euclid(12) + 1) as u32, 1)
+            .unwrap_or(from);
+        return first_next - Duration::days(1);
+    }
+    let d = month_day.clamp(1, 31) as u32;
+    let cand = clamp_ymd(from.year(), from.month(), d);
+    if cand >= from {
+        cand
+    } else {
+        let next_m = from.year() * 12 + (from.month0() as i32) + 1;
+        clamp_ymd(next_m.div_euclid(12), (next_m.rem_euclid(12) + 1) as u32, d)
+    }
+}
+
+fn parse_repeat_unit(s: &str) -> Option<&'static str> {
+    let c = strip_punct(s);
+    match c {
+        "день" | "дня" | "дней" | "дн" | "сутки" | "day" | "days" => Some("DAILY"),
+        "неделя" | "неделю" | "недели" | "недель" | "нед" | "week" | "weeks" => Some("WEEKLY"),
+        "месяц" | "месяца" | "месяцев" | "мес" | "month" | "months" => Some("MONTHLY"),
+        "год" | "года" | "лет" | "year" | "years" => Some("YEARLY"),
+        _ => None,
+    }
+}
+
+fn parse_day_number_or_ordinal(s: &str) -> Option<u32> {
+    let c = strip_punct(s).to_lowercase();
+    if let Ok(n) = c.parse::<u32>() {
+        if (1..=31).contains(&n) {
+            return Some(n);
+        }
+    }
+    for suffix in ["-го", "-ого", "-е", "го", "ого", "st", "nd", "rd", "th"] {
+        if let Some(prefix) = c.strip_suffix(suffix) {
+            if let Ok(n) = prefix.parse::<u32>() {
+                if (1..=31).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ru_ordinal_unit(s: &str) -> Option<u32> {
+    match strip_punct(s) {
+        "первого" | "первое" | "первый" => Some(1),
+        "второго" | "второе" | "второй" => Some(2),
+        "третьего" | "третье" | "третий" => Some(3),
+        "четвертого" | "четвёртого" | "четвертое" | "четвёртое" => Some(4),
+        "пятого" | "пятое" => Some(5),
+        "шестого" | "шестое" => Some(6),
+        "седьмого" | "седьмое" => Some(7),
+        "восьмого" | "восьмое" => Some(8),
+        "девятого" | "девятое" => Some(9),
+        _ => None,
+    }
+}
+
+fn parse_ru_ordinal_word(tokens: &[&str]) -> Option<(u32, usize)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let t0 = strip_punct(tokens[0]).to_lowercase();
+    if matches!(t0.as_str(), "двадцать" | "двадцати") && tokens.len() >= 2 {
+        let t1 = strip_punct(tokens[1]).to_lowercase();
+        if let Some(u) = parse_ru_ordinal_unit(&t1) {
+            return Some((20 + u, 2));
+        }
+    }
+    if matches!(t0.as_str(), "тридцать" | "тридцати") && tokens.len() >= 2 {
+        let t1 = strip_punct(tokens[1]).to_lowercase();
+        if t1 == "первого" || t1 == "первое" || t1 == "первый" {
+            return Some((31, 2));
+        }
+    }
+    let single = match t0.as_str() {
+        "первого" | "первое" => Some(1),
+        "второго" | "второе" => Some(2),
+        "третьего" | "третье" => Some(3),
+        "четвертого" | "четвёртого" | "четвертое" | "четвёртое" => Some(4),
+        "пятого" | "пятое" => Some(5),
+        "шестого" | "шестое" => Some(6),
+        "седьмого" | "седьмое" => Some(7),
+        "восьмого" | "восьмое" => Some(8),
+        "девятого" | "девятое" => Some(9),
+        "десятого" | "десятое" => Some(10),
+        "одиннадцатого" | "одиннадцатое" => Some(11),
+        "двенадцатого" | "двенадцатое" => Some(12),
+        "тринадцатого" | "тринадцатое" => Some(13),
+        "четырнадцатого" | "четырнадцатое" => Some(14),
+        "пятнадцатого" | "пятнадцатое" => Some(15),
+        "шестнадцатого" | "шестнадцатое" => Some(16),
+        "семнадцатого" | "семнадцатое" => Some(17),
+        "восемнадцатого" | "восемнадцатое" => Some(18),
+        "девятнадцатого" | "девятнадцатое" => Some(19),
+        "двадцатого" | "двадцатое" => Some(20),
+        "тридцатого" | "тридцатое" => Some(30),
+        _ => None,
+    };
+    single.map(|v| (v, 1))
+}
+
+/// Parses clauses like "29-го числа", "двадцать девятого числа", "on the 29th", "29th", "29", "последнего числа", "last day of month".
+fn parse_monthly_day_clause(tokens: &[&str], allow_bare_number: bool) -> Option<(i32, usize)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let t0 = strip_punct(tokens[0]).to_lowercase();
+    if t0 == "on" && tokens.len() >= 2 {
+        idx = 1;
+        if strip_punct(tokens[1]).to_lowercase() == "the" && tokens.len() >= 3 {
+            idx = 2;
+        }
+    } else if t0 == "the" && tokens.len() >= 2 {
+        idx = 1;
+    } else if matches!(t0.as_str(), "по" | "каждого" | "каждое" | "в") && tokens.len() >= 2 {
+        idx = 1;
+    }
+
+    let rem = &tokens[idx..];
+    if rem.is_empty() {
+        return None;
+    }
+    let r0 = strip_punct(rem[0]).to_lowercase();
+
+    // "last day [of month]" / "последний день [месяца]" / "последнего числа"
+    if r0 == "last" && rem.len() >= 2 && strip_punct(rem[1]).to_lowercase() == "day" {
+        let mut consumed = idx + 2;
+        if rem.len() >= 4
+            && strip_punct(rem[2]).to_lowercase() == "of"
+            && strip_punct(rem[3]).to_lowercase().starts_with("month")
+        {
+            consumed = idx + 4;
+        }
+        return Some((-1, consumed));
+    }
+    if matches!(r0.as_str(), "последнего" | "последнее" | "последний") && rem.len() >= 2 {
+        let r1 = strip_punct(rem[1]).to_lowercase();
+        if matches!(r1.as_str(), "числа" | "число" | "день" | "дня") {
+            let mut consumed = idx + 2;
+            if rem.len() >= 3 && strip_punct(rem[2]).to_lowercase().starts_with("месяц") {
+                consumed = idx + 3;
+            }
+            return Some((-1, consumed));
+        }
+    }
+
+    // Russian word ordinal ("двадцать девятого числа")
+    if let Some((day_val, used_words)) = parse_ru_ordinal_word(rem) {
+        let mut consumed = idx + used_words;
+        if rem.len() > used_words {
+            let next_w = strip_punct(rem[used_words]).to_lowercase();
+            if matches!(next_w.as_str(), "числа" | "число" | "дня") {
+                consumed += 1;
+            }
+        }
+        return Some((day_val as i32, consumed));
+    }
+
+    // Numeric or ordinal token ("29", "29-го", "29th")
+    let has_ord_suffix = r0.ends_with("-го")
+        || r0.ends_with("-ого")
+        || r0.ends_with("-е")
+        || r0.ends_with("го")
+        || r0.ends_with("ого")
+        || r0.ends_with("st")
+        || r0.ends_with("nd")
+        || r0.ends_with("rd")
+        || r0.ends_with("th");
+    if let Some(day_val) = parse_day_number_or_ordinal(&r0) {
+        let has_chislo = rem.len() >= 2
+            && matches!(
+                strip_punct(rem[1]).to_lowercase().as_str(),
+                "числа" | "число" | "дня"
+            );
+        let has_of_month = rem.len() >= 3
+            && strip_punct(rem[1]).to_lowercase() == "of"
+            && (strip_punct(rem[2]).to_lowercase().starts_with("month")
+                || (rem.len() >= 4
+                    && strip_punct(rem[2]).to_lowercase() == "the"
+                    && strip_punct(rem[3]).to_lowercase().starts_with("month")));
+        if has_ord_suffix || has_chislo || has_of_month || allow_bare_number {
+            let mut consumed = idx + 1;
+            if has_chislo {
+                consumed += 1;
+            } else if has_of_month {
+                consumed += if strip_punct(rem[2]).to_lowercase() == "the" { 3 } else { 2 };
+            }
+            return Some((day_val as i32, consumed));
+        }
+    }
+    None
+}
+
 fn parse_dot_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
     let parts: Vec<&str> = strip_punct(s).split('.').collect();
     if parts.len() == 2 {
         let d: u32 = parts[0].parse().ok()?;
         let m: u32 = parts[1].parse().ok()?;
-        let mut cand = NaiveDate::from_ymd_opt(today.year(), m, d)?;
-        if cand < today {
-            cand = NaiveDate::from_ymd_opt(today.year() + 1, m, d)?;
-        }
-        return Some(cand);
+        return next_month_day_occurrence(today, m, d);
     }
     if parts.len() == 3 && parts[2].len() == 4 {
         let d: u32 = parts[0].parse().ok()?;
@@ -566,5 +1072,131 @@ mod tests {
         let p4 = parse_quick_add("Созвон через 2 часа", now, Some("Europe/Moscow"));
         assert_eq!(p4.clean_title, "Созвон");
         assert_eq!(p4.due_at.as_deref(), Some("2026-12-17T11:00:00+00:00"));
+    }
+
+    #[test]
+    fn parses_bl171_ru_en_recurrence_and_year_rollover() {
+        // 2026-12-28 12:00 MSK (09:00 UTC), Monday
+        let now = DateTime::parse_from_rfc3339("2026-12-28T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let p_sber = parse_quick_add(
+            "Погашать карту Сбера ежемесячно двадцать девятого числа.",
+            now,
+            Some("Europe/Moscow"),
+        );
+        assert_eq!(p_sber.clean_title, "Погашать карту Сбера");
+        assert_eq!(
+            p_sber.repeat_rrule.as_deref(),
+            Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29")
+        );
+        assert!(p_sber.all_day);
+        // 2026-12-29 00:00 MSK = 2026-12-28T21:00:00+00:00
+        assert_eq!(p_sber.due_at.as_deref(), Some("2026-12-28T21:00:00+00:00"));
+
+        let p_past_day = parse_quick_add("Оплата аренды ежемесячно 15-го числа", now, Some("Europe/Moscow"));
+        assert_eq!(p_past_day.clean_title, "Оплата аренды");
+        assert_eq!(
+            p_past_day.repeat_rrule.as_deref(),
+            Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15")
+        );
+        // Day 15 < Dec 28 -> rolls to Jan 15, 2027 00:00 MSK = 2027-01-14T21:00:00+00:00
+        assert_eq!(p_past_day.due_at.as_deref(), Some("2027-01-14T21:00:00+00:00"));
+
+        let p_phil = parse_quick_add("Идём в филармонию 30 января в 18:00.", now, Some("Europe/Moscow"));
+        assert_eq!(p_phil.clean_title, "Идём в филармонию");
+        assert!(!p_phil.all_day);
+        // 2027-01-30 18:00 MSK = 2027-01-30T15:00:00+00:00
+        assert_eq!(p_phil.due_at.as_deref(), Some("2027-01-30T15:00:00+00:00"));
+
+        let p_k29 = parse_quick_add("Счета каждое 29 число", now, Some("Europe/Moscow"));
+        assert_eq!(p_k29.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29"));
+        assert_eq!(p_k29.due_at.as_deref(), Some("2026-12-28T21:00:00+00:00"));
+
+        let p_en_m = parse_quick_add("Pay rent monthly on the 29th", now, Some("Europe/Moscow"));
+        assert_eq!(p_en_m.clean_title, "Pay rent");
+        assert_eq!(p_en_m.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=29"));
+        assert_eq!(p_en_m.due_at.as_deref(), Some("2026-12-28T21:00:00+00:00"));
+
+        let p_en_e = parse_quick_add("Statement every 5th", now, Some("Europe/Moscow"));
+        assert_eq!(p_en_e.clean_title, "Statement");
+        assert_eq!(p_en_e.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=5"));
+        assert_eq!(p_en_e.due_at.as_deref(), Some("2027-01-04T21:00:00+00:00"));
+
+        let p_wk = parse_quick_add("Стендап по будням в 10:00", now, Some("Europe/Moscow"));
+        assert_eq!(p_wk.clean_title, "Стендап");
+        assert_eq!(p_wk.repeat_rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR"));
+
+        let p_we = parse_quick_add("Уборка по выходным", now, Some("Europe/Moscow"));
+        assert_eq!(p_we.repeat_rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=SA,SU"));
+        // Dec 28 is Monday -> Sat is Jan 2, 2027
+        assert_eq!(p_we.due_at.as_deref(), Some("2027-01-01T21:00:00+00:00"));
+
+        let p_multi_wd = parse_quick_add("Зал по пн и ср", now, Some("Europe/Moscow"));
+        assert_eq!(p_multi_wd.repeat_rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,WE"));
+        assert_eq!(p_multi_wd.due_at.as_deref(), Some("2026-12-27T21:00:00+00:00"));
+
+        let p_2w = parse_quick_add("Ретро каждые 2 недели", now, Some("Europe/Moscow"));
+        assert_eq!(p_2w.repeat_rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;INTERVAL=2"));
+
+        let p_raz = parse_quick_add("Заменить фильтр раз в 3 дня", now, Some("Europe/Moscow"));
+        assert_eq!(p_raz.repeat_rrule.as_deref(), Some("RRULE:FREQ=DAILY;INTERVAL=3"));
+
+        let p_yearly = parse_quick_add("Продлить домен ежегодно 30 января", now, Some("Europe/Moscow"));
+        assert_eq!(p_yearly.clean_title, "Продлить домен");
+        assert_eq!(p_yearly.repeat_rrule.as_deref(), Some("RRULE:FREQ=YEARLY;INTERVAL=1"));
+        assert_eq!(p_yearly.due_at.as_deref(), Some("2027-01-29T21:00:00+00:00"));
+
+        let p_last = parse_quick_add("Отчёт ежемесячно в последний день месяца", now, Some("Europe/Moscow"));
+        assert_eq!(p_last.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=-1"));
+        // Dec 31, 2026 00:00 MSK = 2026-12-30T21:00:00+00:00
+        assert_eq!(p_last.due_at.as_deref(), Some("2026-12-30T21:00:00+00:00"));
+
+        let p_en_multi = parse_quick_add("Sync every mon and wed at 9am", now, Some("Europe/Moscow"));
+        assert_eq!(p_en_multi.clean_title, "Sync");
+        assert_eq!(p_en_multi.repeat_rrule.as_deref(), Some("RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=1;BYDAY=MO,WE"));
+
+        // Negative false-positive checks
+        let p_fp1 = parse_quick_add("Прочитать 5 глав книги", now, Some("Europe/Moscow"));
+        assert!(p_fp1.due_at.is_none() && p_fp1.repeat_rrule.is_none());
+
+        let p_fp2 = parse_quick_add("Купить 20 яиц", now, Some("Europe/Moscow"));
+        assert!(p_fp2.due_at.is_none() && p_fp2.repeat_rrule.is_none());
+
+        let p_fp3 = parse_quick_add("Откликнуться по 5 первым", now, Some("Europe/Moscow"));
+        assert!(p_fp3.due_at.is_none() && p_fp3.repeat_rrule.is_none());
+
+        // BL-171 reviewer regression checks: no greedy bare-number eating after monthly
+        let p_m_time = parse_quick_add("Созвон ежемесячно в 9 вечера", now, Some("Europe/Moscow"));
+        assert_eq!(p_m_time.clean_title, "Созвон");
+        assert!(!p_m_time.all_day);
+        assert_eq!(p_m_time.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1"));
+
+        let p_m_date = parse_quick_add("Собрание ежемесячно 18 декабря", now, Some("Europe/Moscow"));
+        assert_eq!(p_m_date.clean_title, "Собрание");
+        assert_eq!(p_m_date.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1"));
+
+        let p_m_eggs = parse_quick_add("Ежемесячно покупать 20 яиц", now, Some("Europe/Moscow"));
+        assert_eq!(p_m_eggs.clean_title, "покупать 20 яиц");
+        assert_eq!(p_m_eggs.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1"));
+
+        let p_m_proj = parse_quick_add("Отправлять отчёт ежемесячно по 5 проектам", now, Some("Europe/Moscow"));
+        assert_eq!(p_m_proj.clean_title, "Отправлять отчёт по 5 проектам");
+        assert_eq!(p_m_proj.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1"));
+
+        let p_en_last = parse_quick_add("Report last day of month", now, Some("Europe/Moscow"));
+        assert_eq!(p_en_last.clean_title, "Report");
+        assert_eq!(p_en_last.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=-1"));
+
+        let p_en_ofm = parse_quick_add("Invoice monthly 15 of month", now, Some("Europe/Moscow"));
+        assert_eq!(p_en_ofm.clean_title, "Invoice");
+        assert_eq!(p_en_ofm.repeat_rrule.as_deref(), Some("RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15"));
+
+        // Leap-year rollover: Feb 29 from non-leap 2026 -> 2028-02-29
+        let p_leap = parse_quick_add("Проверка 29 февраля", now, Some("Europe/Moscow"));
+        assert_eq!(p_leap.due_at.as_deref(), Some("2028-02-28T21:00:00+00:00"));
+        let p_leap_dot = parse_quick_add("Проверка 29.02", now, Some("Europe/Moscow"));
+        assert_eq!(p_leap_dot.due_at.as_deref(), Some("2028-02-28T21:00:00+00:00"));
     }
 }

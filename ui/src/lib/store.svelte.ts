@@ -1162,6 +1162,9 @@ export class AppStore {
       this.setViewCache(key, { ...cached, prefs: next });
     }
     await api.setViewPrefs(key, next);
+    if ("show_completed" in patch && this.appPrefs.show_completed_global !== Boolean(next.show_completed)) {
+      await this.saveAppPrefs({ show_completed_global: Boolean(next.show_completed) });
+    }
     if ("show_completed" in patch || "sort_by" in patch || "sort_dir" in patch) {
       await this.loadView(this.currentView, false, true);
     }

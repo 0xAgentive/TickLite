@@ -1,6 +1,8 @@
 <script lang="ts">
   import {
     APP_ICONS,
+    DEFAULT_POPOUT_TOOLBAR_ACTIONS,
+    DEFAULT_WINDOW_DOCK_ACTIONS,
     type AppPrefsDto,
     type CustomThemeProfileDto,
     type DetailSectionId,
@@ -148,6 +150,44 @@
     if (swapIdx < 0 || swapIdx >= next.length) return;
     [next[idx], next[swapIdx]] = [next[swapIdx], next[idx]];
     void store.saveAppPrefs({ detail_section_order: next });
+  }
+
+  const POPOUT_TOOLBAR_ITEMS: { id: string; ru: string; en: string }[] = [
+    { id: "create_group", ru: "Создать группу (+)", en: "Create group (+)" },
+    { id: "groups_menu", ru: "Меню групп окон", en: "Window groups menu" },
+    { id: "detach_group", ru: "Убрать окно из группы", en: "Remove from group" },
+    { id: "minimize_group", ru: "Свернуть группу", en: "Minimize group" },
+    { id: "close_group", ru: "Закрыть группу", en: "Close group" },
+    { id: "pick_window", ru: "Прикрепить окно кликом", en: "Attach window by click" },
+    { id: "group_editor", ru: "Состав и хоткей", en: "Members & hotkey" },
+    { id: "toggle_dock", ru: "Показать/скрыть Mini-Dock", en: "Toggle Mini-Dock" },
+    { id: "pin", ru: "Закрепить поверх (F12)", en: "Pin on top (F12)" },
+  ];
+
+  const DOCK_TOOLBAR_ITEMS: { id: string; ru: string; en: string }[] = [
+    { id: "create_group", ru: "Создать группу (+)", en: "Create group (+)" },
+    { id: "pin_group", ru: "Закрепить группу поверх", en: "Pin active group" },
+    { id: "pick_window", ru: "Прикрепить окно кликом", en: "Attach window by click" },
+    { id: "group_editor", ru: "Настройка состава группы", en: "Configure group members" },
+    { id: "minimize_all", ru: "Свернуть все группы", en: "Minimize all groups" },
+    { id: "close_except_main", ru: "Закрыть все кроме главного", en: "Close all except main" },
+    { id: "collapse", ru: "Свернуть/развернуть Mini-Dock", en: "Collapse/expand Mini-Dock" },
+  ];
+
+  function toggleToolbarPref(key: "popout_toolbar_actions" | "window_dock_actions", defaults: string[], id: string) {
+    const cur = Array.isArray(store.appPrefs[key]) ? [...store.appPrefs[key]!] : [...defaults];
+    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+    void store.saveAppPrefs({ [key]: next });
+  }
+
+  function moveToolbarPref(key: "popout_toolbar_actions" | "window_dock_actions", defaults: string[], id: string, dir: -1 | 1) {
+    const cur = Array.isArray(store.appPrefs[key]) ? [...store.appPrefs[key]!] : [...defaults];
+    const idx = cur.indexOf(id);
+    if (idx < 0) return;
+    const swap = idx + dir;
+    if (swap < 0 || swap >= cur.length) return;
+    [cur[idx], cur[swap]] = [cur[swap], cur[idx]];
+    void store.saveAppPrefs({ [key]: cur });
   }
 
   function quickActionLabel(id: string, fallback: string): string {
@@ -533,8 +573,84 @@
           <option value="horizontal">{isEn() ? "Horizontal" : "Горизонтально"}</option>
         </select>
       </div>
+      <div class="st-row">
+        <div>
+          <div class="st-row-lbl">{isEn() ? "Hide popout top dock bar (all windows)" : "Скрывать верхний док во всех отдельных окнах"}</div>
+          <div class="st-note">{isEn() ? "Synced globally across all open popout windows." : "Синхронизируется мгновенно между всеми открытыми окнами."}</div>
+        </div>
+        <input
+          type="checkbox"
+          class="p5-switch"
+          checked={Boolean(store.appPrefs.popout_hide_top_bar)}
+          onchange={(e) => store.saveAppPrefs({ popout_hide_top_bar: (e.currentTarget as HTMLInputElement).checked })}
+        />
+      </div>
     {/if}
   </div>
+
+  {#if platform.caps.window_groups}
+    {@const activePop = Array.isArray(store.appPrefs.popout_toolbar_actions) ? store.appPrefs.popout_toolbar_actions : DEFAULT_POPOUT_TOOLBAR_ACTIONS}
+    {@const activeDock = Array.isArray(store.appPrefs.window_dock_actions) ? store.appPrefs.window_dock_actions : DEFAULT_WINDOW_DOCK_ACTIONS}
+    <div class="st-card">
+      <div class="card-title">{isEn() ? "Popout Titlebar Buttons" : "Кнопки верхней панели отдельных окон"}</div>
+      <div class="sec-order-list">
+        {#each [...activePop, ...POPOUT_TOOLBAR_ITEMS.map((x) => x.id).filter((id) => !activePop.includes(id))] as aid (aid)}
+          {@const meta = POPOUT_TOOLBAR_ITEMS.find((x) => x.id === aid)}
+          {#if meta}
+            {@const checked = activePop.includes(aid)}
+            {@const idx = activePop.indexOf(aid)}
+            <div class="sec-order-row">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" {checked} onchange={() => toggleToolbarPref("popout_toolbar_actions", DEFAULT_POPOUT_TOOLBAR_ACTIONS, aid)} />
+                <span class="st-row-lbl">{isEn() ? meta.en : meta.ru}</span>
+              </label>
+              {#if checked}
+                <div class="btn-row">
+                  <button type="button" class="btn sm" disabled={idx <= 0} onclick={() => moveToolbarPref("popout_toolbar_actions", DEFAULT_POPOUT_TOOLBAR_ACTIONS, aid, -1)}>↑</button>
+                  <button type="button" class="btn sm" disabled={idx >= activePop.length - 1} onclick={() => moveToolbarPref("popout_toolbar_actions", DEFAULT_POPOUT_TOOLBAR_ACTIONS, aid, 1)}>↓</button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        {/each}
+      </div>
+      <div class="btn-row end">
+        <button type="button" class="btn sm" onclick={() => store.saveAppPrefs({ popout_toolbar_actions: [...DEFAULT_POPOUT_TOOLBAR_ACTIONS] })}>
+          {isEn() ? "Reset defaults" : "Сбросить по умолчанию"}
+        </button>
+      </div>
+    </div>
+
+    <div class="st-card">
+      <div class="card-title">{isEn() ? "Floating Mini-Dock Shortcuts" : "Ярлыки плавающего Mini-Dock"}</div>
+      <div class="sec-order-list">
+        {#each [...activeDock, ...DOCK_TOOLBAR_ITEMS.map((x) => x.id).filter((id) => !activeDock.includes(id))] as aid (aid)}
+          {@const meta = DOCK_TOOLBAR_ITEMS.find((x) => x.id === aid)}
+          {#if meta}
+            {@const checked = activeDock.includes(aid)}
+            {@const idx = activeDock.indexOf(aid)}
+            <div class="sec-order-row">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" {checked} onchange={() => toggleToolbarPref("window_dock_actions", DEFAULT_WINDOW_DOCK_ACTIONS, aid)} />
+                <span class="st-row-lbl">{isEn() ? meta.en : meta.ru}</span>
+              </label>
+              {#if checked}
+                <div class="btn-row">
+                  <button type="button" class="btn sm" disabled={idx <= 0} onclick={() => moveToolbarPref("window_dock_actions", DEFAULT_WINDOW_DOCK_ACTIONS, aid, -1)}>↑</button>
+                  <button type="button" class="btn sm" disabled={idx >= activeDock.length - 1} onclick={() => moveToolbarPref("window_dock_actions", DEFAULT_WINDOW_DOCK_ACTIONS, aid, 1)}>↓</button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        {/each}
+      </div>
+      <div class="btn-row end">
+        <button type="button" class="btn sm" onclick={() => store.saveAppPrefs({ window_dock_actions: [...DEFAULT_WINDOW_DOCK_ACTIONS] })}>
+          {isEn() ? "Reset defaults" : "Сбросить по умолчанию"}
+        </button>
+      </div>
+    </div>
+  {/if}
 
   <div class="st-card">
     <div class="card-title">{isEn() ? "Task Card Layout" : "Макет карточки задачи"}</div>

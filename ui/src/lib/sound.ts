@@ -43,17 +43,66 @@ export function formatRingtoneLabel(id: string | null | undefined, en: boolean):
 let sharedCtx: AudioContext | null = null;
 let lastPlayedSig = "";
 let lastPlayedAt = 0;
+let scheduledUntil = 0;
+let suspendTimer: ReturnType<typeof setTimeout> | undefined;
+let suspendPromise: Promise<void> | null = null;
+let unloadBound = false;
+
+function scheduleIdleSuspend(durationSec: number) {
+  const ac = sharedCtx;
+  if (!ac) return;
+  const targetEnd = ac.currentTime + Math.max(0.05, durationSec);
+  if (targetEnd > scheduledUntil) {
+    scheduledUntil = targetEnd;
+  }
+  clearTimeout(suspendTimer);
+  const waitMs = Math.max(1500, Math.ceil((scheduledUntil - ac.currentTime) * 1000) + 1500);
+  suspendTimer = setTimeout(() => {
+    const cur = sharedCtx;
+    if (!cur || cur.state !== "running") return;
+    if (cur.currentTime + 0.05 < scheduledUntil) {
+      scheduleIdleSuspend(scheduledUntil - cur.currentTime);
+      return;
+    }
+    suspendPromise = cur
+      .suspend()
+      .catch(() => {})
+      .finally(() => {
+        suspendPromise = null;
+      });
+  }, waitMs);
+}
 
 function ctx(): AudioContext | null {
   if (typeof window === "undefined") return null;
+  if (!unloadBound) {
+    unloadBound = true;
+    window.addEventListener("beforeunload", () => {
+      clearTimeout(suspendTimer);
+      if (sharedCtx) {
+        void sharedCtx.close().catch(() => {});
+        sharedCtx = null;
+      }
+    });
+  }
   if (!sharedCtx) {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (AudioCtx) {
       sharedCtx = new AudioCtx();
+      scheduledUntil = 0;
     }
   }
-  if (sharedCtx?.state === "suspended") {
-    sharedCtx.resume().catch(() => {});
+  clearTimeout(suspendTimer);
+  if (sharedCtx) {
+    if (suspendPromise) {
+      void suspendPromise.then(() => {
+        if (sharedCtx?.state === "suspended") {
+          void sharedCtx.resume().catch(() => {});
+        }
+      });
+    } else if (sharedCtx.state === "suspended") {
+      void sharedCtx.resume().catch(() => {});
+    }
   }
   return sharedCtx;
 }
@@ -73,6 +122,7 @@ function playTone(freq: number, durationSec: number, gainPeak: number, delaySec 
   gain.connect(ac.destination);
   osc.start(t0);
   osc.stop(t0 + durationSec + 0.02);
+  scheduleIdleSuspend(delaySec + durationSec + 0.08);
 }
 
 const customBufCache = new Map<string, AudioBuffer>();
@@ -94,6 +144,11 @@ async function playCustomFile(soundId: string, volumePct: number): Promise<boole
       }
       customBufCache.set(soundId, buf);
     }
+    clearTimeout(suspendTimer);
+    if (suspendPromise) await suspendPromise;
+    if (ac.state !== "running") {
+      await ac.resume().catch(() => {});
+    }
     const src = ac.createBufferSource();
     src.buffer = buf;
     const gain = ac.createGain();
@@ -101,6 +156,7 @@ async function playCustomFile(soundId: string, volumePct: number): Promise<boole
     src.connect(gain);
     gain.connect(ac.destination);
     src.start(0);
+    scheduleIdleSuspend((buf.duration || 2.0) + 0.15);
     return true;
   } catch (err) {
     console.warn("[sound] custom ringtone decode/play failed:", err);
@@ -204,6 +260,7 @@ export function playCompletionSound(kind: string, volumePct: number, enabled = t
       gain.connect(ac.destination);
       osc.start(t0);
       osc.stop(t0 + 0.2);
+      scheduleIdleSuspend(0.28);
       break;
     }
     case "pop":

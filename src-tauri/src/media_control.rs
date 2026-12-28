@@ -118,19 +118,73 @@ mod win_smtc {
         low_title.contains("ticklite —") || low_title.contains("ticklite - задачи")
     }
 
-    fn run_on_mta<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-        let handle = std::thread::spawn(move || {
-            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-            let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let res = f();
-            if com_hr.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            res
+    type MtaJob = Box<
+        dyn FnOnce(&mut Option<GlobalSystemMediaTransportControlsSessionManager>) + Send + 'static,
+    >;
+    static MTA_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<MtaJob>>>> = OnceLock::new();
+
+    fn spawn_mta_worker() -> std::sync::mpsc::Sender<MtaJob> {
+        let (tx, rx) = std::sync::mpsc::channel::<MtaJob>();
+        let _ = std::thread::Builder::new()
+            .name("ticklite-smtc-mta".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+                };
+                let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let mut cached_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> =
+                    None;
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job(&mut cached_mgr);
+                    }));
+                }
+                drop(cached_mgr);
+                if com_hr.is_ok() {
+                    unsafe { CoUninitialize() };
+                }
+            });
+        tx
+    }
+
+    fn run_on_mta<T: Send + 'static>(
+        f: impl FnOnce(&mut Option<GlobalSystemMediaTransportControlsSessionManager>) -> Result<T, String>
+            + Send
+            + 'static,
+    ) -> Result<T, String> {
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+        let job: MtaJob = Box::new(move |mgr_slot| {
+            let _ = resp_tx.send(f(mgr_slot));
         });
-        handle
-            .join()
+        let slot = MTA_TX.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().map_err(|_| "SMTC mutex poisoned".to_string())?;
+        if guard.is_none() {
+            *guard = Some(spawn_mta_worker());
+        }
+        if let Err(send_err) = guard.as_ref().unwrap().send(job) {
+            let tx = spawn_mta_worker();
+            tx.send(send_err.0)
+                .map_err(|_| "WinRT SMTC worker stopped".to_string())?;
+            *guard = Some(tx);
+        }
+        drop(guard);
+        resp_rx
+            .recv()
             .map_err(|_| "WinRT SMTC worker panicked".to_string())?
+    }
+
+    fn get_or_init_mgr(
+        slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    ) -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+        if let Some(ref mgr) = slot {
+            return Ok(mgr.clone());
+        }
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .map_err(|e| format!("SMTC RequestAsync: {e}"))?
+            .get()
+            .map_err(|e| format!("SMTC Manager get: {e}"))?;
+        *slot = Some(mgr.clone());
+        Ok(mgr)
     }
 
     fn read_thumbnail_data_url(
@@ -271,17 +325,25 @@ mod win_smtc {
     }
 
     pub fn get_snapshot() -> Result<SystemMediaSnapshotDto, String> {
-        run_on_mta(|| {
-            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .map_err(|e| format!("SMTC RequestAsync: {e}"))?
-                .get()
-                .map_err(|e| format!("SMTC Manager get: {e}"))?;
+        run_on_mta(|mgr_slot| {
+            let mut mgr = get_or_init_mgr(mgr_slot)?;
+            let list = match mgr.GetSessions() {
+                Ok(l) => l,
+                Err(_) => {
+                    *mgr_slot = None;
+                    mgr = get_or_init_mgr(mgr_slot)?;
+                    mgr.GetSessions().map_err(|e| {
+                        *mgr_slot = None;
+                        format!("SMTC GetSessions: {e}")
+                    })?
+                }
+            };
+            // Normal idle desktop returns Err from GetCurrentSession(); never invalidate cache for it.
             let current_id = mgr
                 .GetCurrentSession()
                 .ok()
                 .and_then(|s| s.SourceAppUserModelId().ok())
                 .map(|s| s.to_string_lossy());
-            let list = mgr.GetSessions().map_err(|e| format!("SMTC GetSessions: {e}"))?;
             let count = list.Size().unwrap_or(0);
             let mut sessions = Vec::new();
             for i in 0..count {
@@ -302,11 +364,8 @@ mod win_smtc {
     }
 
     pub fn control(app_id: Option<String>, action: String, position_secs: Option<i64>) -> Result<(), String> {
-        run_on_mta(move || {
-            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .map_err(|e| format!("SMTC RequestAsync: {e}"))?
-                .get()
-                .map_err(|e| format!("SMTC Manager get: {e}"))?;
+        run_on_mta(move |mgr_slot| {
+            let mgr = get_or_init_mgr(mgr_slot)?;
 
             let target: Option<GlobalSystemMediaTransportControlsSession> = if let Some(ref want) = app_id {
                 let list = mgr.GetSessions().map_err(|e| e.to_string())?;
@@ -364,11 +423,8 @@ mod win_smtc {
     }
 
     pub fn pause_external() -> Result<usize, String> {
-        run_on_mta(|| {
-            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .map_err(|e| e.to_string())?
-                .get()
-                .map_err(|e| e.to_string())?;
+        run_on_mta(|mgr_slot| {
+            let mgr = get_or_init_mgr(mgr_slot)?;
             let list = mgr.GetSessions().map_err(|e| e.to_string())?;
             let mut paused_ids = Vec::new();
             for i in 0..list.Size().unwrap_or(0) {
@@ -424,11 +480,8 @@ mod win_smtc {
         if to_resume.is_empty() {
             return Ok(0);
         }
-        run_on_mta(move || {
-            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .map_err(|e| e.to_string())?
-                .get()
-                .map_err(|e| e.to_string())?;
+        run_on_mta(move |mgr_slot| {
+            let mgr = get_or_init_mgr(mgr_slot)?;
             let list = mgr.GetSessions().map_err(|e| e.to_string())?;
             let mut resumed = 0usize;
             for i in 0..list.Size().unwrap_or(0) {

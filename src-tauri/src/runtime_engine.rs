@@ -1,8 +1,18 @@
 use std::collections::HashMap;
-#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+static FOCUS_TOTALS_DIRTY: AtomicBool = AtomicBool::new(true);
+static REMOTE_AI_PREFS_DIRTY: AtomicBool = AtomicBool::new(true);
+
+pub fn mark_focus_totals_dirty() {
+    FOCUS_TOTALS_DIRTY.store(true, Ordering::SeqCst);
+}
+
+pub fn mark_remote_ai_prefs_dirty() {
+    REMOTE_AI_PREFS_DIRTY.store(true, Ordering::SeqCst);
+}
 
 use chrono::{DateTime, Local};
 use tauri::{AppHandle, Emitter, Manager};
@@ -325,6 +335,7 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
     let app_bg = app;
     tauri::async_runtime::spawn(async move {
         let mut tick_counter: u64 = 0;
+        let mut cached_totals: Option<(chrono::NaiveDate, (i64, i64, i64, i64))> = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
@@ -343,11 +354,22 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             persisted_state =
                                 Some(focus.export_runtime_state(chrono::Utc::now().timestamp()));
                         }
-                        if let Ok(db) = state.db.lock() {
-                            if let Ok((tc, tm, dc, dm)) = db.get_focus_totals() {
-                                today_pomo = dc;
-                                snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
+                        let today_local = Local::now().date_naive();
+                        let need_totals = FOCUS_TOTALS_DIRTY.swap(false, Ordering::SeqCst)
+                            || cached_totals
+                                .as_ref()
+                                .map(|(d, _)| *d != today_local)
+                                .unwrap_or(true);
+                        if need_totals {
+                            if let Ok(db) = state.db.lock() {
+                                if let Ok(totals) = db.get_focus_totals() {
+                                    cached_totals = Some((today_local, totals));
+                                }
                             }
+                        }
+                        if let Some((_, (tc, tm, dc, dm))) = cached_totals {
+                            today_pomo = dc;
+                            snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
                         }
                     }
                 }
@@ -376,8 +398,11 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                         }
                     }
                     // Refresh snapshot after recording session so UI gets updated today_sessions/today_minutes.
+                    mark_focus_totals_dirty();
                     if let (Ok(focus), Ok(db)) = (state.focus.lock(), state.db.lock()) {
                         if let Ok((tc, tm, dc, dm)) = db.get_focus_totals() {
+                            cached_totals = Some((Local::now().date_naive(), (tc, tm, dc, dm)));
+                            FOCUS_TOTALS_DIRTY.store(false, Ordering::SeqCst);
                             today_pomo = dc;
                             snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
                         }
@@ -623,23 +648,32 @@ fn resolve_desktop_device_name() -> String {
 fn spawn_remote_ai_worker(app: AppHandle) {
     let busy = Arc::new(AtomicBool::new(false));
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
+        let mut cached_cfg: Option<(String, String, String, std::path::PathBuf, ticklite_core::AiPrefsDto)> = None;
+        let mut last_cfg_load: Option<Instant> = None;
         let mut cached_provider = String::new();
         let mut cached_models_json = "[]".to_string();
         let mut last_discovery: Option<Instant> = None;
         let mut last_heartbeat: Option<Instant> = None;
         let mut hb_error_logged = false;
+        let mut idle_backoff_secs: u64 = 5;
         let device_name = resolve_desktop_device_name();
 
         loop {
-            interval.tick().await;
+            tokio::time::sleep(std::time::Duration::from_secs(idle_backoff_secs)).await;
 
-            let cfg_opt = {
+            if app.state::<SharedState>().demo_mode.load(Ordering::SeqCst) {
+                idle_backoff_secs = 15;
+                continue;
+            }
+
+            let need_cfg_reload = REMOTE_AI_PREFS_DIRTY.swap(false, Ordering::SeqCst)
+                || cached_cfg.is_none()
+                || last_cfg_load
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                    .unwrap_or(true);
+            if need_cfg_reload {
                 let state = app.state::<SharedState>();
-                if state.demo_mode.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let res = state.db.lock().ok().and_then(|db| {
+                cached_cfg = state.db.lock().ok().and_then(|db| {
                     let endpoint = db.get_setting("sync_endpoint").ok().flatten().unwrap_or_default();
                     let token = db.get_setting("sync_token").ok().flatten().unwrap_or_default();
                     let prefs = db.get_app_prefs().ok()?;
@@ -651,10 +685,11 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                         prefs.ai,
                     ))
                 });
-                res
-            };
+                last_cfg_load = Some(Instant::now());
+            }
 
-            let Some((endpoint, token, device_id, db_path, ai_prefs)) = cfg_opt else {
+            let Some((ref endpoint, ref token, ref device_id, ref db_path, ref ai_prefs)) = cached_cfg else {
+                idle_backoff_secs = 30;
                 continue;
             };
             if endpoint.is_empty()
@@ -662,12 +697,13 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                 || !ai_prefs.remote_relay_enabled
                 || ai_prefs.provider_kind == "desktop_relay"
             {
+                idle_backoff_secs = 30;
                 continue;
             }
 
             let needs_discovery = cached_provider != ai_prefs.provider_kind
                 || last_discovery
-                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(300))
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(1800))
                     .unwrap_or(true);
             if needs_discovery {
                 let api_base = if ai_prefs.api_base_url.trim().is_empty() {
@@ -690,8 +726,9 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                 last_discovery = Some(Instant::now());
             }
 
+            // Server AI_WORKER_ONLINE_TTL_MS = 45s -> heartbeat every 20s + max sleep 15s keeps PC reliably online
             let needs_heartbeat = last_heartbeat
-                .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(20))
                 .unwrap_or(true);
             if needs_heartbeat {
                 let hb = AiWorkerHeartbeatReq {
@@ -701,7 +738,7 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                     model_id: ai_prefs.model_id.clone(),
                     models_json: cached_models_json.clone(),
                 };
-                match post_ai_worker_heartbeat(&endpoint, &token, &hb).await {
+                match post_ai_worker_heartbeat(endpoint, token, &hb).await {
                     Ok(()) => {
                         hb_error_logged = false;
                         last_heartbeat = Some(Instant::now());
@@ -712,17 +749,20 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                             diag::log_err("ai_relay.heartbeat", &e);
                             hb_error_logged = true;
                         }
+                        idle_backoff_secs = 15;
                         continue;
                     }
                 }
             }
 
             if busy.load(Ordering::SeqCst) {
+                idle_backoff_secs = 5;
                 continue;
             }
 
-            match claim_remote_ai_job(&endpoint, &token, &device_id).await {
+            match claim_remote_ai_job(endpoint, token, device_id).await {
                 Ok(Some(job)) => {
+                    idle_backoff_secs = 2;
                     if busy
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
@@ -749,8 +789,15 @@ fn spawn_remote_ai_worker(app: AppHandle) {
                         });
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    idle_backoff_secs = match idle_backoff_secs {
+                        0..=4 => 5,
+                        5..=9 => 10,
+                        _ => 15,
+                    };
+                }
                 Err(e) => {
+                    idle_backoff_secs = 15;
                     if !hb_error_logged {
                         diag::log_err("ai_relay.claim", &e);
                         hb_error_logged = true;

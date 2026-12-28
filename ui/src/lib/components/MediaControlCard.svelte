@@ -39,6 +39,9 @@
   let active: SystemMediaSessionDto | null = $derived(
     activeIndex >= 0 ? sessions[activeIndex] : null,
   );
+  // BL-183: Primitive playing flag prevents reactive polling storm on every fresh snapshot object.
+  let isMediaPlaying = $derived(active?.status === "playing");
+  let mediaErrLogged = false;
 
   let autoPauseNoise = $derived(store.focus?.config?.pause_external_media_on_noise ?? false);
   let autoResumeBreak = $derived(store.focus?.config?.resume_external_media_on_break ?? false);
@@ -54,6 +57,7 @@
     if (!isTauriRuntime()) return;
     try {
       const snap = await api.getSystemMediaSnapshot();
+      mediaErrLogged = false;
       if (snap && Array.isArray(snap.sessions)) {
         snapshot = snap;
         snapshotReceivedAt = Date.now();
@@ -62,8 +66,11 @@
           seekDraft = Math.round(active.position_secs || 0);
         }
       }
-    } catch {
-      // silent polling failure
+    } catch (err) {
+      if (!mediaErrLogged) {
+        mediaErrLogged = true;
+        void api.logClientEvent("warn", "media_snapshot_poll", String(err));
+      }
     }
   }
 
@@ -123,6 +130,12 @@
   });
 
   $effect(() => {
+    if (!isVisible || docHidden) return;
+    void refresh();
+  });
+
+  $effect(() => {
+    const playingNow = isMediaPlaying;
     if (!isVisible || docHidden) {
       if (pollTimer) {
         clearInterval(pollTimer);
@@ -130,11 +143,11 @@
       }
       return;
     }
-    void refresh();
     if (pollTimer) clearInterval(pollTimer);
+    const pollMs = playingNow ? 5000 : 12000;
     pollTimer = setInterval(() => {
       if (!document.hidden) void refresh();
-    }, 3000);
+    }, pollMs);
     return () => {
       if (pollTimer) {
         clearInterval(pollTimer);
@@ -144,8 +157,8 @@
   });
 
   $effect(() => {
-    const isPlaying = active?.status === "playing";
-    if (!isVisible || docHidden || !isPlaying || seeking) {
+    const playingNow = isMediaPlaying;
+    if (!isVisible || docHidden || !playingNow || seeking) {
       stopTickTimer();
       return;
     }
@@ -153,7 +166,7 @@
     stopTickTimer();
     tickTimer = setInterval(() => {
       if (!document.hidden) clockNowMs = Date.now();
-    }, 250);
+    }, 500);
     return () => stopTickTimer();
   });
 

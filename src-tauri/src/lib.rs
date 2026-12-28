@@ -19,7 +19,7 @@ use ticklite_core::{
     smart_date::{parse_quick_add, ParsedQuickAdd},
     stats::{compute_statistics_bundle, render_statistics_markdown},
     sync_client::{
-        cancel_remote_ai_job, create_cloud_share, create_remote_ai_job, delete_blob_remote,
+        cancel_remote_ai_job, create_remote_ai_job, delete_blob_remote,
         download_blob_bytes, fetch_blob_quota, fetch_snapshot_bytes, get_account_me,
         get_ai_worker_status, get_remote_ai_job, list_cloud_shares_remote, login_account,
         logout_account, push_snapshot_bytes, push_stats_report_to_server,
@@ -1123,14 +1123,20 @@ fn add_manual_focus_record(
     mode: String,
 ) -> Result<FocusLogEntryDto, String> {
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
-    db.add_manual_focus_record(item_uid.as_deref(), &started_at, &ended_at, &mode)
-        .map_err(|e| e.to_string())
+    let res = db.add_manual_focus_record(item_uid.as_deref(), &started_at, &ended_at, &mode)
+        .map_err(|e| e.to_string())?;
+    runtime_engine::mark_focus_totals_dirty();
+    Ok(res)
 }
 
 #[tauri::command]
 fn delete_focus_record(state: State<'_, SharedState>, id: String) -> Result<bool, String> {
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
-    db.delete_focus_record(&id).map_err(|e| e.to_string())
+    let ok = db.delete_focus_record(&id).map_err(|e| e.to_string())?;
+    if ok {
+        runtime_engine::mark_focus_totals_dirty();
+    }
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -1835,6 +1841,7 @@ fn focus_action(
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
                     let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    runtime_engine::mark_focus_totals_dirty();
                     auto_saved_info = Some((focus.linked_item_title.clone(), evt.duration_secs));
                 }
                 transitions = tr;
@@ -1860,6 +1867,7 @@ fn focus_action(
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
                     match db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s) {
                         Ok(_) => {
+                            runtime_engine::mark_focus_totals_dirty();
                             auto_saved_info = Some((prev_title, evt.duration_secs));
                         }
                         Err(e) => {
@@ -1875,6 +1883,7 @@ fn focus_action(
                 if let Some(evt) = focus.switch_task_with_segment(item_uid, item_title, 60) {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
                     let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    runtime_engine::mark_focus_totals_dirty();
                     auto_saved_info = Some((prev_title, evt.duration_secs));
                 }
             }
@@ -1892,6 +1901,7 @@ fn focus_action(
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
                     let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    runtime_engine::mark_focus_totals_dirty();
                     auto_saved_info = Some((prev_title, evt.duration_secs));
                 }
                 transitions = tr;
@@ -1899,6 +1909,7 @@ fn focus_action(
             "finish_stopwatch" => {
                 if let Some(evt) = focus.finish_stopwatch() {
                     let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, "stopwatch");
+                    runtime_engine::mark_focus_totals_dirty();
                     transitions = evt.transitions;
                 }
             }
@@ -2048,10 +2059,12 @@ async fn save_app_prefs(app: AppHandle, state: State<'_, SharedState>, prefs: Ap
             diag::log_err("cmd.set_autostart", &e);
         }
         desktop::sync_window_dock_visibility(&app, prefs.show_window_dock, dock_pos);
+        desktop::mark_obsidian_prefs_dirty();
         state.mcp.apply_config(&app, Arc::clone(&state.db), &prefs.mcp);
     }
     #[cfg(not(desktop))]
     let _ = dock_pos;
+    runtime_engine::mark_remote_ai_prefs_dirty();
     emit_items_changed(&app, "prefs");
     Ok(prefs)
 }
@@ -2472,8 +2485,10 @@ fn import_settings_bundle(
     #[cfg(desktop)]
     {
         let _ = desktop::apply_app_icon(&app, &prefs.app_icon);
+        desktop::mark_obsidian_prefs_dirty();
         state.mcp.apply_config(&app, Arc::clone(&state.db), &prefs.mcp);
     }
+    runtime_engine::mark_remote_ai_prefs_dirty();
     emit_items_changed(&app, "prefs");
     let _ = app.emit("window_groups:changed", "import");
     Ok(report)
@@ -3363,6 +3378,7 @@ fn save_sync_config(
         db.set_setting("sync_token", bearer_token.trim())
             .map_err(|e| e.to_string())?;
     }
+    runtime_engine::mark_remote_ai_prefs_dirty();
     db.get_sync_config().map_err(|e| e.to_string())
 }
 
@@ -3405,6 +3421,7 @@ async fn login_sync_account(
     db.set_setting("sync_account_username", &resp.username).map_err(|e| e.to_string())?;
     db.set_setting("sync_account_label", &resp.label).map_err(|e| e.to_string())?;
     db.set_setting("sync_tenant_id", &resp.tenant_id).map_err(|e| e.to_string())?;
+    runtime_engine::mark_remote_ai_prefs_dirty();
     Ok(resp)
 }
 
@@ -3460,6 +3477,7 @@ async fn logout_sync_account(state: State<'_, SharedState>) -> Result<bool, Stri
     ] {
         let _ = db.set_setting(key, "");
     }
+    runtime_engine::mark_remote_ai_prefs_dirty();
     Ok(true)
 }
 
@@ -3643,8 +3661,12 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
             None
         };
         if let Some(snap) = updated_snap {
+            runtime_engine::mark_focus_totals_dirty();
             let _ = app.emit("pomo:tick", &snap);
         }
+        #[cfg(desktop)]
+        desktop::mark_obsidian_prefs_dirty();
+        runtime_engine::mark_remote_ai_prefs_dirty();
         emit_items_changed(&app, "sync_pull");
     }
     Ok(report)
@@ -3708,6 +3730,20 @@ fn save_window_group(
     let _ = all_groups;
     let _ = app.emit("window_groups:changed", &saved.id);
     Ok(saved)
+}
+
+#[tauri::command]
+fn reorder_window_groups(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<WindowGroupDto>, String> {
+    let reordered = {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        diag::log_cmd_result("reorder_window_groups", db.reorder_window_groups(&ordered_ids))?
+    };
+    let _ = app.emit("window_groups:changed", "reorder");
+    Ok(reordered)
 }
 
 #[tauri::command]
@@ -4798,6 +4834,10 @@ fn toggle_demo_mode(
         *focus_guard = FocusStateMachine::new(focus_cfg);
     }
     state.demo_mode.store(enable, Ordering::SeqCst);
+    #[cfg(desktop)]
+    desktop::mark_obsidian_prefs_dirty();
+    runtime_engine::mark_focus_totals_dirty();
+    runtime_engine::mark_remote_ai_prefs_dirty();
     emit_items_changed(&app, "demo_mode");
     let _ = app.emit("demo:changed", enable);
     Ok(DemoModeStatusDto {
@@ -4817,6 +4857,10 @@ fn reset_demo_mode(app: AppHandle, state: State<'_, SharedState>) -> Result<bool
         *db_guard = demo_db;
         let mut focus_guard = state.focus.lock().map_err(|e| e.to_string())?;
         *focus_guard = FocusStateMachine::new(focus_cfg);
+        #[cfg(desktop)]
+        desktop::mark_obsidian_prefs_dirty();
+        runtime_engine::mark_focus_totals_dirty();
+        runtime_engine::mark_remote_ai_prefs_dirty();
         emit_items_changed(&app, "demo_reset");
     }
     Ok(true)
@@ -5080,6 +5124,7 @@ pub fn run() {
             list_window_groups,
             get_window_groups_status,
             save_window_group,
+            reorder_window_groups,
             delete_window_group,
             capture_window_group,
             toggle_window_group,

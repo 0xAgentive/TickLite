@@ -21,9 +21,38 @@ class PinkNoiseEngine {
   private pauseExternalOnPlay = false;
   private lastSig = "";
   private pauseTimer: ReturnType<typeof setTimeout> | undefined;
+  private suspendPromise: Promise<void> | null = null;
+  private playGen = 0;
+  private unloadBound = false;
+
+  private bindUnload() {
+    if (this.unloadBound || typeof window === "undefined") return;
+    this.unloadBound = true;
+    window.addEventListener("beforeunload", () => {
+      this.stopSourceNode();
+      if (this.ctx) {
+        void this.ctx.close().catch(() => {});
+        this.ctx = null;
+        this.gain = null;
+      }
+    });
+  }
+
+  private suspendContext() {
+    const cur = this.ctx;
+    if (cur && cur.state === "running") {
+      this.suspendPromise = cur
+        .suspend()
+        .catch(() => {})
+        .finally(() => {
+          this.suspendPromise = null;
+        });
+    }
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
+    this.bindUnload();
     if (!this.ctx) {
       const Ctor =
         window.AudioContext ??
@@ -124,19 +153,31 @@ class PinkNoiseEngine {
       this.volume = Math.max(0, Math.min(100, Math.round(vol)));
     }
     const shouldPauseExternal = pauseExternal ?? this.pauseExternalOnPlay;
+    const gen = ++this.playGen;
     clearTimeout(this.pauseTimer);
     const ctx = this.ensureContext();
     if (!ctx || !this.gain) return;
     this.error = null;
     try {
+      if (this.suspendPromise) {
+        await this.suspendPromise;
+      }
+      if (gen !== this.playGen) return;
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
+      if (gen !== this.playGen) return;
       const buf = await this.ensureBuffer(ctx);
+      if (gen !== this.playGen) return;
       if (!buf) {
         this.playing = false;
+        this.suspendContext();
         return;
       }
+      if (ctx.state !== "running") {
+        await ctx.resume();
+      }
+      if (gen !== this.playGen) return;
       this.stopSourceNode();
       const src = ctx.createBufferSource();
       src.buffer = buf;
@@ -151,27 +192,35 @@ class PinkNoiseEngine {
         void api.pauseExternalMedia();
       }
     } catch (e) {
-      this.error = e instanceof Error ? e.message : String(e);
-      this.playing = false;
+      if (gen === this.playGen) {
+        this.error = e instanceof Error ? e.message : String(e);
+        this.playing = false;
+        this.suspendContext();
+      }
     }
   }
 
   pause(fade = true) {
+    this.playGen += 1;
     clearTimeout(this.pauseTimer);
     if (!this.source) {
       this.playing = false;
+      this.suspendContext();
       return;
     }
     this.playing = false;
+    const gen = this.playGen;
     if (fade && this.ctx && this.gain) {
       this.applyGain(0.0001, 240);
       this.pauseTimer = setTimeout(() => {
-        if (!this.playing) {
+        if (gen === this.playGen && !this.playing) {
           this.stopSourceNode();
+          this.suspendContext();
         }
       }, 260);
     } else {
       this.stopSourceNode();
+      this.suspendContext();
     }
   }
 

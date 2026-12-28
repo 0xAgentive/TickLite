@@ -10,24 +10,22 @@ export function escapeHtml(raw: string): string {
 }
 
 function formatInlineMarkdown(raw: string): string {
-  const parts: string[] = [];
-  let i = 0;
-  // Preserve inline `code` first so formatting/links inside backticks stay literal
-  const codeRe = /`([^`\n]+)`/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = codeRe.exec(raw)) !== null) {
-    if (m.index > last) {
-      parts.push(applyRichInline(raw.slice(last, m.index)));
-    }
-    parts.push(`<code class="md-inline-code">${escapeHtml(m[1])}</code>`);
-    last = m.index + m[0].length;
-    i = last;
+  // BL-176: Replace inline `code` spans with unique sentinels FIRST so emphasis markers
+  // (e.g. **обе открытые анкеты на `hh.ru`**) span cleanly across inline code tokens.
+  const codeTokens: string[] = [];
+  let markerBase = "\uE000TLCODE";
+  while (raw.includes(markerBase)) {
+    markerBase += "X";
   }
-  if (i < raw.length) {
-    parts.push(applyRichInline(raw.slice(i)));
-  }
-  return parts.join("");
+  const masked = raw.replace(/`([^`\n]+)`/g, (_all, codeText: string) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="md-inline-code">${escapeHtml(codeText)}</code>`);
+    return `${markerBase}${idx}\uE001`;
+  });
+  const rich = applyRichInline(masked);
+  if (codeTokens.length === 0) return rich;
+  const restoreRe = new RegExp(`${markerBase}(\\d+)\uE001`, "g");
+  return rich.replace(restoreRe, (_all, idxStr: string) => codeTokens[Number(idxStr)] ?? "");
 }
 
 function applyRichInline(raw: string): string {
@@ -46,7 +44,7 @@ function applyRichInline(raw: string): string {
       h = h.replace(/==([^=\n]+)==/g, '<mark class="md-mark">$1</mark>');
       h = h.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
       h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-      h = h.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+      h = h.replace(/(^|[\s(])__([^_\n]+)__([\s.,;:!?)]|$)/g, "$1<strong>$2</strong>$3");
       h = h.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
       h = h.replace(/(^|[\s(])_([^_\n]+)_([\s.,;:!?)]|$)/g, "$1<em>$2</em>$3");
       return h;
@@ -92,9 +90,16 @@ export function renderMarkdownReadHtml(src: string | null | undefined): string {
       continue;
     }
 
-    // Fenced code block ```
+    // Fenced code / text block ``` -> structured collapsible card with Copy & line-wrap (BL-176)
     if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim();
+      const langRaw = trimmed.slice(3).trim();
+      const langLow = langRaw.toLowerCase();
+      const displayLang =
+        !langRaw || langLow === "text" || langLow === "txt" || langLow === "plain"
+          ? "Text"
+          : langRaw;
+      const isProseWrap =
+        !langRaw || langLow === "text" || langLow === "txt" || langLow === "plain" || langLow === "md" || langLow === "markdown";
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -102,8 +107,22 @@ export function renderMarkdownReadHtml(src: string | null | undefined): string {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      const langBadge = lang ? `<span class="md-code-lang">${escapeHtml(lang)}</span>` : "";
-      out.push(`<pre class="md-pre">${langBadge}<code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      const safeCode = escapeHtml(codeLines.join("\n"));
+      const copySvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+      const chevSvg = `<svg class="md-code-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
+      const codeIconSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>`;
+      out.push(
+        `<div class="md-code-card${isProseWrap ? " is-wrap" : ""}">` +
+          `<div class="md-code-hdr">` +
+            `<span class="md-code-lang-pill">${codeIconSvg}<span>${escapeHtml(displayLang)}</span></span>` +
+            `<div class="md-code-actions">` +
+              `<button type="button" class="md-code-btn md-code-copy" title="Copy" aria-label="Copy">${copySvg}<span class="md-code-copy-lbl">Copy</span></button>` +
+              `<button type="button" class="md-code-btn md-code-toggle" aria-expanded="true" title="Collapse / Expand" aria-label="Collapse / Expand">${chevSvg}</button>` +
+            `</div>` +
+          `</div>` +
+          `<pre class="md-pre md-code-body"><code>${safeCode}</code></pre>` +
+        `</div>`,
+      );
       continue;
     }
 
