@@ -21,6 +21,7 @@
   import InlineMetaPicker from "./InlineMetaPicker.svelte";
   import RecurrencePicker from "./RecurrencePicker.svelte";
   import DateTimePicker from "./DateTimePicker.svelte";
+  import PdfViewer from "./PdfViewer.svelte";
   import { triggerHaptic } from "../haptics";
   import Icon from "./Icon.svelte";
 
@@ -418,6 +419,19 @@
   let isFocusBreak = $derived(
     store.focus?.phase === "short_break" || store.focus?.phase === "long_break",
   );
+  let activeDetailList = $derived(
+    (store.sidebar?.lists ?? []).find((l) => l.uid === store.selectedDetail?.list_uid) ?? null,
+  );
+  let isNoteMode = $derived(
+    Boolean(store.selectedDetail && (store.selectedDetail.kind === "note" || activeDetailList?.kind === "note")),
+  );
+  let pdfAttachments = $derived(
+    (store.selectedDetail?.attachments ?? []).filter(
+      (a) =>
+        (a.file_type || "").toLowerCase().includes("pdf") ||
+        (a.file_name || "").toLowerCase().endsWith(".pdf"),
+    ),
+  );
   let pomoClockStr = $derived.by(() => {
     const f = store.focus;
     if (!f) return "00:00";
@@ -498,6 +512,12 @@
     if (!det) return;
     if (isPomoLinkedHere && isFocusActive) {
       store.focus = await api.focusAction("toggle_pause");
+      return;
+    }
+    if (isFocusActive && !isPomoLinkedHere) {
+      const onlySwitchingRunningFocus = store.focus?.phase === "focus" && Boolean(store.focus?.running);
+      store.focus = await api.focusAction(onlySwitchingRunningFocus ? "switch_task" : "start_focus", det.uid, det.title);
+      store.showToast(isEn() ? `Switched focus to: ${det.title}` : `Фокус переключён: ${det.title}`);
       return;
     }
     store.focus = await api.focusAction("start_focus", det.uid, det.title);
@@ -2330,6 +2350,35 @@
         onclick={() => {
           headerMoreOpen = false;
           footerMenuOpen = false;
+          store.openPdfExport(det);
+        }}
+      >
+        <Icon name="file-text" size={14} color="var(--accent-text)" />
+        <span>{t("exportPdf")}</span>
+      </button>
+      {#if isNoteMode && det.checklist.length === 0}
+        <button
+          type="button"
+          onclick={async () => {
+            headerMoreOpen = false;
+            footerMenuOpen = false;
+            const updated = await api.addChecklistItem(det.uid, isEn() ? "First step" : "Первый шаг");
+            applyDetailIfActive(det.uid, updated);
+            checklistCollapsed = false;
+            if (jediEnabled) {
+              await startJediReview(5, det.uid, det.title);
+            }
+          }}
+        >
+          <Icon name="check-square" size={14} color="var(--accent-text)" />
+          <span>{t("addChecklistOrReview")}</span>
+        </button>
+      {/if}
+      <button
+        type="button"
+        onclick={() => {
+          headerMoreOpen = false;
+          footerMenuOpen = false;
           void toggleViewMode();
         }}
       >
@@ -2470,7 +2519,7 @@
         </button>
       {/if}
 
-      {#if det.kind !== "note"}
+      {#if !isNoteMode}
         <button
           type="button"
           class="hdr-chk"
@@ -2660,7 +2709,7 @@
               {:else}
                 <Icon name="play" size={12} color="var(--accent-text)" />
               {/if}
-              <span>{isFocusBreak ? `☕ ${pomoClockStr}` : pomoClockStr}</span>
+              <span class="pomo-clock-fixed tabular">{isFocusBreak ? `☕ ${pomoClockStr}` : pomoClockStr}</span>
             </button>
             <button
               type="button"
@@ -3257,7 +3306,7 @@
     {#each sectionOrder as secId (secId)}
       {#if secId === "notes"}
         {@const isNoteEmptyRead = viewMode === "read" && !contentDraft.trim() && !isFullscreen}
-        <div class="notes-section" class:collapsed={notesCollapsed} class:is-fullscreen={isFullscreen}>
+        <div class="notes-section" class:collapsed={notesCollapsed} class:is-fullscreen={isFullscreen} class:note-mode={isNoteMode && !isFullscreen}>
           <div class="notes-head" class:with-wc={isFullscreen && isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region={isFullscreen ? "" : undefined}>
             {#if isFullscreen}
               <div class="fs-note-title truncate" data-tauri-drag-region>{titleDraft || det.title}</div>
@@ -3293,6 +3342,7 @@
             <div
               class="notes-body"
               class:is-auto={notesManualHeight === null && !isFullscreen && !isNoteEmptyRead}
+              class:note-mode-flex={isNoteMode && !isFullscreen && !isNoteEmptyRead}
               class:is-empty-note={isNoteEmptyRead}
               class:is-expanded-note={isFullscreen}
               bind:this={notesBodyEl}
@@ -3343,7 +3393,7 @@
           {/if}
         </div>
 
-      {:else if secId === "subtasks"}
+      {:else if secId === "subtasks" && (!isNoteMode || det.subtasks.length > 0)}
         {@const visibleSubtasks = showCompletedInCard ? det.subtasks : det.subtasks.filter((s) => s.status !== "completed" && s.status !== "cancelled")}
         <div class="subtasks-box">
           <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
@@ -3437,7 +3487,7 @@
           {/if}
         </div>
 
-      {:else if secId === "checklist"}
+      {:else if secId === "checklist" && (!isNoteMode || det.checklist.length > 0)}
         <div class="checklist-box">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleChecklistCollapsed}>
@@ -3692,6 +3742,7 @@
       {/if}
     {/each}
 
+    {#if !isNoteMode || det.attachments.length > 0}
     <div class="att-box">
       <div class="att-head-row">
         <div
@@ -3770,8 +3821,14 @@
             </div>
           {/each}
         </div>
+        {#if pdfAttachments.length > 0}
+          {#each pdfAttachments as pdfAtt (pdfAtt.id)}
+            <PdfViewer itemUid={det.uid} attId={pdfAtt.id} fileName={pdfAtt.file_name ?? "document.pdf"} />
+          {/each}
+        {/if}
       {/if}
     </div>
+    {/if}
 
     {#if store.appPrefs.show_activity_log !== false}
       <div class="activity-box">
@@ -4193,6 +4250,12 @@
   }
   .hdr-pomo-sub:hover {
     background: rgba(var(--accent-rgb), 0.16);
+  }
+  .pomo-clock-fixed {
+    display: inline-block;
+    min-width: 44px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
   }
   .search-return-bar {
     display: flex;
@@ -4871,6 +4934,10 @@
     flex-direction: column;
     gap: 4px;
   }
+  .notes-section.note-mode {
+    flex: 1;
+    min-height: 0;
+  }
   .notes-head {
     display: flex;
     align-items: center;
@@ -4903,6 +4970,23 @@
     min-height: 44px;
     max-height: min(42vh, 380px);
     overflow-y: auto;
+  }
+  .notes-body.is-auto.note-mode-flex {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 200px;
+    max-height: none;
+  }
+  .notes-body.note-mode-flex .editor-box.is-auto {
+    flex: 1;
+    height: 100%;
+    max-height: none;
+  }
+  .notes-body.note-mode-flex .md-read-view {
+    flex: 1;
+    height: 100%;
+    max-height: none;
   }
   .notes-body.is-empty-note {
     min-height: 0;
@@ -6487,6 +6571,9 @@
     background: var(--bg-interactive);
     color: var(--ink-secondary);
     font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    min-width: 58px;
+    text-align: center;
     cursor: pointer;
   }
   .chk-review-pill.active {

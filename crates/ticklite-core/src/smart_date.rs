@@ -683,7 +683,12 @@ pub fn parse_quick_add(input: &str, now_utc: DateTime<Utc>, timezone: Option<&st
     }
 
     let clean_title = if keep_tokens.is_empty() {
-        input.trim().to_string()
+        let only_tags = !tags.is_empty() && matched_parts.is_empty();
+        if only_tags {
+            String::new()
+        } else {
+            input.trim().to_string()
+        }
     } else {
         keep_tokens.join(" ")
     };

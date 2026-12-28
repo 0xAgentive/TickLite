@@ -14,6 +14,7 @@ import {
   type ItemSummaryDto,
   type JediDailyReflectionDto,
   type JediMetricsDto,
+  type NoteFolderDto,
   type QuickAddOptions,
   type SearchResultItem,
   type SidebarCountsDto,
@@ -110,6 +111,9 @@ export class AppStore {
   jediPomoTargetTab = $state<"pomo" | "stopwatch" | "brake" | "subj_min" | null>(null);
   jediStatsOpenPrune = $state(false);
   jediFocusTunnelActive = $state(false);
+  noteFolders = $state.raw<NoteFolderDto[]>([]);
+  pdfExportTarget = $state.raw<ItemDetailDto | null>(null);
+  noteImportModal = $state<{ open: boolean; listUid?: string | null; folderUid?: string | null } | null>(null);
   appPrefs = $state.raw<AppPrefsDto>(defaultAppPrefs());
   viewPrefs = $state.raw<ViewPrefsDto>({
     view_mode: "list",
@@ -806,6 +810,22 @@ export class AppStore {
     } catch (err) {
       console.warn("[jedi] refreshJediState failed:", err);
     }
+  }
+
+  async refreshNoteFolders(listUid?: string | null) {
+    try {
+      this.noteFolders = await api.listNoteFolders(listUid ?? null);
+    } catch (err) {
+      console.warn("[note_folders] refresh failed:", err);
+    }
+  }
+
+  openPdfExport(item: ItemDetailDto) {
+    this.pdfExportTarget = item;
+  }
+
+  openNoteImport(listUid?: string | null, folderUid?: string | null) {
+    this.noteImportModal = { open: true, listUid: listUid ?? null, folderUid: folderUid ?? null };
   }
 
   async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {

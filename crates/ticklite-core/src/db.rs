@@ -33,6 +33,8 @@ pub const LOCAL_ONLY_SETTINGS_KEYS: &[&str] = &[
     "app_lock_hash",
     "synced_blob_shas",
     "synced_stats_report_ids",
+    "focus_runtime_state",
+    "focus_runtime_remote_v1",
 ];
 
 fn is_local_only_setting_key(key: &str) -> bool {
@@ -155,7 +157,8 @@ const ITEM_SUMMARY_SELECT: &str = "
            i.focus_sessions, i.sort_order, i.created_at, i.completed_at,
            COALESCE(i.ai_protected, 0) AS ai_protected,
            i.jedi_box, COALESCE(i.is_green, 0), COALESCE(i.is_project, 0),
-           i.defer_until, i.last_rephrased_at, COALESCE(i.repeat_mode, 'calendar')
+           i.defer_until, i.last_rephrased_at, COALESCE(i.repeat_mode, 'calendar'),
+           i.folder_uid
     FROM items i
 ";
 
@@ -199,6 +202,7 @@ fn map_item_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemSummaryDt
         defer_until: r.get(31).unwrap_or(None),
         last_rephrased_at: r.get(32).unwrap_or(None),
         repeat_mode: r.get::<_, String>(33).unwrap_or_else(|_| "calendar".into()),
+        folder_uid: r.get(34).unwrap_or(None),
     })
 }
 
@@ -1096,6 +1100,9 @@ impl Database {
         if !self.has_column("habits", "input_mode")? {
             self.conn.execute("ALTER TABLE habits ADD COLUMN input_mode TEXT NOT NULL DEFAULT 'boolean'", [])?;
         }
+        if !self.has_column("items", "folder_uid")? {
+            self.conn.execute("ALTER TABLE items ADD COLUMN folder_uid TEXT DEFAULT NULL", [])?;
+        }
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS jedi_daily_reflections (
                 day_key TEXT PRIMARY KEY,
@@ -1107,6 +1114,17 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+             CREATE TABLE IF NOT EXISTS note_folders (
+                uid TEXT PRIMARY KEY,
+                list_uid TEXT NOT NULL,
+                parent_uid TEXT DEFAULT NULL,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+             CREATE INDEX IF NOT EXISTS idx_items_folder_uid ON items(folder_uid);
+             CREATE INDEX IF NOT EXISTS idx_note_folders_list_parent ON note_folders(list_uid, parent_uid, sort_order);
              CREATE INDEX IF NOT EXISTS idx_items_jedi_box ON items(jedi_box);
              CREATE INDEX IF NOT EXISTS idx_items_is_green ON items(is_green);
              CREATE INDEX IF NOT EXISTS idx_items_defer_until ON items(defer_until);
@@ -1721,6 +1739,137 @@ impl Database {
         tx.commit()?;
         self.persist_hlc()?;
         Ok(())
+    }
+
+    pub fn move_tag(
+        &mut self,
+        uid: &str,
+        new_parent_uid: Option<&str>,
+        ordered_sibling_uids: &[String],
+    ) -> Result<bool> {
+        let uid_norm = uid.trim().to_lowercase();
+        anyhow::ensure!(!uid_norm.is_empty(), "Tag UID cannot be empty");
+        let target_parent = new_parent_uid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase());
+        if target_parent.as_deref() == Some(uid_norm.as_str()) {
+            anyhow::bail!("Cannot move a tag inside itself");
+        }
+        let exists: Option<(String, String, Option<String>, bool)> = self
+            .conn
+            .query_row(
+                "SELECT name, label, color, pinned FROM tags WHERE uid = ?1",
+                [&uid_norm],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+            )
+            .optional()?;
+        let Some((name, label, color, pinned)) = exists else {
+            return Ok(false);
+        };
+        if let Some(ref tp) = target_parent {
+            let parent_exists: bool = self
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE uid = ?1)", [tp], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                != 0;
+            anyhow::ensure!(parent_exists, "Target parent tag not found");
+            // Descendant-cycle guard: walk upward from target_parent.
+            let mut cursor: Option<String> = Some(tp.clone());
+            let mut visited: HashSet<String> = HashSet::new();
+            while let Some(cur) = cursor {
+                if cur == uid_norm {
+                    anyhow::bail!("Cannot move a tag into its own descendant");
+                }
+                if !visited.insert(cur.clone()) || visited.len() > 64 {
+                    break;
+                }
+                cursor = self
+                    .conn
+                    .query_row("SELECT parent_uid FROM tags WHERE uid = ?1", [&cur], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        let new_so_opt = ordered_sibling_uids
+            .iter()
+            .position(|s| s.trim().eq_ignore_ascii_case(&uid_norm))
+            .map(|idx| (idx as i64) * 1024);
+        let max_so: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM tags WHERE COALESCE(parent_uid, '') = ?1",
+                [target_parent.as_deref().unwrap_or("")],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let moved_so = new_so_opt.unwrap_or_else(|| max_so.saturating_add(1024));
+        tx.execute(
+            "UPDATE tags SET parent_uid = ?2, sort_order = ?3 WHERE uid = ?1",
+            params![uid_norm, target_parent.as_deref(), moved_so],
+        )?;
+        Self::append_op_tx(
+            &tx,
+            &hlc,
+            "tag",
+            &uid_norm,
+            OpKind::Upsert,
+            &serde_json::json!({
+                "name": name,
+                "label": label,
+                "parent_uid": target_parent,
+                "color": color,
+                "sort_order": moved_so,
+                "pinned": pinned,
+            }),
+        )?;
+        for (idx, sib_raw) in ordered_sibling_uids.iter().enumerate() {
+            let sib = sib_raw.trim().to_lowercase();
+            if sib.is_empty() || sib == uid_norm {
+                continue;
+            }
+            let so = (idx as i64) * 1024;
+            let changed = tx.execute(
+                "UPDATE tags SET sort_order = ?2 WHERE uid = ?1 AND COALESCE(parent_uid, '') = ?3",
+                params![sib, so, target_parent.as_deref().unwrap_or("")],
+            )?;
+            if changed > 0 {
+                if let Ok((sn, sl, sc, sp)) = tx.query_row(
+                    "SELECT name, label, color, pinned FROM tags WHERE uid = ?1",
+                    [&sib],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                        ))
+                    },
+                ) {
+                    Self::append_op_tx(
+                        &tx,
+                        &hlc,
+                        "tag",
+                        &sib,
+                        OpKind::Upsert,
+                        &serde_json::json!({
+                            "name": sn,
+                            "label": sl,
+                            "parent_uid": target_parent,
+                            "color": sc,
+                            "sort_order": so,
+                            "pinned": sp,
+                        }),
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(true)
     }
 
     pub fn list_sections(&self, list_uid: Option<&str>) -> Result<Vec<SectionRecord>> {
@@ -2710,7 +2859,8 @@ impl Database {
                     i.created_at, i.updated_at, i.completed_at,
                     COALESCE(i.ai_protected, 0), i.ai_session_id,
                     i.jedi_box, COALESCE(i.is_green, 0), COALESCE(i.is_project, 0),
-                    i.defer_until, i.last_rephrased_at, COALESCE(i.repeat_mode, 'calendar')
+                    i.defer_until, i.last_rephrased_at, COALESCE(i.repeat_mode, 'calendar'),
+                    i.folder_uid
              FROM items i WHERE i.uid = ?1",
         )?;
 
@@ -2757,6 +2907,7 @@ impl Database {
                     defer_until: r.get(29).unwrap_or(None),
                     last_rephrased_at: r.get(30).unwrap_or(None),
                     repeat_mode: r.get::<_, String>(31).unwrap_or_else(|_| "calendar".into()),
+                    folder_uid: r.get(32).unwrap_or(None),
                 })
             })
             .optional()?;
@@ -3204,12 +3355,13 @@ impl Database {
             Some(&input.title),
         )?;
 
-        let (list_name, section_name, completed_at, deleted_at, progress, focus_sessions, ai_protected, jedi_box, is_green, is_project, defer_until, repeat_mode) = tx
+        let (list_name, section_name, completed_at, deleted_at, progress, focus_sessions, ai_protected, jedi_box, is_green, is_project, defer_until, repeat_mode, folder_uid) = tx
             .query_row(
                 "SELECT COALESCE(i.list_name, (SELECT l.name FROM lists l WHERE l.uid = i.list_uid)),
                         COALESCE(i.section_name, (SELECT s.name FROM sections s WHERE s.uid = i.section_uid)),
                         i.completed_at, i.deleted_at, i.progress, i.focus_sessions, COALESCE(i.ai_protected, 0),
-                        i.jedi_box, COALESCE(i.is_green, 0), COALESCE(i.is_project, 0), i.defer_until, COALESCE(i.repeat_mode, 'calendar')
+                        i.jedi_box, COALESCE(i.is_green, 0), COALESCE(i.is_project, 0), i.defer_until, COALESCE(i.repeat_mode, 'calendar'),
+                        i.folder_uid
                  FROM items i WHERE i.uid = ?1",
                 [&uid],
                 |r| {
@@ -3226,10 +3378,11 @@ impl Database {
                         r.get::<_, i64>(9).unwrap_or(0) != 0,
                         r.get::<_, Option<i64>>(10).unwrap_or(None),
                         r.get::<_, String>(11).unwrap_or_else(|_| "calendar".into()),
+                        r.get::<_, Option<String>>(12).unwrap_or(None),
                     ))
                 },
             )
-            .unwrap_or((None, None, None, None, None, 0, false, None, false, false, None, "calendar".into()));
+            .unwrap_or((None, None, None, None, None, 0, false, None, false, false, None, "calendar".into(), None));
         let reminders_vec: Vec<String> = serde_json::from_str(&rem_json).unwrap_or_default();
         // BL-112: Keep any descendants aligned with effective_list_uid on reparent / list change
         let eff_list_name_opt = tx
@@ -3278,6 +3431,7 @@ impl Database {
             "defer_until": defer_until,
             "last_rephrased_at": next_rephrased_at,
             "repeat_mode": repeat_mode,
+            "folder_uid": folder_uid,
         });
         Self::append_op_tx(&tx, &hlc, "item", &uid, OpKind::Upsert, &op_payload)?;
         tx.commit()?;
@@ -4003,13 +4157,27 @@ impl Database {
         duration_sec: u32,
         mode: &str,
     ) -> Result<()> {
-        let id = Uuid::now_v7().simple().to_string();
+        self.record_focus_session_with_id(None, item_uid, duration_sec, mode)
+    }
+
+    pub fn record_focus_session_with_id(
+        &mut self,
+        session_id: Option<&str>,
+        item_uid: Option<&str>,
+        duration_sec: u32,
+        mode: &str,
+    ) -> Result<()> {
+        let id = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::now_v7().simple().to_string());
         let ended_at = Utc::now();
         let started_at = ended_at - Duration::seconds(duration_sec as i64);
         let hlc = self.next_hlc();
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO focus_sessions_log(id, item_uid, started_at, ended_at, duration_sec, mode, completed)
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO focus_sessions_log(id, item_uid, started_at, ended_at, duration_sec, mode, completed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
             params![
                 id,
@@ -4020,29 +4188,33 @@ impl Database {
                 mode
             ],
         )?;
-        if let Some(uid) = item_uid {
-            tx.execute(
-                "UPDATE items SET focus_sessions = focus_sessions + 1 WHERE uid = ?1",
-                [uid],
+        if inserted > 0 {
+            if let Some(uid) = item_uid {
+                tx.execute(
+                    "UPDATE items SET focus_sessions = focus_sessions + 1 WHERE uid = ?1",
+                    [uid],
+                )?;
+            }
+            Self::append_op_tx(
+                &tx,
+                &hlc,
+                "focus_session",
+                &id,
+                OpKind::Upsert,
+                &serde_json::json!({
+                    "id": id,
+                    "item_uid": item_uid,
+                    "started_at": started_at.to_rfc3339(),
+                    "ended_at": ended_at.to_rfc3339(),
+                    "duration_sec": duration_sec as i64,
+                    "mode": mode,
+                }),
             )?;
         }
-        Self::append_op_tx(
-            &tx,
-            &hlc,
-            "focus_session",
-            &id,
-            OpKind::Upsert,
-            &serde_json::json!({
-                "id": id,
-                "item_uid": item_uid,
-                "started_at": started_at.to_rfc3339(),
-                "ended_at": ended_at.to_rfc3339(),
-                "duration_sec": duration_sec as i64,
-                "mode": mode,
-            }),
-        )?;
         tx.commit()?;
-        self.persist_hlc()?;
+        if inserted > 0 {
+            self.persist_hlc()?;
+        }
         Ok(())
     }
 
@@ -4171,6 +4343,38 @@ impl Database {
     pub fn save_focus_runtime_state(&mut self, state: &crate::PersistedFocusState) -> Result<()> {
         let raw = serde_json::to_string(state)?;
         self.set_setting("focus_runtime_state", &raw)
+    }
+
+    pub fn emit_focus_runtime_sync_op(&mut self, payload: &crate::focus::FocusRuntimeSyncPayload) -> Result<()> {
+        let hlc = self.next_hlc();
+        let hlc_lex = hlc.to_lex_key();
+        let tx = self.conn.transaction()?;
+        Self::append_op_tx(
+            &tx,
+            &hlc,
+            "focus_runtime",
+            "singleton",
+            OpKind::Upsert,
+            &serde_json::to_value(payload)?,
+        )?;
+        tx.execute(
+            "INSERT INTO sync_entity_hlc(entity_type, entity_uid, hlc_lex)
+             VALUES ('focus_runtime', 'singleton', ?1)
+             ON CONFLICT(entity_type, entity_uid) DO UPDATE SET
+                hlc_lex = excluded.hlc_lex
+             WHERE excluded.hlc_lex >= sync_entity_hlc.hlc_lex",
+            [&hlc_lex],
+        )?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(())
+    }
+
+    pub fn get_remote_focus_runtime_sync(&self) -> Result<Option<crate::focus::FocusRuntimeSyncPayload>> {
+        match self.get_setting("focus_runtime_remote_v1")? {
+            Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str(&raw).ok()),
+            _ => Ok(None),
+        }
     }
 
     pub fn save_focus_config(&mut self, cfg: &FocusConfig) -> Result<()> {
@@ -7071,7 +7275,10 @@ impl Database {
         if payload.get("pinned").is_some() {
             groups.push("pinned");
         }
-        if payload.get("list_uid").is_some() || payload.get("section_uid").is_some() {
+        if payload.get("list_uid").is_some()
+            || payload.get("section_uid").is_some()
+            || payload.get("folder_uid").is_some()
+        {
             groups.push("location");
         }
         if payload.get("parent_uid").is_some() {
@@ -7215,6 +7422,8 @@ impl Database {
                     let list_name = op.payload_json.get("list_name").and_then(|v| v.as_str());
                     let section_uid = op.payload_json.get("section_uid").and_then(|v| v.as_str());
                     let section_name = op.payload_json.get("section_name").and_then(|v| v.as_str());
+                    let has_folder_key = op.payload_json.as_object().is_some_and(|m| m.contains_key("folder_uid"));
+                    let folder_uid = op.payload_json.get("folder_uid").and_then(|v| v.as_str());
                     let due_at = op.payload_json.get("due_at").and_then(|v| v.as_str());
                     let due_ms = due_at.and_then(parse_rfc3339_ms);
                     let start_at = op.payload_json.get("start_at").and_then(|v| v.as_str());
@@ -7265,8 +7474,8 @@ impl Database {
                             .map(str::to_string)
                             .or_else(|| content.map(|c| hex::encode(Sha256::digest(c.as_bytes()))));
                         self.conn.execute(
-                            "INSERT INTO items(uid, source, source_id, kind, status, title, desc_text, content, content_sha256, list_uid, list_name, section_uid, section_name, parent_uid, priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone, repeat_rrule, reminders_json, progress, focus_sessions, sort_order, created_at, updated_at, completed_at, deleted_at, ai_protected, jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode)
-                             VALUES (?1, 'ticklite', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)",
+                            "INSERT INTO items(uid, source, source_id, kind, status, title, desc_text, content, content_sha256, list_uid, list_name, section_uid, section_name, parent_uid, priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone, repeat_rrule, reminders_json, progress, focus_sessions, sort_order, created_at, updated_at, completed_at, deleted_at, ai_protected, jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode, folder_uid)
+                             VALUES (?1, 'ticklite', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
                             params![
                                 op.entity_uid, kind, status, title, desc, content, content_sha, list_uid, list_name,
                                 section_uid, section_name, parent_uid,
@@ -7275,7 +7484,7 @@ impl Database {
                                 rem_json, progress, focus_sessions, sort_order, created_at, updated_at,
                                 completed_at, deleted_at, if ai_protected { 1 } else { 0 },
                                 jedi_box, if is_green { 1 } else { 0 }, if is_project { 1 } else { 0 },
-                                defer_until, last_rephrased_at, repeat_mode
+                                defer_until, last_rephrased_at, repeat_mode, folder_uid
                             ],
                         )?;
                         self.conn.execute("DELETE FROM item_tags WHERE item_uid = ?1", [&op.entity_uid])?;
@@ -7378,10 +7587,17 @@ impl Database {
                             any_applied = true;
                         }
                         if can_apply(&self.conn, "location")? {
-                            self.conn.execute(
-                                "UPDATE items SET list_uid = ?2, list_name = COALESCE(?3, (SELECT name FROM lists WHERE uid = ?2), list_name), section_uid = ?4, section_name = COALESCE(?5, section_name) WHERE uid = ?1",
-                                params![op.entity_uid, list_uid, list_name, section_uid, section_name],
-                            )?;
+                            if has_folder_key {
+                                self.conn.execute(
+                                    "UPDATE items SET list_uid = ?2, list_name = COALESCE(?3, (SELECT name FROM lists WHERE uid = ?2), list_name), section_uid = ?4, section_name = COALESCE(?5, section_name), folder_uid = ?6 WHERE uid = ?1",
+                                    params![op.entity_uid, list_uid, list_name, section_uid, section_name, folder_uid],
+                                )?;
+                            } else {
+                                self.conn.execute(
+                                    "UPDATE items SET list_uid = ?2, list_name = COALESCE(?3, (SELECT name FROM lists WHERE uid = ?2), list_name), section_uid = ?4, section_name = COALESCE(?5, section_name) WHERE uid = ?1",
+                                    params![op.entity_uid, list_uid, list_name, section_uid, section_name],
+                                )?;
+                            }
                             Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "location", &remote_lex)?;
                             any_applied = true;
                         }
@@ -7629,7 +7845,8 @@ impl Database {
                         }
                     }
                     let has_location = op.payload_json.get("list_uid").is_some()
-                        || op.payload_json.get("section_uid").is_some();
+                        || op.payload_json.get("section_uid").is_some()
+                        || op.payload_json.as_object().is_some_and(|m| m.contains_key("folder_uid"));
                     if has_location && can_apply(&self.conn, "location")? {
                         if let Some(list_uid) = op.payload_json.get("list_uid").and_then(|v| v.as_str()) {
                             self.conn.execute(
@@ -7641,6 +7858,13 @@ impl Database {
                             self.conn.execute(
                                 "UPDATE items SET section_uid = ?2 WHERE uid = ?1",
                                 params![op.entity_uid, sec_v.as_str()],
+                            )?;
+                        }
+                        if op.payload_json.as_object().is_some_and(|m| m.contains_key("folder_uid")) {
+                            let f_uid = op.payload_json.get("folder_uid").and_then(|v| v.as_str());
+                            self.conn.execute(
+                                "UPDATE items SET folder_uid = ?2 WHERE uid = ?1",
+                                params![op.entity_uid, f_uid],
                             )?;
                         }
                         Self::set_item_field_hlc_conn(&self.conn, &op.entity_uid, "location", &remote_lex)?;
@@ -7940,7 +8164,11 @@ impl Database {
                     op.payload_json.get("title").and_then(|v| v.as_str()),
                 ) {
                     let completed = op.payload_json.get("completed").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let sort_order = op.payload_json.get("sort_order").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let sort_order = op
+                        .payload_json
+                        .get("sort_order")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                        .unwrap_or(0);
                     let completed_at = op.payload_json.get("completed_at").and_then(|v| v.as_str());
                     let reminder_at = op.payload_json.get("reminder_at").and_then(|v| v.as_str());
                     let prev_chk: Option<(bool, Option<String>)> = self
@@ -8249,10 +8477,73 @@ impl Database {
                     op.payload_json.get("mode").and_then(|v| v.as_str()),
                 ) {
                     let item_uid = op.payload_json.get("item_uid").and_then(|v| v.as_str());
-                    self.conn.execute(
+                    let inserted = self.conn.execute(
                         "INSERT OR IGNORE INTO focus_sessions_log(id, item_uid, started_at, ended_at, duration_sec, mode, completed)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
                         params![op.entity_uid, item_uid, started_at, ended_at, duration_sec, mode],
+                    )?;
+                    if inserted > 0 {
+                        if let Some(uid) = item_uid {
+                            self.conn.execute(
+                                "UPDATE items SET focus_sessions = focus_sessions + 1 WHERE uid = ?1",
+                                [uid],
+                            )?;
+                        }
+                    }
+                    applied += 1;
+                }
+            } else if op.entity_type == "focus_runtime" {
+                let local_lex = self.get_entity_hlc("focus_runtime", "singleton")?;
+                let is_newer = local_lex
+                    .as_deref()
+                    .map(|ll| remote_lex.as_str() >= ll)
+                    .unwrap_or(true);
+                if is_newer {
+                    if let Ok(raw) = serde_json::to_string(&op.payload_json) {
+                        let _ = self.set_setting("focus_runtime_remote_v1", &raw);
+                        let _ = self.set_entity_hlc("focus_runtime", "singleton", &remote_lex);
+                        applied += 1;
+                    }
+                }
+            } else if op.entity_type == "note_folder" {
+                if op.op_kind == OpKind::Delete {
+                    let parent_opt: Option<String> = self
+                        .conn
+                        .query_row("SELECT parent_uid FROM note_folders WHERE uid = ?1", [&op.entity_uid], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    self.conn.execute(
+                        "UPDATE note_folders SET parent_uid = ?2 WHERE parent_uid = ?1",
+                        params![op.entity_uid, parent_opt.as_deref()],
+                    )?;
+                    self.conn.execute(
+                        "UPDATE items SET folder_uid = ?2 WHERE folder_uid = ?1",
+                        params![op.entity_uid, parent_opt.as_deref()],
+                    )?;
+                    self.conn.execute("DELETE FROM note_folders WHERE uid = ?1", [&op.entity_uid])?;
+                    applied += 1;
+                } else if let (Some(list_uid), Some(name)) = (
+                    op.payload_json.get("list_uid").and_then(|v| v.as_str()),
+                    op.payload_json.get("name").and_then(|v| v.as_str()),
+                ) {
+                    let parent_uid = op.payload_json.get("parent_uid").and_then(|v| v.as_str());
+                    let sort_order = op
+                        .payload_json
+                        .get("sort_order")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                        .unwrap_or(0);
+                    let created_at = op.payload_json.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+                    let updated_at = op.payload_json.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                    self.conn.execute(
+                        "INSERT INTO note_folders(uid, list_uid, parent_uid, name, sort_order, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(uid) DO UPDATE SET
+                            list_uid = excluded.list_uid,
+                            parent_uid = excluded.parent_uid,
+                            name = excluded.name,
+                            sort_order = excluded.sort_order,
+                            updated_at = excluded.updated_at",
+                        params![op.entity_uid, list_uid, parent_uid, name, sort_order, created_at, updated_at],
                     )?;
                     applied += 1;
                 }
@@ -8323,6 +8614,8 @@ impl Database {
             stats_reports: Vec<StatsReportDto>,
             #[serde(default)]
             agent_runs: Vec<serde_json::Value>,
+            #[serde(default)]
+            note_folders: Vec<NoteFolderDto>,
         }
 
         let lists: Vec<ListRecord> = {
@@ -8441,7 +8734,8 @@ impl Database {
                         priority, pinned, tags_json, start_at, due_at, all_day, timezone,
                         repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
                         created_at, updated_at, completed_at, deleted_at, vault_rel_path, COALESCE(ai_protected, 0),
-                        jedi_box, COALESCE(is_green, 0), COALESCE(is_project, 0), defer_until, last_rephrased_at, COALESCE(repeat_mode, 'calendar')
+                        jedi_box, COALESCE(is_green, 0), COALESCE(is_project, 0), defer_until, last_rephrased_at, COALESCE(repeat_mode, 'calendar'),
+                        folder_uid
                  FROM items",
             )?;
             let x = s.query_map([], |r| {
@@ -8493,6 +8787,7 @@ impl Database {
                     defer_until: r.get(36).unwrap_or(None),
                     last_rephrased_at: r.get(37).unwrap_or(None),
                     repeat_mode: r.get::<_, String>(38).unwrap_or_else(|_| "calendar".into()),
+                    folder_uid: r.get(39).unwrap_or(None),
                 })
             })?.collect::<std::result::Result<Vec<_>, _>>()?;
             x
@@ -8774,6 +9069,28 @@ impl Database {
             x
         };
 
+        let note_folders: Vec<NoteFolderDto> = {
+            let mut s = conn.prepare(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at
+                 FROM note_folders ORDER BY list_uid ASC, COALESCE(parent_uid, '') ASC, sort_order ASC, name ASC",
+            )?;
+            let x = s
+                .query_map([], |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: r.get(2)?,
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted_at: None,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+
         let bundle = SyncSnapshotBundle {
             version: 2,
             lists,
@@ -8792,6 +9109,7 @@ impl Database {
             window_groups,
             stats_reports,
             agent_runs,
+            note_folders,
         };
 
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -8839,6 +9157,8 @@ impl Database {
             stats_reports: Vec<StatsReportDto>,
             #[serde(default)]
             agent_runs: Vec<serde_json::Value>,
+            #[serde(default)]
+            note_folders: Vec<NoteFolderDto>,
         }
 
         let mut dec = GzDecoder::new(gz_bytes);
@@ -8853,6 +9173,7 @@ impl Database {
              DELETE FROM item_tags;
              DELETE FROM attachments;
              DELETE FROM items;
+             DELETE FROM note_folders;
              DELETE FROM sections;
              DELETE FROM tags;
              DELETE FROM lists;
@@ -8904,14 +9225,14 @@ impl Database {
                     priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone,
                     repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
                     created_at, updated_at, completed_at, deleted_at, vault_rel_path, ai_protected,
-                    jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode
+                    jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode, folder_uid
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                     ?25, ?26, ?27, ?28, ?29,
                     ?30, ?31, ?32, ?33, ?34, ?35,
-                    ?36, ?37, ?38, ?39, ?40, ?41
+                    ?36, ?37, ?38, ?39, ?40, ?41, ?42
                  )",
             )?;
             let mut stmt_chk = tx.prepare_cached(
@@ -8939,7 +9260,7 @@ impl Database {
                     it.focus_sessions, it.sort_order, it.created_at, it.updated_at, it.completed_at, it.deleted_at, it.vault_rel_path,
                     if it.ai_protected { 1 } else { 0 },
                     it.jedi_box, if it.is_green { 1 } else { 0 }, if it.is_project { 1 } else { 0 },
-                    it.defer_until, it.last_rephrased_at, it.repeat_mode
+                    it.defer_until, it.last_rephrased_at, it.repeat_mode, it.folder_uid
                 ])?;
                 for c in &it.checklist {
                     stmt_chk.execute(params![c.id, it.uid, c.title, if c.completed { 1 } else { 0 }, c.sort_order, c.completed_at, c.reminder_at])?;
@@ -9083,6 +9404,14 @@ impl Database {
             )?;
             for fl in &bundle.focus_sessions {
                 stmt_flog.execute(params![fl.id, fl.item_uid, fl.started_at, fl.ended_at, fl.duration_sec, fl.mode])?;
+            }
+
+            let mut stmt_nf = tx.prepare_cached(
+                "INSERT INTO note_folders(uid, list_uid, parent_uid, name, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for nf in &bundle.note_folders {
+                let so: i64 = nf.sort_order.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+                stmt_nf.execute(params![nf.uid, nf.list_uid, nf.parent_uid, nf.name, so, nf.created_at.as_deref().unwrap_or(""), nf.updated_at.as_deref().unwrap_or("")])?;
             }
         }
 
@@ -13959,6 +14288,356 @@ impl Database {
         let _ = self.conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", []);
         Ok(())
     }
+
+    // ========================================================================
+    // BL-191: Recursive Note Folders (strictly for list.kind == "note")
+    // ========================================================================
+
+    pub fn list_note_folders(&self, list_uid: Option<&str>) -> Result<Vec<NoteFolderDto>> {
+        if let Some(luid) = list_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at
+                 FROM note_folders WHERE list_uid = ?1
+                 ORDER BY COALESCE(parent_uid, '') ASC, sort_order ASC, name COLLATE NOCASE ASC",
+            )?;
+            let rows = stmt
+                .query_map([luid], |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: r.get(2)?,
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted_at: None,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at
+                 FROM note_folders
+                 ORDER BY list_uid ASC, COALESCE(parent_uid, '') ASC, sort_order ASC, name COLLATE NOCASE ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: r.get(2)?,
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted_at: None,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn create_note_folder(
+        &mut self,
+        list_uid: &str,
+        parent_uid: Option<&str>,
+        name: &str,
+    ) -> Result<NoteFolderDto> {
+        let clean = name.trim();
+        anyhow::ensure!(!clean.is_empty(), "Название папки не может быть пустым");
+        let luid = list_uid.trim();
+        let list_kind: Option<String> = self
+            .conn
+            .query_row("SELECT kind FROM lists WHERE uid = ?1", [luid], |r| r.get(0))
+            .optional()?;
+        anyhow::ensure!(
+            list_kind.as_deref() == Some("note"),
+            "Папки заметок доступны только для списков заметок (kind = 'note')"
+        );
+        let p_clean = parent_uid.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(puid) = p_clean {
+            let p_list: Option<String> = self
+                .conn
+                .query_row("SELECT list_uid FROM note_folders WHERE uid = ?1", [puid], |r| r.get(0))
+                .optional()?;
+            anyhow::ensure!(
+                p_list.as_deref() == Some(luid),
+                "Родительская папка должна принадлежать тому же списку заметок"
+            );
+        }
+        let max_so: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM note_folders WHERE list_uid = ?1 AND COALESCE(parent_uid, '') = ?2",
+                params![luid, p_clean.unwrap_or("")],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let uid = format!("nf_{}", Uuid::now_v7().simple());
+        let now = Utc::now().to_rfc3339();
+        let sort_order = max_so.saturating_add(1024);
+        let dto = NoteFolderDto {
+            uid: uid.clone(),
+            list_uid: luid.to_string(),
+            parent_uid: p_clean.map(str::to_string),
+            name: clean.to_string(),
+            sort_order: Some(sort_order.to_string()),
+            created_at: Some(now.clone()),
+            updated_at: Some(now.clone()),
+            deleted_at: None,
+        };
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO note_folders(uid, list_uid, parent_uid, name, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![dto.uid, dto.list_uid, dto.parent_uid, dto.name, sort_order, now, now],
+        )?;
+        Self::append_op_tx(
+            &tx,
+            &hlc,
+            "note_folder",
+            &dto.uid,
+            OpKind::Upsert,
+            &serde_json::to_value(&dto)?,
+        )?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(dto)
+    }
+
+    pub fn rename_note_folder(&mut self, uid: &str, name: &str) -> Result<Option<NoteFolderDto>> {
+        let clean = name.trim();
+        anyhow::ensure!(!clean.is_empty(), "Название папки не может быть пустым");
+        let existing: Option<NoteFolderDto> = self
+            .conn
+            .query_row(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at FROM note_folders WHERE uid = ?1",
+                [uid],
+                |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: r.get(2)?,
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted_at: None,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut dto) = existing else {
+            return Ok(None);
+        };
+        dto.name = clean.to_string();
+        dto.updated_at = Some(Utc::now().to_rfc3339());
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE note_folders SET name = ?2, updated_at = ?3 WHERE uid = ?1",
+            params![dto.uid, dto.name, dto.updated_at.as_deref().unwrap_or("")],
+        )?;
+        Self::append_op_tx(&tx, &hlc, "note_folder", &dto.uid, OpKind::Upsert, &serde_json::to_value(&dto)?)?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(Some(dto))
+    }
+
+    pub fn move_note_folder(
+        &mut self,
+        uid: &str,
+        new_parent_uid: Option<&str>,
+        sort_order: Option<i64>,
+    ) -> Result<Option<NoteFolderDto>> {
+        let existing: Option<NoteFolderDto> = self
+            .conn
+            .query_row(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at FROM note_folders WHERE uid = ?1",
+                [uid],
+                |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: r.get(2)?,
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted_at: None,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut dto) = existing else {
+            return Ok(None);
+        };
+        let p_clean = new_parent_uid.map(str::trim).filter(|s| !s.is_empty());
+        if p_clean == Some(uid) {
+            anyhow::bail!("Cannot move a folder inside itself");
+        }
+        if let Some(target_parent) = p_clean {
+            let p_list: Option<String> = self
+                .conn
+                .query_row("SELECT list_uid FROM note_folders WHERE uid = ?1", [target_parent], |r| r.get(0))
+                .optional()?;
+            anyhow::ensure!(
+                p_list.as_deref() == Some(dto.list_uid.as_str()),
+                "Target parent folder must belong to the same note list"
+            );
+            // Descendant-cycle guard
+            let mut cursor: Option<String> = Some(target_parent.to_string());
+            let mut visited: HashSet<String> = HashSet::new();
+            while let Some(cur) = cursor {
+                if cur == uid {
+                    anyhow::bail!("Cannot move a folder into its own descendant");
+                }
+                if !visited.insert(cur.clone()) || visited.len() > 64 {
+                    break;
+                }
+                cursor = self
+                    .conn
+                    .query_row("SELECT parent_uid FROM note_folders WHERE uid = ?1", [&cur], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty());
+            }
+        }
+        let next_so = match sort_order {
+            Some(v) => v,
+            None => {
+                let max_so: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order), 0) FROM note_folders WHERE list_uid = ?1 AND COALESCE(parent_uid, '') = ?2",
+                        params![dto.list_uid, p_clean.unwrap_or("")],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                max_so.saturating_add(1024)
+            }
+        };
+        dto.parent_uid = p_clean.map(str::to_string);
+        dto.sort_order = Some(next_so.to_string());
+        dto.updated_at = Some(Utc::now().to_rfc3339());
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE note_folders SET parent_uid = ?2, sort_order = ?3, updated_at = ?4 WHERE uid = ?1",
+            params![dto.uid, dto.parent_uid, next_so, dto.updated_at.as_deref().unwrap_or("")],
+        )?;
+        Self::append_op_tx(&tx, &hlc, "note_folder", &dto.uid, OpKind::Upsert, &serde_json::to_value(&dto)?)?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(Some(dto))
+    }
+
+    pub fn delete_note_folder(&mut self, uid: &str) -> Result<bool> {
+        let parent_row: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT parent_uid FROM note_folders WHERE uid = ?1", [uid], |r| r.get(0))
+            .optional()?;
+        let Some(parent_opt) = parent_row else {
+            return Ok(false);
+        };
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        // Reparent child folders and notes upward so nothing is ever silently deleted.
+        let child_folders: Vec<NoteFolderDto> = {
+            let mut s = tx.prepare(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at FROM note_folders WHERE parent_uid = ?1",
+            )?;
+            let x = s
+                .query_map([uid], |r| {
+                    Ok(NoteFolderDto {
+                        uid: r.get(0)?,
+                        list_uid: r.get(1)?,
+                        parent_uid: parent_opt.clone(),
+                        name: r.get(3)?,
+                        sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                        created_at: r.get(5)?,
+                        updated_at: Some(now.clone()),
+                        deleted_at: None,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        for cf in &child_folders {
+            tx.execute(
+                "UPDATE note_folders SET parent_uid = ?2, updated_at = ?3 WHERE uid = ?1",
+                params![cf.uid, cf.parent_uid, cf.updated_at.as_deref().unwrap_or("")],
+            )?;
+            Self::append_op_tx(&tx, &hlc, "note_folder", &cf.uid, OpKind::Upsert, &serde_json::to_value(cf)?)?;
+        }
+        let child_items: Vec<String> = {
+            let mut s = tx.prepare("SELECT uid FROM items WHERE folder_uid = ?1")?;
+            let x = s.query_map([uid], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            x
+        };
+        for iuid in &child_items {
+            tx.execute(
+                "UPDATE items SET folder_uid = ?2, updated_at = ?3 WHERE uid = ?1",
+                params![iuid, parent_opt.as_deref(), &now],
+            )?;
+            Self::append_op_tx(
+                &tx,
+                &hlc,
+                "item",
+                iuid,
+                OpKind::Patch,
+                &serde_json::json!({ "folder_uid": parent_opt, "updated_at": now }),
+            )?;
+        }
+        tx.execute("DELETE FROM note_folders WHERE uid = ?1", [uid])?;
+        Self::append_op_tx(&tx, &hlc, "note_folder", uid, OpKind::Delete, &serde_json::json!({ "uid": uid }))?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        Ok(true)
+    }
+
+    pub fn set_item_folder(&mut self, item_uid: &str, folder_uid: Option<&str>) -> Result<Option<ItemDetailDto>> {
+        let f_clean = folder_uid.map(str::trim).filter(|s| !s.is_empty());
+        let item_info: Option<(String, String)> = self
+            .conn
+            .query_row("SELECT list_uid, kind FROM items WHERE uid = ?1", [item_uid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((item_list_uid, _)) = item_info else {
+            return Ok(None);
+        };
+        if let Some(fuid) = f_clean {
+            let f_list: Option<String> = self
+                .conn
+                .query_row("SELECT list_uid FROM note_folders WHERE uid = ?1", [fuid], |r| r.get(0))
+                .optional()?;
+            anyhow::ensure!(
+                f_list.as_deref() == Some(item_list_uid.as_str()),
+                "Folder must belong to the same note list as the item"
+            );
+        }
+        let now = Utc::now().to_rfc3339();
+        let hlc = self.next_hlc();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE items SET folder_uid = ?2, updated_at = ?3 WHERE uid = ?1",
+            params![item_uid, f_clean, &now],
+        )?;
+        Self::append_op_tx(
+            &tx,
+            &hlc,
+            "item",
+            item_uid,
+            OpKind::Patch,
+            &serde_json::json!({ "folder_uid": f_clean, "updated_at": now }),
+        )?;
+        tx.commit()?;
+        self.persist_hlc()?;
+        self.get_item_detail(item_uid)
+    }
 }
 
 #[cfg(test)]
@@ -14084,5 +14763,125 @@ mod batch17_tests {
             from_db.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
             vec!["g3", "g1", "g2"]
         );
+    }
+
+    #[test]
+    fn bl187_move_tag_nest_unnest_cycle_guard_and_sync() {
+        let mut a = test_db();
+        let mut b = test_db();
+        let parent = a.create_tag("Parent", Some("#9a7ce0"), None).unwrap();
+        let child = a.create_tag("Child", None, None).unwrap();
+        let grand = a.create_tag("Grand", None, None).unwrap();
+
+        assert!(a.move_tag(&child.uid, Some(&parent.uid), &[child.uid.clone()]).unwrap());
+        assert!(a.move_tag(&grand.uid, Some(&child.uid), &[grand.uid.clone()]).unwrap());
+        // Cycle guard: parent cannot move into its own descendant
+        assert!(a.move_tag(&parent.uid, Some(&grand.uid), &[]).is_err());
+        assert!(a.move_tag(&parent.uid, Some(&parent.uid), &[]).is_err());
+
+        // Sync to db B
+        let ops: Vec<SyncOp> = a.pending_ops(100).unwrap().into_iter().map(|(_, op)| op).collect();
+        b.apply_remote_ops(&ops).unwrap();
+        let b_tags = b.get_sidebar_counts(None).unwrap().tags;
+        assert_eq!(b_tags.iter().find(|t| t.uid == child.uid).unwrap().parent_uid.as_deref(), Some(parent.uid.as_str()));
+        assert_eq!(b_tags.iter().find(|t| t.uid == grand.uid).unwrap().parent_uid.as_deref(), Some(child.uid.as_str()));
+
+        // Un-nest back to root
+        assert!(a.move_tag(&child.uid, None, &[parent.uid.clone(), child.uid.clone()]).unwrap());
+        let a_tags = a.get_sidebar_counts(None).unwrap().tags;
+        assert_eq!(a_tags.iter().find(|t| t.uid == child.uid).unwrap().parent_uid, None);
+    }
+
+    #[test]
+    fn bl191_note_folders_4_level_tree_cycle_guard_and_sync() {
+        let mut a = test_db();
+        let mut b = test_db();
+        let notes = a.create_list("NOTES", Some("#6366f1"), Some("note")).unwrap();
+        let tasks = a.create_list("TASKS", Some("#22c55e"), Some("task")).unwrap();
+        // Folders strictly forbidden for task lists
+        assert!(a.create_note_folder(&tasks.uid, None, "Bad").is_err());
+
+        let f1 = a.create_note_folder(&notes.uid, None, "1-Projects").unwrap();
+        let f2 = a.create_note_folder(&notes.uid, Some(&f1.uid), "2-Context").unwrap();
+        let f3 = a.create_note_folder(&notes.uid, Some(&f2.uid), "3-Perplexity").unwrap();
+        let f4 = a.create_note_folder(&notes.uid, Some(&f3.uid), "4-Archive").unwrap();
+
+        // Cycle guard
+        assert!(a.move_note_folder(&f1.uid, Some(&f4.uid), None).is_err());
+        assert!(a.move_note_folder(&f1.uid, Some(&f1.uid), None).is_err());
+
+        let note = a
+            .upsert_item(UpsertItemInput {
+                uid: None,
+                kind: Some("note".into()),
+                title: "Spec".into(),
+                desc: None,
+                content: Some("Body".into()),
+                list_uid: notes.uid.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let moved = a.set_item_folder(&note.uid, Some(&f4.uid)).unwrap().unwrap();
+        assert_eq!(moved.folder_uid.as_deref(), Some(f4.uid.as_str()));
+
+        // Sync ops to B
+        let ops: Vec<SyncOp> = a.pending_ops(100).unwrap().into_iter().map(|(_, op)| op).collect();
+        b.apply_remote_ops(&ops).unwrap();
+        assert_eq!(b.list_note_folders(Some(&notes.uid)).unwrap().len(), 4);
+        assert_eq!(b.get_item_detail(&note.uid).unwrap().unwrap().folder_uid.as_deref(), Some(f4.uid.as_str()));
+
+        // Delete f3 reparents f4 upward without losing it
+        assert!(a.delete_note_folder(&f3.uid).unwrap());
+        let after = a.list_note_folders(Some(&notes.uid)).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after.iter().find(|f| f.uid == f4.uid).unwrap().parent_uid.as_deref(), Some(f2.uid.as_str()));
+    }
+
+    #[test]
+    fn bl185_bl186_idempotent_focus_session_prevents_double_count() {
+        let mut a = test_db();
+        let mut b = test_db();
+        let inbox = a.default_inbox_uid().unwrap();
+        let task = a
+            .upsert_item(UpsertItemInput {
+                uid: None,
+                kind: Some("task".into()),
+                title: "Deep work".into(),
+                desc: None,
+                content: None,
+                list_uid: inbox,
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: None,
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        // Same session_id recorded twice must increment focus_sessions only ONCE
+        a.record_focus_session_with_id(Some("sess_1"), Some(&task.uid), 180, "pomo").unwrap();
+        a.record_focus_session_with_id(Some("sess_1"), Some(&task.uid), 180, "pomo").unwrap();
+        assert_eq!(a.get_item_detail(&task.uid).unwrap().unwrap().focus_sessions, 1);
+
+        // Sync focus_session op twice to B
+        let ops: Vec<SyncOp> = a.pending_ops(100).unwrap().into_iter().map(|(_, op)| op).collect();
+        b.apply_remote_ops(&ops).unwrap();
+        b.apply_remote_ops(&ops).unwrap();
+        assert_eq!(b.get_item_detail(&task.uid).unwrap().unwrap().focus_sessions, 1);
     }
 }

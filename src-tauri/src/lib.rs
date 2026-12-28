@@ -16,6 +16,7 @@ use ticklite_core::{
         get_jedi_library, get_jedi_today_anchor, install_jedi_templates,
         is_pending_summary_valid, JediAuxTimerState,
     },
+    models::{NoteFolderDto, NoteFolderPreviewDto, NoteImportSummaryDto},
     integrations::{
         fetch_gmail_mail_days, refresh_oauth_token, start_oauth_pkce_loopback, sync_gmail_tasks,
         sync_google_calendar_oauth, sync_google_two_way, sync_ics_calendar,
@@ -165,12 +166,35 @@ fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+pub(crate) fn local_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| {
+            if cfg!(target_os = "android") {
+                "Android".into()
+            } else {
+                "Desktop".into()
+            }
+        })
+}
+
 pub fn toggle_focus_internal(state: &SharedState) -> FocusSnapshot {
     let (transitions, tc, tm, dc, dm, snap) = {
         let mut focus = state.focus.lock().unwrap_or_else(|e| e.into_inner());
         let transitions = focus.toggle_pause();
         let mut db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = Utc::now().timestamp_millis();
         let _ = db.save_focus_runtime_state(&focus.export_runtime_state(Utc::now().timestamp()));
+        if focus.config.sync_across_devices {
+            let dev_id = db.device_id().to_string();
+            let rt_payload = focus.export_runtime_sync_payload(
+                now_ms,
+                &dev_id,
+                &local_device_name(),
+                "toggle_pause",
+            );
+            let _ = db.emit_focus_runtime_sync_op(&rt_payload);
+        }
         let (tc, tm, dc, dm) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
         let snap = focus.snapshot(tc, tm, dc, dm);
         (transitions, tc, tm, dc, dm, snap)
@@ -238,9 +262,15 @@ fn preview_quick_add(text: String) -> ParsedQuickAdd {
     parse_quick_add(&text, Utc::now(), Some("Europe/Moscow"))
 }
 
-fn apply_smart_recog_title(raw: &str, parsed: &ParsedQuickAdd, recog: &SmartRecogPrefsDto) -> String {
+fn apply_smart_recog_title(raw: &str, parsed: &ParsedQuickAdd, recog: &SmartRecogPrefsDto, is_en: bool) -> String {
+    let empty_fallback = if is_en { "Untitled" } else { "Без названия" };
     if recog.parse_date && recog.strip_date_text && recog.strip_tag_text {
-        return parsed.clean_title.clone();
+        let trimmed = parsed.clean_title.trim();
+        return if trimmed.is_empty() {
+            empty_fallback.to_string()
+        } else {
+            trimmed.to_string()
+        };
     }
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let date_words: Vec<String> = parsed
@@ -252,8 +282,24 @@ fn apply_smart_recog_title(raw: &str, parsed: &ParsedQuickAdd, recog: &SmartReco
         .collect();
     let mut out = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        if recog.strip_tag_text && (tok.starts_with('#') || tok.starts_with('~') || tok.starts_with('!')) {
-            continue;
+        // Strip recognized #tag tokens (never URL fragments like https://...#anchor and never bare "#").
+        if recog.strip_tag_text {
+            let is_url = tok.contains("://") || tok.starts_with("www.");
+            if !is_url {
+                if let Some(after) = tok.strip_prefix('#') {
+                    if !after.is_empty() && after.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                }
+                if let Some(after) = tok.strip_prefix('~') {
+                    if !after.is_empty() {
+                        continue;
+                    }
+                }
+                if tok.starts_with('!') && tok.len() > 1 {
+                    continue;
+                }
+            }
         }
         if recog.strip_date_text && recog.parse_date && date_words.contains(&tok.to_lowercase()) {
             continue;
@@ -262,7 +308,7 @@ fn apply_smart_recog_title(raw: &str, parsed: &ParsedQuickAdd, recog: &SmartReco
     }
     let joined = out.join(" ").trim().to_string();
     if joined.is_empty() {
-        raw.trim().to_string()
+        empty_fallback.to_string()
     } else {
         joined
     }
@@ -360,7 +406,7 @@ fn quick_add_item(
             None
         }
     });
-    let final_title = apply_smart_recog_title(&text, &parsed, &recog);
+    let final_title = apply_smart_recog_title(&text, &parsed, &recog, prefs.language == "en");
     let reminders = if raw_start.is_some() {
         let trig = if final_all_day {
             match prefs.defaults.all_day_reminder.as_str() {
@@ -837,6 +883,25 @@ async fn get_attachment_preview(
     Ok(None)
 }
 
+fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("Путь вложения пуст".into());
+    }
+    let p = std::path::Path::new(trimmed);
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            _ => return Err("Недопустимый относительный путь вложения".into()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Путь вложения пуст".into());
+    }
+    Ok(clean)
+}
+
 async fn resolve_attachment_local_path(
     state: &State<'_, SharedState>,
     item_uid: &str,
@@ -856,11 +921,12 @@ async fn resolve_attachment_local_path(
 
     let mut candidate: Option<PathBuf> = None;
     if let Some(ref rel) = att.vault_rel_path {
-        let p1 = data_dir.join(rel);
+        let safe_rel = validate_safe_rel_path(rel)?;
+        let p1 = data_dir.join(&safe_rel);
         if p1.exists() {
             candidate = Some(p1);
         } else if let Some(ref vr) = vault_root {
-            let p2 = PathBuf::from(vr).join(rel);
+            let p2 = PathBuf::from(vr).join(&safe_rel);
             if p2.exists() {
                 candidate = Some(p2);
             }
@@ -868,9 +934,11 @@ async fn resolve_attachment_local_path(
     }
     if candidate.is_none() {
         if let (Some(ref vr), Some(ref fname)) = (&vault_root, &att.file_name) {
-            let p = PathBuf::from(vr).join(fname);
-            if p.exists() {
-                candidate = Some(p);
+            if let Ok(safe_name) = validate_safe_rel_path(fname) {
+                let p = PathBuf::from(vr).join(&safe_name);
+                if p.exists() {
+                    candidate = Some(p);
+                }
             }
         }
     }
@@ -1587,6 +1655,19 @@ fn hide_toast_overlay(app: AppHandle) {
 }
 
 #[tauri::command]
+fn resize_toast_overlay(app: AppHandle, height_logical: f64) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        desktop::resize_toast_overlay(&app, height_logical)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, height_logical);
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn pick_custom_ringtone(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -1844,18 +1925,24 @@ fn focus_action(
         let mut db = state.db.lock().map_err(|e| e.to_string())?;
         let mut transitions: Vec<FocusTransition> = Vec::new();
         let mut auto_saved_info: Option<(Option<String>, u32)> = None;
+        let mut should_emit_runtime_sync = false;
         match action.as_str() {
             "start_focus" => {
+                let prev_title = focus.linked_item_title.clone();
                 let (saved_opt, tr) = focus.start_focus_with_segment(item_uid, item_title, 60);
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
-                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    let _ = db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, mode_s);
                     runtime_engine::mark_focus_totals_dirty();
-                    auto_saved_info = Some((focus.linked_item_title.clone(), evt.duration_secs));
+                    auto_saved_info = Some((prev_title, evt.duration_secs));
                 }
                 transitions = tr;
+                should_emit_runtime_sync = true;
             }
-            "start_stopwatch" => focus.start_stopwatch(item_uid, item_title),
+            "start_stopwatch" => {
+                focus.start_stopwatch(item_uid, item_title);
+                should_emit_runtime_sync = true;
+            }
             "set_mode" => {
                 let target_mode = if item_title.as_deref() == Some("stopwatch") || item_uid.as_deref() == Some("stopwatch") {
                     ticklite_core::FocusMode::Stopwatch
@@ -1863,6 +1950,7 @@ fn focus_action(
                     ticklite_core::FocusMode::Pomodoro
                 };
                 transitions = focus.set_mode(target_mode);
+                should_emit_runtime_sync = true;
             }
             "set_mode_save" => {
                 let target_mode = if item_title.as_deref() == Some("stopwatch") || item_uid.as_deref() == Some("stopwatch") {
@@ -1874,7 +1962,7 @@ fn focus_action(
                 let (saved_opt, tr) = focus.set_mode_with_save(target_mode, true);
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
-                    match db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s) {
+                    match db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, mode_s) {
                         Ok(_) => {
                             runtime_engine::mark_focus_totals_dirty();
                             auto_saved_info = Some((prev_title, evt.duration_secs));
@@ -1886,50 +1974,82 @@ fn focus_action(
                     }
                 }
                 transitions = tr;
+                should_emit_runtime_sync = true;
             }
             "switch_task" => {
+                // BL-185: Do NOT touch FOCUS_TUNNEL_SNAPSHOT or create pending_summary on task switch!
                 let prev_title = focus.linked_item_title.clone();
                 if let Some(evt) = focus.switch_task_with_segment(item_uid, item_title, 60) {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
-                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    let _ = db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, mode_s);
                     runtime_engine::mark_focus_totals_dirty();
                     auto_saved_info = Some((prev_title, evt.duration_secs));
                 }
+                should_emit_runtime_sync = true;
             }
-            "adjust_secs" => focus.adjust_remaining_secs(delta_secs.unwrap_or(0)),
-            "toggle_pause" => transitions = focus.toggle_pause(),
-            "reset" => transitions = focus.reset(),
-            "skip_break" => transitions = focus.skip_break(),
+            "adjust_secs" => {
+                focus.adjust_remaining_secs(delta_secs.unwrap_or(0));
+                should_emit_runtime_sync = true;
+            }
+            "toggle_pause" => {
+                transitions = focus.toggle_pause();
+                should_emit_runtime_sync = true;
+            }
+            "reset" => {
+                transitions = focus.reset();
+                should_emit_runtime_sync = true;
+            }
+            "skip_break" => {
+                transitions = focus.skip_break();
+                should_emit_runtime_sync = true;
+            }
             "stop_series" | "stop_discard" => {
                 let (_, tr) = focus.stop_with_save(false);
                 transitions = tr;
+                should_emit_runtime_sync = true;
             }
             "stop_save" => {
                 let prev_title = focus.linked_item_title.clone();
                 let (saved_opt, tr) = focus.stop_with_save(true);
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
-                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, mode_s);
+                    let _ = db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, mode_s);
                     runtime_engine::mark_focus_totals_dirty();
                     auto_saved_info = Some((prev_title, evt.duration_secs));
                 }
                 transitions = tr;
+                should_emit_runtime_sync = true;
             }
             "finish_stopwatch" => {
                 if let Some(evt) = focus.finish_stopwatch() {
-                    let _ = db.record_focus_session(evt.item_uid.as_deref(), evt.duration_secs, "stopwatch");
+                    let _ = db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, "stopwatch");
                     runtime_engine::mark_focus_totals_dirty();
                     transitions = evt.transitions;
                 }
+                should_emit_runtime_sync = true;
             }
             _ => {}
         }
+        let now_ms = Utc::now().timestamp_millis();
         let _ = db.save_focus_runtime_state(&focus.export_runtime_state(Utc::now().timestamp()));
+        if should_emit_runtime_sync && focus.config.sync_across_devices {
+            let dev_id = db.device_id().to_string();
+            let rt_payload = focus.export_runtime_sync_payload(
+                now_ms,
+                &dev_id,
+                &local_device_name(),
+                action.as_str(),
+            );
+            let _ = db.emit_focus_runtime_sync_op(&rt_payload);
+        }
         let (tc, tm, dc, dm) = db.get_focus_totals().map_err(|e| e.to_string())?;
         let snap = focus.snapshot(tc, tm, dc, dm);
         (transitions, dc, snap, auto_saved_info)
     };
     let _ = app.emit("pomo:tick", &snap);
+    if snap.config.sync_across_devices {
+        let _ = app.emit("focus:sync_needed", ());
+    }
     if let Some((prev_title, secs)) = auto_saved_info {
         let _ = app.emit(
             "pomo:segment_saved",
@@ -2288,6 +2408,274 @@ fn reorder_tags(
         .map_err(|e| e.to_string())?;
     emit_items_changed(&app, "tags");
     Ok(())
+}
+
+#[tauri::command]
+fn move_tag(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    new_parent_uid: Option<String>,
+    ordered_sibling_uids: Vec<String>,
+) -> Result<bool, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let changed = db
+        .move_tag(&uid, new_parent_uid.as_deref(), &ordered_sibling_uids)
+        .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "tags");
+    Ok(changed)
+}
+
+#[tauri::command]
+fn list_note_folders(
+    state: State<'_, SharedState>,
+    list_uid: Option<String>,
+) -> Result<Vec<NoteFolderDto>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_note_folders(list_uid.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_note_folder(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    list_uid: String,
+    parent_uid: Option<String>,
+    name: String,
+) -> Result<NoteFolderDto, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let dto = db
+        .create_note_folder(&list_uid, parent_uid.as_deref(), &name)
+        .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "note_folders");
+    Ok(dto)
+}
+
+#[tauri::command]
+fn rename_note_folder(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    name: String,
+) -> Result<Option<NoteFolderDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let dto = db.rename_note_folder(&uid, &name).map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "note_folders");
+    Ok(dto)
+}
+
+#[tauri::command]
+fn move_note_folder(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+    new_parent_uid: Option<String>,
+    sort_order: Option<i64>,
+) -> Result<Option<NoteFolderDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let dto = db
+        .move_note_folder(&uid, new_parent_uid.as_deref(), sort_order)
+        .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "note_folders");
+    Ok(dto)
+}
+
+#[tauri::command]
+fn delete_note_folder(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    uid: String,
+) -> Result<bool, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let ok = db.delete_note_folder(&uid).map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "note_folders");
+    Ok(ok)
+}
+
+#[tauri::command]
+fn set_item_folder(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    item_uid: String,
+    folder_uid: Option<String>,
+) -> Result<Option<ItemDetailDto>, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let dto = db
+        .set_item_folder(&item_uid, folder_uid.as_deref())
+        .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, &item_uid);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn preview_note_folder_import_cmd(
+    state: State<'_, SharedState>,
+    dir_path: String,
+) -> Result<NoteFolderPreviewDto, String> {
+    let (db_path, dev_id) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        (db.db_path().to_path_buf(), db.device_id().to_string())
+    };
+    tokio::task::spawn_blocking(move || -> anyhow::Result<NoteFolderPreviewDto> {
+        let db = Database::open(&db_path, &dev_id)?;
+        db.preview_note_folder_import(&dir_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_note_files_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    file_paths: Vec<String>,
+    list_uid: Option<String>,
+    folder_uid: Option<String>,
+    extra_tags: Vec<String>,
+    dup_policy: String,
+) -> Result<NoteImportSummaryDto, String> {
+    let (db_path, dev_id, data_dir) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        (db.db_path().to_path_buf(), db.device_id().to_string(), state.data_dir.clone())
+    };
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(file_paths.len());
+    let mut staged_files: Vec<PathBuf> = Vec::new();
+    for raw in file_paths {
+        if raw.starts_with("content://") {
+            let bytes = read_path_or_uri_bytes(&app, &raw)?;
+            let tail = raw.rsplit('/').next().unwrap_or("imported_note.md");
+            let safe_tail: String = tail
+                .split('?')
+                .next()
+                .unwrap_or("imported_note.md")
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+                .collect();
+            let fname = if safe_tail.trim().is_empty() {
+                "imported_note.md".to_string()
+            } else {
+                safe_tail.trim().to_string()
+            };
+            let stage_dir = data_dir.join("tmp_import");
+            std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+            let staged_path = stage_dir.join(format!("{}_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0), fname));
+            std::fs::write(&staged_path, &bytes).map_err(|e| e.to_string())?;
+            staged_files.push(staged_path.clone());
+            paths.push(staged_path);
+        } else {
+            paths.push(PathBuf::from(raw));
+        }
+    }
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<NoteImportSummaryDto> {
+        let mut db = Database::open(&db_path, &dev_id)?;
+        db.import_note_files(
+            &paths,
+            list_uid.as_deref(),
+            folder_uid.as_deref(),
+            &data_dir,
+            &extra_tags,
+            &dup_policy,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string());
+    for sp in staged_files {
+        let _ = std::fs::remove_file(sp);
+    }
+    let res = res?;
+    emit_items_changed(&app, "note_import");
+    Ok(res)
+}
+
+#[tauri::command]
+async fn import_note_folder_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    dir_path: String,
+    list_uid: Option<String>,
+    parent_folder_uid: Option<String>,
+    extra_tags: Vec<String>,
+    dup_policy: String,
+) -> Result<NoteImportSummaryDto, String> {
+    let (db_path, dev_id, data_dir) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        (db.db_path().to_path_buf(), db.device_id().to_string(), state.data_dir.clone())
+    };
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<NoteImportSummaryDto> {
+        let mut db = Database::open(&db_path, &dev_id)?;
+        db.import_note_folder(
+            &dir_path,
+            list_uid.as_deref(),
+            parent_folder_uid.as_deref(),
+            &data_dir,
+            &extra_tags,
+            &dup_policy,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, "note_import");
+    Ok(res)
+}
+
+#[tauri::command]
+fn import_note_text_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    title: Option<String>,
+    raw_text: String,
+    list_uid: Option<String>,
+    folder_uid: Option<String>,
+    extra_tags: Vec<String>,
+) -> Result<ItemDetailDto, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let dto = db
+        .import_note_text(
+            title.as_deref(),
+            &raw_text,
+            list_uid.as_deref(),
+            folder_uid.as_deref(),
+            &extra_tags,
+        )
+        .map_err(|e| e.to_string())?;
+    emit_items_changed(&app, &dto.uid);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn read_attachment_bytes_cmd(
+    state: State<'_, SharedState>,
+    item_uid: String,
+    att_id: String,
+) -> Result<Vec<u8>, String> {
+    let (_att, path) = resolve_attachment_local_path(&state, &item_uid, &att_id).await?;
+    tokio::task::spawn_blocking(move || std::fs::read(&path).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_binary_file_cmd(
+    app: AppHandle,
+    path: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь сохранения пуст".into());
+    }
+    if !trimmed.starts_with("content://") && !trimmed.to_ascii_lowercase().ends_with(".pdf") {
+        return Err("Разрешено сохранение только файлов .pdf".into());
+    }
+    if bytes.len() > 100 * 1024 * 1024 {
+        return Err("Размер файла превышает лимит 100 МБ".into());
+    }
+    tokio::task::spawn_blocking(move || write_path_or_uri_bytes(&app, &path, &bytes))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3544,6 +3932,7 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
     if let Err(e) = sync_db.drain_native_pending_actions() {
         diag::log_err("cmd.trigger_sync_now.drain_native", &e);
     }
+    let prev_remote_rt = sync_db.get_remote_focus_runtime_sync().ok().flatten();
     let mut report = run_sync_cycle(&mut sync_db, &endpoint, &token)
         .await
         .map_err(|e| {
@@ -3650,8 +4039,11 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
     }
 
     if report.applied_ops > 0 {
-        // Reload synced focus_config into the live FocusStateMachine (strict lock order: focus -> db).
-        let updated_snap = if let (Ok(mut focus), Ok(db)) = (state.focus.lock(), state.db.lock()) {
+        let next_remote_rt = sync_db.get_remote_focus_runtime_sync().ok().flatten();
+        let remote_rt_changed = next_remote_rt.is_some() && next_remote_rt != prev_remote_rt;
+        let mut should_restore_tunnel = false;
+        // Reload synced focus_config and apply remote focus_runtime into the live FocusStateMachine (strict lock order: focus -> db).
+        let updated_snap = if let (Ok(mut focus), Ok(mut db)) = (state.focus.lock(), state.db.lock()) {
             if let Ok(cfg) = db.load_focus_config() {
                 focus.config = cfg.clone();
                 if focus.phase == ticklite_core::FocusPhase::Idle {
@@ -3661,14 +4053,29 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
                         0
                     };
                 }
-                let (tc, tm, dc, dm) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
-                Some(focus.snapshot(tc, tm, dc, dm))
-            } else {
-                None
             }
+            if remote_rt_changed && focus.config.sync_across_devices {
+                if let Some(ref rt_payload) = next_remote_rt {
+                    if rt_payload.origin_device_id != dev_id {
+                        let now_ms = Utc::now().timestamp_millis();
+                        should_restore_tunnel = focus.apply_remote_runtime_sync(rt_payload, now_ms);
+                        let _ = db.save_focus_runtime_state(&focus.export_runtime_state(Utc::now().timestamp()));
+                    }
+                }
+            }
+            let (tc, tm, dc, dm) = db.get_focus_totals().unwrap_or((0, 0, 0, 0));
+            Some(focus.snapshot(tc, tm, dc, dm))
         } else {
             None
         };
+        // BL-186: Remote active Focus -> Idle Stop restores Focus Tunnel WITHOUT spawning pending_summary.
+        #[cfg(desktop)]
+        if should_restore_tunnel {
+            let _ = desktop::toggle_jedi_focus_tunnel(&app, false);
+            let _ = app.emit("jedi:focus_tunnel_changed", false);
+        }
+        #[cfg(not(desktop))]
+        let _ = should_restore_tunnel;
         if let Some(snap) = updated_snap {
             runtime_engine::mark_focus_totals_dirty();
             let _ = app.emit("pomo:tick", &snap);
@@ -5397,6 +5804,7 @@ pub fn run() {
             test_notification,
             take_pending_toasts,
             hide_toast_overlay,
+            resize_toast_overlay,
             pick_custom_ringtone,
             read_custom_ringtone_data_url,
             get_system_media_snapshot,
@@ -5512,6 +5920,19 @@ pub fn run() {
             import_focus_history_file,
             create_tag,
             reorder_tags,
+            move_tag,
+            list_note_folders,
+            create_note_folder,
+            rename_note_folder,
+            move_note_folder,
+            delete_note_folder,
+            set_item_folder,
+            preview_note_folder_import_cmd,
+            import_note_files_cmd,
+            import_note_folder_cmd,
+            import_note_text_cmd,
+            read_attachment_bytes_cmd,
+            write_binary_file_cmd,
             bulk_update_items,
             open_external_url,
             open_local_path,
@@ -5605,5 +6026,37 @@ mod path_tests {
             r#""G:\Мои файлы\Demo Work, 2026""#
         );
         assert!(normalize_windows_explorer_path(Path::new("C:\\bad\"path")).is_err());
+    }
+
+    #[test]
+    fn bl188_smart_recog_title_strips_tags_safely_and_no_trap_verb() {
+        let now = chrono::Utc::now();
+        let recog_tags_only = ticklite_core::SmartRecogPrefsDto {
+            parse_date: false,
+            strip_date_text: false,
+            parse_tags: true,
+            strip_tag_text: true,
+            parse_url_title: false,
+        };
+        let p1 = ticklite_core::smart_date::parse_quick_add("#prompts Заметка", now, Some("Europe/Moscow"));
+        assert_eq!(super::apply_smart_recog_title("#prompts Заметка", &p1, &recog_tags_only, false), "Заметка");
+
+        let p2 = ticklite_core::smart_date::parse_quick_add("#my_tag_2 Тест", now, Some("Europe/Moscow"));
+        assert_eq!(super::apply_smart_recog_title("#my_tag_2 Тест", &p2, &recog_tags_only, false), "Тест");
+
+        let p3 = ticklite_core::smart_date::parse_quick_add("#prompts", now, Some("Europe/Moscow"));
+        assert_eq!(super::apply_smart_recog_title("#prompts", &p3, &recog_tags_only, false), "Без названия");
+        assert_eq!(super::apply_smart_recog_title("#prompts", &p3, &recog_tags_only, true), "Untitled");
+        assert!(ticklite_core::jedi::detect_trap_verb("Без названия").is_none());
+        assert!(ticklite_core::jedi::detect_trap_verb("Untitled").is_none());
+
+        let p4 = ticklite_core::smart_date::parse_quick_add("https://example.com/a#anchor #work", now, Some("Europe/Moscow"));
+        assert_eq!(
+            super::apply_smart_recog_title("https://example.com/a#anchor #work", &p4, &recog_tags_only, false),
+            "https://example.com/a#anchor"
+        );
+
+        let p5 = ticklite_core::smart_date::parse_quick_add("Пункт # один", now, Some("Europe/Moscow"));
+        assert_eq!(super::apply_smart_recog_title("Пункт # один", &p5, &recog_tags_only, false), "Пункт # один");
     }
 }

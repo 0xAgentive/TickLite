@@ -81,7 +81,9 @@
   let newTagName = $state("");
   let draggedTagUid = $state<string | null>(null);
   let dropTargetTagUid = $state<string | null>(null);
-  let dropTargetTagAfter = $state(false);
+  let dropTargetTagZone = $state<"before" | "nest" | "after">("before");
+  let dropTargetTagRoot = $state(false);
+  let tagNestExpandTimer: ReturnType<typeof setTimeout> | undefined;
   let pointerDragTag = $state<{
     uid: string;
     label: string;
@@ -268,21 +270,74 @@
     return tag.parent_uid && known.has(tag.parent_uid) && tag.parent_uid !== tag.uid ? tag.parent_uid : null;
   }
 
-  async function handleTagDropByUid(srcUid: string, targetUid: string, insertAfter = false) {
-    if (!srcUid || !targetUid || srcUid === targetUid) return;
+  function isTagDescendant(candidateUid: string, ancestorUid: string): boolean {
     const allTags = store.sidebar?.tags ?? [];
+    const byUid = new Map(allTags.map((t) => [t.uid, t]));
+    let cur: string | null | undefined = byUid.get(candidateUid)?.parent_uid;
+    let guard = 0;
+    while (cur && guard++ < 64) {
+      if (cur === ancestorUid) return true;
+      cur = byUid.get(cur)?.parent_uid;
+    }
+    return false;
+  }
+
+  async function handleTagMoveDrop(srcUid: string, targetUid: string | null, zone: "before" | "nest" | "after" | "root") {
+    if (!srcUid) return;
+    if (targetUid && srcUid === targetUid) return;
+    const allTags = store.sidebar?.tags ?? [];
+    const known = new Set(allTags.map((t) => t.uid));
+    if (zone === "root") {
+      const siblings = allTags
+        .filter((t) => siblingParentOf(t, known) === null && t.uid !== srcUid)
+        .map((t) => t.uid);
+      siblings.push(srcUid);
+      try {
+        await api.moveTag(srcUid, null, siblings);
+        await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+      } catch (err) {
+        store.showToast(String(err));
+      }
+      return;
+    }
+    if (!targetUid) return;
     const targetTag = allTags.find((t) => t.uid === targetUid);
     if (!targetTag) return;
-    const known = new Set(allTags.map((t) => t.uid));
+    if (zone === "nest") {
+      if (isTagDescendant(targetUid, srcUid)) {
+        store.showToast(isEn() ? "Cannot move a tag into its own child" : "Нельзя вложить метку в саму себя или потомка");
+        return;
+      }
+      const childSibs = allTags
+        .filter((t) => siblingParentOf(t, known) === targetUid && t.uid !== srcUid)
+        .map((t) => t.uid);
+      childSibs.push(srcUid);
+      try {
+        await api.moveTag(srcUid, targetUid, childSibs);
+        expandedTags = { ...expandedTags, [targetUid]: true };
+        await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+      } catch (err) {
+        store.showToast(String(err));
+      }
+      return;
+    }
     const parentUid = siblingParentOf(targetTag, known);
+    if (parentUid && (parentUid === srcUid || isTagDescendant(parentUid, srcUid))) {
+      store.showToast(isEn() ? "Cannot move a tag into its own child" : "Нельзя вложить метку в саму себя или потомка");
+      return;
+    }
     const siblings = allTags
       .filter((t) => siblingParentOf(t, known) === parentUid && t.uid !== srcUid)
       .map((t) => t.uid);
     const targetIdx = siblings.indexOf(targetTag.uid);
     if (targetIdx === -1) return;
-    siblings.splice(insertAfter ? targetIdx + 1 : targetIdx, 0, srcUid);
-    await api.reorderTags(siblings, parentUid);
-    await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+    siblings.splice(zone === "after" ? targetIdx + 1 : targetIdx, 0, srcUid);
+    try {
+      await api.moveTag(srcUid, parentUid, siblings);
+      await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
+    } catch (err) {
+      store.showToast(String(err));
+    }
   }
 
   function clearTagHoldTimer() {
@@ -354,36 +409,71 @@
       pointerDragTag = { ...pointerDragTag, curX: e.clientX, curY: e.clientY };
     }
     const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+    const rootZone = under?.closest?.(".tag-root-drop-zone") as HTMLElement | null;
+    if (rootZone) {
+      dropTargetTagRoot = true;
+      dropTargetTagUid = null;
+      if (tagNestExpandTimer) {
+        clearTimeout(tagNestExpandTimer);
+        tagNestExpandTimer = undefined;
+      }
+      return;
+    }
+    dropTargetTagRoot = false;
     const row = under?.closest?.(".tag-tree-row") as HTMLElement | null;
     const hitUid = row?.dataset?.tagUid ?? null;
-    const hitParent = (row?.dataset?.tagParent ?? "") || null;
-    if (hitUid && hitUid !== pointerDragTag.uid && hitParent === pointerDragTag.parentUid && row) {
+    if (hitUid && hitUid !== pointerDragTag.uid && !isTagDescendant(hitUid, pointerDragTag.uid) && row) {
       const rect = row.getBoundingClientRect();
+      const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+      const nextZone: "before" | "nest" | "after" = relY < 0.25 ? "before" : relY > 0.75 ? "after" : "nest";
+      if (dropTargetTagUid !== hitUid || dropTargetTagZone !== nextZone) {
+        if (tagNestExpandTimer) {
+          clearTimeout(tagNestExpandTimer);
+          tagNestExpandTimer = undefined;
+        }
+        if (nextZone === "nest") {
+          tagNestExpandTimer = setTimeout(() => {
+            expandedTags = { ...expandedTags, [hitUid]: true };
+          }, 550);
+        }
+      }
       dropTargetTagUid = hitUid;
-      dropTargetTagAfter = e.clientY >= rect.top + rect.height / 2;
+      dropTargetTagZone = nextZone;
     } else {
       dropTargetTagUid = null;
-      dropTargetTagAfter = false;
+      dropTargetTagZone = "before";
+      if (tagNestExpandTimer) {
+        clearTimeout(tagNestExpandTimer);
+        tagNestExpandTimer = undefined;
+      }
     }
   }
 
   function handleWindowPointerUp() {
     clearTagHoldTimer();
+    if (tagNestExpandTimer) {
+      clearTimeout(tagNestExpandTimer);
+      tagNestExpandTimer = undefined;
+    }
     if (!pointerDragTag) return;
     const drag = pointerDragTag;
     const tgtUid = dropTargetTagUid;
-    const insertAfter = dropTargetTagAfter;
+    const zone = dropTargetTagZone;
+    const toRoot = dropTargetTagRoot;
     pointerDragTag = null;
     draggedTagUid = null;
     dropTargetTagUid = null;
-    dropTargetTagAfter = false;
+    dropTargetTagZone = "before";
+    dropTargetTagRoot = false;
     if (drag.active) {
       suppressNextTagClickUid = drag.uid;
       setTimeout(() => {
         if (suppressNextTagClickUid === drag.uid) suppressNextTagClickUid = null;
       }, 280);
-      if (tgtUid && tgtUid !== drag.uid) {
-        void handleTagDropByUid(drag.uid, tgtUid, insertAfter);
+      if (toRoot) {
+        void handleTagMoveDrop(drag.uid, null, "root");
+      } else if (tgtUid && tgtUid !== drag.uid) {
+        void handleTagMoveDrop(drag.uid, tgtUid, zone);
       }
     }
   }
@@ -1360,14 +1450,20 @@
               </form>
             {/if}
             {#if tagsExpanded}
+              {#if pointerDragTag?.active && pointerDragTag.parentUid !== null}
+                <div class="tag-root-drop-zone" class:active={dropTargetTagRoot}>
+                  {isEn() ? "Drop here to move to root" : "Перетащите сюда → верхний уровень"}
+                </div>
+              {/if}
               <div class="nav-group">
                 {#each flatTags as node (node.tag.uid)}
                   <div
                     class="nav-item tag-tree-row"
                     class:active={isViewActive({ kind: "tag", uid: node.tag.uid })}
                     class:dragging={draggedTagUid === node.tag.uid}
-                    class:drop-target={dropTargetTagUid === node.tag.uid && !dropTargetTagAfter}
-                    class:drop-target-after={dropTargetTagUid === node.tag.uid && dropTargetTagAfter}
+                    class:drop-target={dropTargetTagUid === node.tag.uid && dropTargetTagZone === "before"}
+                    class:drop-target-nest={dropTargetTagUid === node.tag.uid && dropTargetTagZone === "nest"}
+                    class:drop-target-after={dropTargetTagUid === node.tag.uid && dropTargetTagZone === "after"}
                     data-tag-uid={node.tag.uid}
                     data-tag-parent={node.tag.parent_uid ?? ""}
                     style="padding-left: {4 + node.depth * 14}px;"
@@ -1836,7 +1932,7 @@
     z-index: 58;
     background: var(--bg-sidebar, var(--bg-elevated));
     border-right: 1px solid var(--border-default);
-    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.6);
+    box-shadow: none;
   }
   .rail {
     width: 48px;
@@ -2024,9 +2120,28 @@
     border-top: 2px solid var(--accent);
     background: var(--accent-soft);
   }
+  .tag-tree-row.drop-target-nest {
+    outline: 1.5px solid var(--accent);
+    outline-offset: -1.5px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
   .tag-tree-row.drop-target-after {
     border-bottom: 2px solid var(--accent);
     background: var(--accent-soft);
+  }
+  .tag-root-drop-zone {
+    margin: 2px 4px 4px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px dashed var(--accent-border);
+    font-size: 11px;
+    color: var(--ink-muted);
+    text-align: center;
+  }
+  .tag-root-drop-zone.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    border-style: solid;
   }
   .tag-drag-ghost {
     position: fixed;
@@ -2042,7 +2157,7 @@
     background: var(--bg-overlay);
     border: 1px solid var(--accent-border);
     color: var(--ink-primary);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   }
   .tree-chev {
     width: 16px;

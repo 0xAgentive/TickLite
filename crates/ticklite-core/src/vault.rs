@@ -69,14 +69,14 @@ impl Database {
                     priority, pinned, tags_text, tags_json, start_at, due_at, due_epoch_ms, all_day, timezone,
                     repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
                     created_at, updated_at, completed_at, deleted_at, vault_rel_path, ai_protected,
-                    jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode
+                    jedi_box, is_green, is_project, defer_until, last_rephrased_at, repeat_mode, folder_uid
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                     ?25, ?26, ?27, ?28, ?29,
                     ?30, ?31, ?32, ?33, ?34, ?35,
-                    ?36, ?37, ?38, ?39, ?40, ?41
+                    ?36, ?37, ?38, ?39, ?40, ?41, ?42
                  )
                  ON CONFLICT(uid) DO UPDATE SET
                     status=excluded.status, title=excluded.title, desc_text=excluded.desc_text,
@@ -95,7 +95,7 @@ impl Database {
                     vault_rel_path=excluded.vault_rel_path, ai_protected=excluded.ai_protected,
                     jedi_box=excluded.jedi_box, is_green=excluded.is_green, is_project=excluded.is_project,
                     defer_until=excluded.defer_until, last_rephrased_at=excluded.last_rephrased_at,
-                    repeat_mode=excluded.repeat_mode",
+                    repeat_mode=excluded.repeat_mode, folder_uid=excluded.folder_uid",
             )?;
             let mut stmt_del_chk = tx.prepare_cached("DELETE FROM checklist_items WHERE item_uid = ?1")?;
             let mut stmt_chk = tx.prepare_cached(
@@ -225,7 +225,8 @@ impl Database {
                             if it.is_project { 1 } else { 0 },
                             it.defer_until,
                             it.last_rephrased_at,
-                            it.repeat_mode
+                            it.repeat_mode,
+                            it.folder_uid
                         ])?;
 
                         stmt_del_chk.execute([&it.uid])?;
@@ -325,6 +326,27 @@ impl Database {
                                 if ref_dto.no_list_day { 1 } else { 0 },
                                 ref_dto.created_at,
                                 ref_dto.updated_at,
+                            ],
+                        )?;
+                    }
+                    PortableEntity::NoteFolder(nf) => {
+                        tx.execute(
+                            "INSERT INTO note_folders(uid, list_uid, parent_uid, name, sort_order, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                             ON CONFLICT(uid) DO UPDATE SET
+                               list_uid = excluded.list_uid,
+                               parent_uid = excluded.parent_uid,
+                               name = excluded.name,
+                               sort_order = excluded.sort_order,
+                               updated_at = excluded.updated_at",
+                            params![
+                                nf.uid,
+                                nf.list_uid,
+                                nf.parent_uid,
+                                nf.name,
+                                nf.sort_order.as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+                                nf.created_at,
+                                nf.updated_at,
                             ],
                         )?;
                     }
@@ -467,7 +489,8 @@ impl Database {
                         priority, pinned, tags_json, start_at, due_at, all_day, timezone,
                         repeat_rrule, reminders_json, progress, focus_sessions, sort_order,
                         created_at, updated_at, completed_at, deleted_at, vault_rel_path, COALESCE(ai_protected, 0),
-                        jedi_box, COALESCE(is_green, 0), COALESCE(is_project, 0), defer_until, last_rephrased_at, COALESCE(repeat_mode, 'calendar')
+                        jedi_box, COALESCE(is_green, 0), COALESCE(is_project, 0), defer_until, last_rephrased_at, COALESCE(repeat_mode, 'calendar'),
+                        folder_uid
                  FROM items",
             )?;
             let mut chk_stmt = self.conn.prepare(
@@ -526,6 +549,7 @@ impl Database {
                     defer_until: r.get(36).unwrap_or(None),
                     last_rephrased_at: r.get(37).unwrap_or(None),
                     repeat_mode: r.get::<_, String>(38).unwrap_or_else(|_| "calendar".into()),
+                    folder_uid: r.get(39).unwrap_or(None),
                 })
             })?;
 
@@ -665,6 +689,32 @@ impl Database {
                     no_list_day: r.get::<_, i64>(5).unwrap_or(0) != 0,
                     created_at: r.get(6)?,
                     updated_at: r.get(7)?,
+                }))
+            })?;
+            for row in rows {
+                let entity: PortableEntity = row?;
+                serde_json::to_writer(&mut writer, &entity)?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+        }
+
+        // 7. Note Folders (BL-191)
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT uid, list_uid, parent_uid, name, sort_order, created_at, updated_at
+                 FROM note_folders ORDER BY list_uid ASC, COALESCE(parent_uid, '') ASC, sort_order ASC, name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PortableEntity::NoteFolder(NoteFolderDto {
+                    uid: r.get(0)?,
+                    list_uid: r.get(1)?,
+                    parent_uid: r.get(2)?,
+                    name: r.get(3)?,
+                    sort_order: r.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    deleted_at: None,
                 }))
             })?;
             for row in rows {
@@ -1306,6 +1356,471 @@ impl Database {
             }
         }
         Ok(written)
+    }
+
+    // ========================================================================
+    // BL-192: Import .md / .txt / .pdf files & recursive folders into Notes
+    // ========================================================================
+
+    pub fn preview_note_folder_import(&self, dir_path: impl AsRef<Path>) -> Result<NoteFolderPreviewDto> {
+        let root = dir_path.as_ref();
+        anyhow::ensure!(root.is_dir(), "Папка не найдена: {}", root.display());
+        let mut folders = 0usize;
+        let mut md_files = 0usize;
+        let mut txt_files = 0usize;
+        let mut pdf_files = 0usize;
+        let mut skipped_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut sample_paths: Vec<String> = Vec::new();
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            depth: usize,
+            folders: &mut usize,
+            md_files: &mut usize,
+            txt_files: &mut usize,
+            pdf_files: &mut usize,
+            skipped_count: &mut usize,
+            total_bytes: &mut u64,
+            samples: &mut Vec<String>,
+        ) {
+            if depth > 32 {
+                *skipped_count += 1;
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if matches!(name.as_str(), ".git" | ".obsidian" | "node_modules" | "__MACOSX") || name.starts_with('.') {
+                    *skipped_count += 1;
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    *skipped_count += 1;
+                    continue;
+                };
+                if ft.is_symlink() {
+                    *skipped_count += 1;
+                    continue;
+                }
+                if ft.is_dir() {
+                    *folders += 1;
+                    walk(root, &p, depth + 1, folders, md_files, txt_files, pdf_files, skipped_count, total_bytes, samples);
+                } else if ft.is_file() {
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if matches!(ext.as_str(), "md" | "markdown" | "txt" | "pdf") {
+                        match ext.as_str() {
+                            "md" | "markdown" => *md_files += 1,
+                            "txt" => *txt_files += 1,
+                            "pdf" => *pdf_files += 1,
+                            _ => {}
+                        }
+                        if let Ok(m) = std::fs::metadata(&p) {
+                            *total_bytes += m.len();
+                        }
+                        if samples.len() < 12 {
+                            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                            samples.push(rel);
+                        }
+                    } else {
+                        *skipped_count += 1;
+                    }
+                }
+            }
+        }
+        walk(root, root, 0, &mut folders, &mut md_files, &mut txt_files, &mut pdf_files, &mut skipped_count, &mut total_bytes, &mut sample_paths);
+        Ok(NoteFolderPreviewDto {
+            root_dir: root.to_string_lossy().to_string(),
+            folder_count: folders,
+            md_count: md_files,
+            txt_count: txt_files,
+            pdf_count: pdf_files,
+            skipped_count,
+            total_bytes,
+            sample_paths,
+        })
+    }
+
+    fn parse_simple_frontmatter(raw: &str) -> (Option<String>, Vec<String>, String) {
+        let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
+        if !normalized.starts_with("---\n") {
+            return (None, Vec::new(), normalized);
+        }
+        let rest = &normalized[4..];
+        let Some(end_idx) = rest.find("\n---\n").or_else(|| rest.strip_suffix("\n---").map(|_| rest.len() - 4)) else {
+            return (None, Vec::new(), normalized);
+        };
+        let fm = &rest[..end_idx];
+        let body = if end_idx + 5 <= rest.len() {
+            rest[end_idx + 5..].trim_start_matches('\n').to_string()
+        } else {
+            String::new()
+        };
+        let mut title: Option<String> = None;
+        let mut tags: Vec<String> = Vec::new();
+        let mut in_tags = false;
+        for line in fm.lines() {
+            let trimmed = line.trim();
+            if in_tags {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let tg = item.trim().trim_matches('"').trim_matches('\'').trim_start_matches('#').trim();
+                    if !tg.is_empty() {
+                        tags.push(tg.to_string());
+                    }
+                    continue;
+                } else if !trimmed.is_empty() {
+                    in_tags = false;
+                }
+            }
+            if let Some(v) = trimmed.strip_prefix("title:") {
+                let tv = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !tv.is_empty() {
+                    title = Some(tv.to_string());
+                }
+            } else if let Some(v) = trimmed.strip_prefix("tags:") {
+                let tv = v.trim();
+                if tv.is_empty() {
+                    in_tags = true;
+                } else if tv.starts_with('[') && tv.ends_with(']') {
+                    for part in tv[1..tv.len() - 1].split(',') {
+                        let tg = part.trim().trim_matches('"').trim_matches('\'').trim_start_matches('#').trim();
+                        if !tg.is_empty() {
+                            tags.push(tg.to_string());
+                        }
+                    }
+                } else {
+                    for part in tv.split(',') {
+                        let tg = part.trim().trim_matches('"').trim_matches('\'').trim_start_matches('#').trim();
+                        if !tg.is_empty() {
+                            tags.push(tg.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        (title, tags, body)
+    }
+
+    fn resolve_note_import_target_list(&mut self, list_uid: Option<&str>) -> Result<String> {
+        if let Some(luid) = list_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let kind: Option<String> = self
+                .conn
+                .query_row("SELECT kind FROM lists WHERE uid = ?1", [luid], |r| r.get(0))
+                .optional()?;
+            if kind.as_deref() == Some("note") {
+                return Ok(luid.to_string());
+            }
+        }
+        let existing_note_list: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT uid FROM lists WHERE kind = 'note' ORDER BY COALESCE(sort_order, 0) ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(uid) = existing_note_list {
+            return Ok(uid);
+        }
+        let created = self.create_list("NOTES", Some("#6366f1"), Some("note"))?;
+        Ok(created.uid)
+    }
+
+    fn import_single_note_file(
+        &mut self,
+        file_path: &Path,
+        target_list_uid: &str,
+        target_folder_uid: Option<&str>,
+        data_dir: &Path,
+        extra_tags: &[String],
+        dup_policy: &str,
+        summary: &mut NoteImportSummaryDto,
+    ) -> Result<()> {
+        let ext = file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "md" | "markdown" | "txt" | "pdf") {
+            return Ok(());
+        }
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .trim()
+            .to_string();
+
+        let (title, mut tags, content, is_pdf) = if ext == "pdf" {
+            (stem.clone(), Vec::new(), None, true)
+        } else {
+            let bytes = std::fs::read(file_path)
+                .with_context(|| format!("reading note file {}", file_path.display()))?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let (fm_title, fm_tags, body) = Self::parse_simple_frontmatter(&text);
+            (fm_title.unwrap_or_else(|| stem.clone()), fm_tags, Some(body), false)
+        };
+        for tg in extra_tags {
+            let clean = tg.trim().trim_start_matches('#');
+            if !clean.is_empty() && !tags.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
+                tags.push(clean.to_string());
+            }
+        }
+
+        let existing_uid: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT uid FROM items
+                 WHERE list_uid = ?1 AND COALESCE(folder_uid, '') = ?2 AND status = 'open' AND title = ?3
+                 LIMIT 1",
+                params![target_list_uid, target_folder_uid.unwrap_or(""), &title],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let (effective_uid, effective_title) = match (existing_uid, dup_policy) {
+            (Some(_), "skip") => {
+                summary.skipped += 1;
+                return Ok(());
+            }
+            (Some(uid), "overwrite") => {
+                summary.notes_updated += 1;
+                (Some(uid), title)
+            }
+            (Some(_), _) => (None, format!("{title} (copy)")),
+            (None, _) => (None, title),
+        };
+
+        let is_new = effective_uid.is_none();
+        let saved = self.upsert_item(UpsertItemInput {
+            uid: effective_uid,
+            kind: Some("note".into()),
+            title: effective_title,
+            desc: None,
+            content,
+            list_uid: target_list_uid.to_string(),
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags,
+            start_at: None,
+            due_at: None,
+            all_day: Some(false),
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+        if let Some(fuid) = target_folder_uid {
+            let _ = self.set_item_folder(&saved.uid, Some(fuid))?;
+        }
+        if is_new {
+            summary.notes_created += 1;
+        }
+        if is_pdf {
+            self.attach_file_to_item(&saved.uid, file_path, data_dir)?;
+            summary.pdfs_imported += 1;
+        }
+        summary.created_uids.push(saved.uid);
+        Ok(())
+    }
+
+    pub fn import_note_files(
+        &mut self,
+        file_paths: &[PathBuf],
+        list_uid: Option<&str>,
+        folder_uid: Option<&str>,
+        data_dir: &Path,
+        extra_tags: &[String],
+        dup_policy: &str,
+    ) -> Result<NoteImportSummaryDto> {
+        let target_list = self.resolve_note_import_target_list(list_uid)?;
+        let mut summary = NoteImportSummaryDto {
+            target_list_uid: target_list.clone(),
+            ..Default::default()
+        };
+        for p in file_paths {
+            if let Err(e) = self.import_single_note_file(
+                p,
+                &target_list,
+                folder_uid,
+                data_dir,
+                extra_tags,
+                dup_policy,
+                &mut summary,
+            ) {
+                summary.errors.push(format!("{}: {e}", p.display()));
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn import_note_folder(
+        &mut self,
+        dir_path: impl AsRef<Path>,
+        list_uid: Option<&str>,
+        parent_folder_uid: Option<&str>,
+        data_dir: &Path,
+        extra_tags: &[String],
+        dup_policy: &str,
+    ) -> Result<NoteImportSummaryDto> {
+        let root = dir_path.as_ref();
+        anyhow::ensure!(root.is_dir(), "Папка не найдена: {}", root.display());
+        let target_list = self.resolve_note_import_target_list(list_uid)?;
+        let mut summary = NoteImportSummaryDto {
+            target_list_uid: target_list.clone(),
+            ..Default::default()
+        };
+        let mut folder_cache: HashMap<(Option<String>, String), String> = HashMap::new();
+        for f in self.list_note_folders(Some(&target_list))? {
+            folder_cache.insert((f.parent_uid, f.name.to_lowercase()), f.uid);
+        }
+
+        let root_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Imported");
+        let root_key = (parent_folder_uid.map(str::to_string), root_name.to_lowercase());
+        let root_folder_uid = if let Some(u) = folder_cache.get(&root_key) {
+            u.clone()
+        } else {
+            let nf = self.create_note_folder(&target_list, parent_folder_uid, root_name)?;
+            folder_cache.insert(root_key, nf.uid.clone());
+            summary.folders_created += 1;
+            nf.uid
+        };
+
+        fn walk_import(
+            db: &mut Database,
+            dir: &Path,
+            depth: usize,
+            cur_folder_uid: &str,
+            target_list: &str,
+            folder_cache: &mut HashMap<(Option<String>, String), String>,
+            data_dir: &Path,
+            extra_tags: &[String],
+            dup_policy: &str,
+            summary: &mut NoteImportSummaryDto,
+        ) -> Result<()> {
+            if depth > 32 {
+                summary.skipped += 1;
+                return Ok(());
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if matches!(name.as_str(), ".git" | ".obsidian" | "node_modules" | "__MACOSX") || name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                if ft.is_symlink() {
+                    summary.skipped += 1;
+                    continue;
+                }
+                if ft.is_dir() {
+                    let key = (Some(cur_folder_uid.to_string()), name.to_lowercase());
+                    let next_uid = if let Some(u) = folder_cache.get(&key) {
+                        u.clone()
+                    } else {
+                        let nf = db.create_note_folder(target_list, Some(cur_folder_uid), &name)?;
+                        folder_cache.insert(key, nf.uid.clone());
+                        summary.folders_created += 1;
+                        nf.uid
+                    };
+                    walk_import(db, &p, depth + 1, &next_uid, target_list, folder_cache, data_dir, extra_tags, dup_policy, summary)?;
+                } else if ft.is_file() {
+                    if let Err(e) = db.import_single_note_file(
+                        &p,
+                        target_list,
+                        Some(cur_folder_uid),
+                        data_dir,
+                        extra_tags,
+                        dup_policy,
+                        summary,
+                    ) {
+                        summary.errors.push(format!("{}: {e}", p.display()));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        walk_import(
+            self,
+            root,
+            0,
+            &root_folder_uid,
+            &target_list,
+            &mut folder_cache,
+            data_dir,
+            extra_tags,
+            dup_policy,
+            &mut summary,
+        )?;
+        Ok(summary)
+    }
+
+    pub fn import_note_text(
+        &mut self,
+        title: Option<&str>,
+        raw_text: &str,
+        list_uid: Option<&str>,
+        folder_uid: Option<&str>,
+        extra_tags: &[String],
+    ) -> Result<ItemDetailDto> {
+        let target_list = self.resolve_note_import_target_list(list_uid)?;
+        let (fm_title, mut tags, body) = Self::parse_simple_frontmatter(raw_text);
+        for tg in extra_tags {
+            let clean = tg.trim().trim_start_matches('#');
+            if !clean.is_empty() && !tags.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
+                tags.push(clean.to_string());
+            }
+        }
+        let derived_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(fm_title)
+            .or_else(|| {
+                body.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().trim_start_matches('#').trim().chars().take(80).collect::<String>())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Новая заметка".into());
+        let saved = self.upsert_item(UpsertItemInput {
+            uid: None,
+            kind: Some("note".into()),
+            title: derived_title,
+            desc: None,
+            content: Some(body),
+            list_uid: target_list,
+            section_uid: None,
+            parent_uid: None,
+            priority: Some("none".into()),
+            pinned: Some(false),
+            tags,
+            start_at: None,
+            due_at: None,
+            all_day: Some(false),
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })?;
+        if let Some(fuid) = folder_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(self.set_item_folder(&saved.uid, Some(fuid))?.unwrap_or(saved));
+        }
+        Ok(saved)
     }
 
     /// Formats any single task or note (including YAML frontmatter, body, checklists, subtasks, attachments)
@@ -4699,6 +5214,84 @@ mod tests {
         assert!(refl_md.is_file(), "expected {}", refl_md.display());
         let raw = std::fs::read_to_string(&refl_md).unwrap();
         assert!(raw.contains("Закрыл Итерацию 1 спокойно"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bl192_import_note_folder_and_jedi_metrics_unchanged() {
+        let tmp = std::env::temp_dir().join(format!("ticklite_note_imp_{}", Uuid::new_v4().simple()));
+        let src_dir = tmp.join("Pack");
+        let sub_dir = src_dir.join("Sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            src_dir.join("Doc1.md"),
+            "---\ntitle: \"Custom Title\"\ntags: [alpha, beta]\n---\n\n# Body\nHello world\n",
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("Plain.txt"), "Plain text note").unwrap();
+        std::fs::write(sub_dir.join("Sample.pdf"), b"%PDF-1.4\n%fake\n").unwrap();
+
+        let mut db = Database::open_in_memory("note-imp-test").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let inbox = db.default_inbox_uid().unwrap();
+        // Seed one task so Jedi metrics are non-trivial
+        db.upsert_item(UpsertItemInput {
+            uid: None,
+            kind: Some("task".into()),
+            title: "Task A".into(),
+            desc: None,
+            content: None,
+            list_uid: inbox,
+            section_uid: None,
+            parent_uid: None,
+            priority: None,
+            pinned: None,
+            tags: vec![],
+            start_at: None,
+            due_at: None,
+            all_day: None,
+            timezone: None,
+            repeat_rrule: None,
+            reminders: None,
+        })
+        .unwrap();
+        let notes = db.create_list("NOTES", Some("#6366f1"), Some("note")).unwrap();
+
+        let before = crate::jedi::compute_jedi_metrics(&db, None).unwrap();
+        let preview = db.preview_note_folder_import(&src_dir).unwrap();
+        assert_eq!(preview.folder_count, 1);
+        assert_eq!(preview.md_count, 1);
+        assert_eq!(preview.txt_count, 1);
+        assert_eq!(preview.pdf_count, 1);
+
+        let sum = db
+            .import_note_folder(&src_dir, Some(&notes.uid), None, &tmp, &["imported".into()], "skip")
+            .unwrap();
+        assert_eq!(sum.folders_created, 2);
+        assert_eq!(sum.notes_created, 3);
+        assert_eq!(sum.pdfs_imported, 1);
+        assert!(sum.errors.is_empty());
+
+        // Verify PDF attachment emitted op_log entry for cross-device sync
+        let ops = db.pending_ops(200).unwrap();
+        assert!(ops.iter().any(|(_, op)| op.entity_type == "attachment"));
+
+        // Jedi Constraint #4: importing .md/.txt/.pdf folder gives 0 change in task_days, inbox_days, net_delta_7d
+        let after = crate::jedi::compute_jedi_metrics(&db, None).unwrap();
+        assert_eq!(after.task_days, before.task_days);
+        assert_eq!(after.inbox_days.linear, before.inbox_days.linear);
+        assert_eq!(after.inbox_days.taguchi, before.inbox_days.taguchi);
+        assert_eq!(after.net_delta_7d.created_7d, before.net_delta_7d.created_7d);
+        assert_eq!(after.net_delta_7d.completed_7d, before.net_delta_7d.completed_7d);
+        assert_eq!(after.net_delta_7d.net_delta, before.net_delta_7d.net_delta);
+
+        // Second import with dup_policy = "skip" skips all 3
+        let sum2 = db
+            .import_note_folder(&src_dir, Some(&notes.uid), None, &tmp, &[], "skip")
+            .unwrap();
+        assert_eq!(sum2.skipped, 3);
+        assert_eq!(sum2.notes_created, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -12,9 +12,20 @@
   let toasts = $state<ToastOverlayPayload[]>([]);
   let hovered = $state(false);
   let busy = $state(false);
+  let editingActions = $state(false);
   let unlistenPush: UnlistenFn | null = null;
   let unlistenItems: UnlistenFn | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const ALL_QUICK_ACTIONS = [
+    "complete",
+    "snooze_15m",
+    "snooze_1h",
+    "snooze_3h",
+    "snooze_tomorrow",
+    "start_focus",
+    "wont_do",
+  ] as const;
 
   let current = $derived(toasts[0] ?? null);
 
@@ -23,10 +34,53 @@
       clearTimeout(timerId);
       timerId = null;
     }
-    if (!current || hovered) return;
+    if (!current || hovered || editingActions) return;
     timerId = setTimeout(() => {
       void dismissCurrent();
     }, 15000);
+  }
+
+  async function toggleActionsEditor(e: MouseEvent) {
+    e.stopPropagation();
+    editingActions = !editingActions;
+    if (editingActions) {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      await api.resizeToastOverlay(360);
+    } else {
+      await api.resizeToastOverlay(current?.desc_preview || (current?.checklist?.length ?? 0) > 0 || (current?.subtasks?.length ?? 0) > 0 ? 240 : 156);
+      scheduleAutoHide();
+    }
+  }
+
+  async function toggleQuickActionPref(actId: string) {
+    const curList = [...(store.appPrefs.notifications.quick_actions ?? ["complete", "snooze_15m", "snooze_1h"])];
+    const idx = curList.indexOf(actId as any);
+    let next: string[];
+    if (idx >= 0) {
+      if (curList.length <= 1) return;
+      next = curList.filter((x) => x !== actId);
+    } else {
+      next = [...curList.slice(0, 2), actId];
+    }
+    await store.saveAppPrefs({
+      notifications: { ...store.appPrefs.notifications, quick_actions: next as any },
+    });
+  }
+
+  async function moveQuickActionPref(actId: string, dir: -1 | 1) {
+    const curList = [...(store.appPrefs.notifications.quick_actions ?? ["complete", "snooze_15m", "snooze_1h"])];
+    const idx = curList.indexOf(actId as any);
+    const swapIdx = idx + dir;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= curList.length) return;
+    const tmp = curList[idx];
+    curList[idx] = curList[swapIdx];
+    curList[swapIdx] = tmp;
+    await store.saveAppPrefs({
+      notifications: { ...store.appPrefs.notifications, quick_actions: curList as any },
+    });
   }
 
   function playToastSound(payload: ToastOverlayPayload) {
@@ -70,6 +124,7 @@
   }
 
   async function dismissCurrent() {
+    editingActions = false;
     if (toasts.length <= 1) {
       toasts = [];
       if (timerId) {
@@ -293,16 +348,27 @@
           <span class="queue-pill">1/{toasts.length}</span>
         {/if}
       </div>
-      <button
-        class="toast-close"
-        onclick={(e) => {
-          e.stopPropagation();
-          void dismissCurrent();
-        }}
-        title={isEn() ? "Dismiss notification" : "Закрыть уведомление"}
-      >
-        <Icon name="close" size={13} />
-      </button>
+      <div style="display:inline-flex;align-items:center;gap:4px;">
+        <button
+          class="toast-close"
+          class:active-gear={editingActions}
+          onclick={(e) => void toggleActionsEditor(e)}
+          title={isEn() ? "Customize quick actions" : "Настроить быстрые кнопки"}
+          aria-label={isEn() ? "Customize quick actions" : "Настроить быстрые кнопки"}
+        >
+          <Icon name="settings" size={12} />
+        </button>
+        <button
+          class="toast-close"
+          onclick={(e) => {
+            e.stopPropagation();
+            void dismissCurrent();
+          }}
+          title={isEn() ? "Dismiss notification" : "Закрыть уведомление"}
+        >
+          <Icon name="close" size={13} />
+        </button>
+      </div>
     </div>
 
     <div class="toast-body" title={current.kind.startsWith("pomo") ? (isEn() ? "Click to open Pomodoro" : "Нажмите, чтобы открыть Помодоро") : (isEn() ? "Click to open" : "Нажмите, чтобы открыть")}>
@@ -400,6 +466,35 @@
         <button class="t-btn primary" disabled={busy} onclick={() => void dismissCurrent()}>{isEn() ? "Got it" : "Понятно"}</button>
       {/if}
     </div>
+    {#if editingActions}
+      {@const activeActs = store.appPrefs.notifications.quick_actions ?? ["complete", "snooze_15m", "snooze_1h"]}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="qa-editor" onclick={(e) => e.stopPropagation()}>
+        <div class="qa-ed-title">{isEn() ? "Quick actions (up to 3)" : "Быстрые кнопки (до 3)"}</div>
+        <div class="qa-ed-list">
+          {#each ALL_QUICK_ACTIONS as actId (actId)}
+            {@const pos = activeActs.indexOf(actId)}
+            <div class="qa-ed-row">
+              <label class="qa-ed-chk">
+                <input
+                  type="checkbox"
+                  checked={pos >= 0}
+                  onchange={() => void toggleQuickActionPref(actId)}
+                />
+                <span>{quickActionLabel(actId)}</span>
+              </label>
+              {#if pos >= 0}
+                <div class="qa-ed-move">
+                  <button type="button" disabled={pos === 0} onclick={() => void moveQuickActionPref(actId, -1)}>↑</button>
+                  <button type="button" disabled={pos === activeActs.length - 1} onclick={() => void moveQuickActionPref(actId, 1)}>↓</button>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
   {:else}
     <div class="toast-empty">
       <span>{isEn() ? "No active notifications" : "Нет активных уведомлений"}</span>
@@ -627,5 +722,60 @@
     justify-content: space-between;
     font-size: 12px;
     color: var(--ink-muted, #8e8c99);
+  }
+  .toast-close.active-gear {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .qa-editor {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .qa-ed-title {
+    font-weight: 600;
+    color: var(--ink-secondary);
+  }
+  .qa-ed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+  .qa-ed-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .qa-ed-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--ink-primary);
+  }
+  .qa-ed-move {
+    display: inline-flex;
+    gap: 3px;
+  }
+  .qa-ed-move button {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--ink-secondary);
+    cursor: pointer;
+    padding: 0;
+  }
+  .qa-ed-move button:disabled {
+    opacity: 0.35;
+    cursor: default;
   }
 </style>

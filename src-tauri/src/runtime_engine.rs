@@ -389,7 +389,8 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                     || evt.phase_finished == FocusPhase::Stopwatch
                 {
                     if let Ok(mut db) = state.db.lock() {
-                        if let Err(e) = db.record_focus_session(
+                        if let Err(e) = db.record_focus_session_with_id(
+                            evt.session_id.as_deref(),
                             evt.item_uid.as_deref(),
                             evt.duration_secs,
                             mode_str,
@@ -406,6 +407,33 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                             today_pomo = dc;
                             snap_opt = Some(focus.snapshot(tc, tm, dc, dm));
                         }
+                    }
+                }
+                {
+                    let rt_payload_opt = {
+                        let focus_opt = state.focus.lock().ok();
+                        let db_opt = state.db.lock().ok();
+                        if let (Some(f), Some(db)) = (focus_opt, db_opt) {
+                            if f.config.sync_across_devices {
+                                let dev_id = db.device_id().to_string();
+                                Some(f.export_runtime_sync_payload(
+                                    chrono::Utc::now().timestamp_millis(),
+                                    &dev_id,
+                                    &crate::local_device_name(),
+                                    "phase_complete",
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(rt_payload) = rt_payload_opt {
+                        if let Ok(mut db) = state.db.lock() {
+                            let _ = db.emit_focus_runtime_sync_op(&rt_payload);
+                        }
+                        let _ = app_bg.emit("focus:sync_needed", ());
                     }
                 }
                 if evt.phase_finished == FocusPhase::Focus {

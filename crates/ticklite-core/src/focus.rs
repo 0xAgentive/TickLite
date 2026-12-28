@@ -103,6 +103,16 @@ pub struct FocusSnapshot {
     pub completed_in_cycle: u32,
     pub linked_item_uid: Option<String>,
     pub linked_item_title: Option<String>,
+    #[serde(default)]
+    pub segment_elapsed_secs: u32,
+    #[serde(default)]
+    pub session_uid: String,
+    #[serde(default)]
+    pub segment_seq: u32,
+    #[serde(default)]
+    pub origin_device_id: Option<String>,
+    #[serde(default)]
+    pub origin_device_name: Option<String>,
     pub config: FocusConfig,
     pub total_sessions_all_time: i64,
     pub total_minutes_all_time: i64,
@@ -140,6 +150,45 @@ pub struct PersistedFocusState {
     pub linked_item_uid: Option<String>,
     pub linked_item_title: Option<String>,
     pub saved_at_epoch_secs: i64,
+    #[serde(default)]
+    pub session_uid: String,
+    #[serde(default)]
+    pub segment_seq: u32,
+    #[serde(default)]
+    pub segment_elapsed_secs: u32,
+    #[serde(default)]
+    pub origin_device_id: Option<String>,
+    #[serde(default)]
+    pub origin_device_name: Option<String>,
+}
+
+/// Transition-only cross-device Focus runtime sync payload (BL-186).
+/// Emitted into `op_log` ONLY on user/phase transitions (never on 1s/5s ticks).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FocusRuntimeSyncPayload {
+    pub session_uid: String,
+    #[serde(default)]
+    pub segment_seq: u32,
+    pub mode: FocusMode,
+    pub phase: FocusPhase,
+    pub running: bool,
+    pub target_secs: u32,
+    pub elapsed_at_anchor_secs: u32,
+    #[serde(default)]
+    pub segment_elapsed_at_anchor_secs: u32,
+    pub anchor_epoch_ms: i64,
+    #[serde(default)]
+    pub completed_in_cycle: u32,
+    #[serde(default)]
+    pub linked_item_uid: Option<String>,
+    #[serde(default)]
+    pub linked_item_title: Option<String>,
+    #[serde(default)]
+    pub origin_device_id: String,
+    #[serde(default)]
+    pub origin_device_name: String,
+    #[serde(default)]
+    pub transition_kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +198,11 @@ pub struct FocusCompletionEvent {
     pub duration_secs: u32,
     pub phase_finished: FocusPhase,
     pub transitions: Vec<FocusTransition>,
+    pub session_id: Option<String>,
+}
+
+fn gen_focus_session_uid() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
 }
 
 /// Pure Rust Pomodoro & Stopwatch state machine that runs inside the ~5-12 MB tray daemon
@@ -159,10 +213,15 @@ pub struct FocusStateMachine {
     pub phase: FocusPhase,
     pub running: bool,
     pub elapsed_secs: u32,
+    pub segment_elapsed_secs: u32,
+    pub session_uid: String,
+    pub segment_seq: u32,
     pub target_secs: u32,
     pub completed_in_cycle: u32,
     pub linked_item_uid: Option<String>,
     pub linked_item_title: Option<String>,
+    pub origin_device_id: Option<String>,
+    pub origin_device_name: Option<String>,
 }
 
 impl FocusStateMachine {
@@ -174,11 +233,39 @@ impl FocusStateMachine {
             phase: FocusPhase::Idle,
             running: false,
             elapsed_secs: 0,
+            segment_elapsed_secs: 0,
+            session_uid: String::new(),
+            segment_seq: 0,
             target_secs: target,
             completed_in_cycle: 0,
             linked_item_uid: None,
             linked_item_title: None,
+            origin_device_id: None,
+            origin_device_name: None,
         }
+    }
+
+    fn ensure_session_uid(&mut self) {
+        if self.session_uid.is_empty() {
+            self.session_uid = gen_focus_session_uid();
+            self.segment_seq = 0;
+        }
+    }
+
+    fn current_session_id(&self) -> Option<String> {
+        if self.session_uid.is_empty() {
+            None
+        } else {
+            Some(format!("fs_{}_{}", self.session_uid, self.segment_seq))
+        }
+    }
+
+    fn reset_session_tracking(&mut self) {
+        self.segment_elapsed_secs = 0;
+        self.session_uid.clear();
+        self.segment_seq = 0;
+        self.origin_device_id = None;
+        self.origin_device_name = None;
     }
 
     pub fn set_mode(&mut self, mode: FocusMode) -> Vec<FocusTransition> {
@@ -188,7 +275,7 @@ impl FocusStateMachine {
                 signal: FocusSignal::PomoStop,
                 item_uid: self.linked_item_uid.clone(),
                 item_title: self.linked_item_title.clone(),
-                duration_secs: self.elapsed_secs,
+                duration_secs: self.segment_elapsed_secs.max(self.elapsed_secs),
                 completed_in_cycle: self.completed_in_cycle,
             });
         }
@@ -196,6 +283,7 @@ impl FocusStateMachine {
         self.phase = FocusPhase::Idle;
         self.running = false;
         self.elapsed_secs = 0;
+        self.reset_session_tracking();
         self.target_secs = if mode == FocusMode::Pomodoro {
             self.config.pomo_minutes.max(1) * 60
         } else {
@@ -209,16 +297,18 @@ impl FocusStateMachine {
         mode: FocusMode,
         save: bool,
     ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
+        let seg_dur = self.segment_elapsed_secs;
         let saved_evt = if save
             && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch)
-            && self.elapsed_secs > 0
+            && seg_dur > 0
         {
             Some(FocusCompletionEvent {
                 item_uid: self.linked_item_uid.clone(),
                 mode: self.mode,
-                duration_secs: self.elapsed_secs,
+                duration_secs: seg_dur,
                 phase_finished: self.phase,
                 transitions: Vec::new(),
+                session_id: self.current_session_id(),
             })
         } else {
             None
@@ -227,31 +317,38 @@ impl FocusStateMachine {
         (saved_evt, transitions)
     }
 
+    /// Extracts ONLY the current task segment (`segment_elapsed_secs`), preserving
+    /// `elapsed_secs`, `remaining_secs`, and `running` so switching tasks never resets the countdown (BL-185).
     pub fn take_segment_if_meaningful(&mut self, min_secs: u32) -> Option<FocusCompletionEvent> {
         let is_work = matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch);
-        if !is_work || self.elapsed_secs < min_secs {
+        if !is_work || self.segment_elapsed_secs < min_secs {
             return None;
         }
-        let elapsed = self.elapsed_secs;
+        let seg_dur = self.segment_elapsed_secs;
+        let sid = self.current_session_id();
         let evt = FocusCompletionEvent {
             item_uid: self.linked_item_uid.clone(),
             mode: self.mode,
-            duration_secs: elapsed,
+            duration_secs: seg_dur,
             phase_finished: self.phase,
             transitions: Vec::new(),
+            session_id: sid,
         };
-        self.elapsed_secs = 0;
+        self.segment_elapsed_secs = 0;
+        self.segment_seq = self.segment_seq.saturating_add(1);
         Some(evt)
     }
 
     pub fn stop_with_save(&mut self, save: bool) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
-        let saved_evt = if save && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) && self.elapsed_secs > 0 {
+        let seg_dur = self.segment_elapsed_secs;
+        let saved_evt = if save && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) && seg_dur > 0 {
             Some(FocusCompletionEvent {
                 item_uid: self.linked_item_uid.clone(),
                 mode: self.mode,
-                duration_secs: self.elapsed_secs,
+                duration_secs: seg_dur,
                 phase_finished: self.phase,
                 transitions: Vec::new(),
+                session_id: self.current_session_id(),
             })
         } else {
             None
@@ -267,8 +364,15 @@ impl FocusStateMachine {
         min_save_secs: u32,
     ) -> Option<FocusCompletionEvent> {
         let changing_task = self.linked_item_uid != item_uid;
-        let saved = if changing_task && (self.running || self.elapsed_secs >= min_save_secs) {
-            self.take_segment_if_meaningful(min_save_secs)
+        let saved = if changing_task && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) {
+            if self.segment_elapsed_secs >= min_save_secs {
+                self.take_segment_if_meaningful(min_save_secs)
+            } else {
+                // Switching early (< min_save_secs): do not double-attribute previous tiny fragment to the new task.
+                self.segment_elapsed_secs = 0;
+                self.segment_seq = self.segment_seq.saturating_add(1);
+                None
+            }
         } else {
             None
         };
@@ -284,8 +388,14 @@ impl FocusStateMachine {
         min_save_secs: u32,
     ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
         let changing_task = item_uid.is_some() && self.linked_item_uid != item_uid;
-        let saved = if changing_task && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) {
-            self.take_segment_if_meaningful(min_save_secs)
+        let saved = if changing_task && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) && (self.running || self.elapsed_secs > 0) {
+            if self.segment_elapsed_secs >= min_save_secs {
+                self.take_segment_if_meaningful(min_save_secs)
+            } else {
+                self.segment_elapsed_secs = 0;
+                self.segment_seq = self.segment_seq.saturating_add(1);
+                None
+            }
         } else {
             None
         };
@@ -314,6 +424,11 @@ impl FocusStateMachine {
             self.mode = FocusMode::Pomodoro;
             self.phase = FocusPhase::Focus;
             self.elapsed_secs = 0;
+            self.segment_elapsed_secs = 0;
+            self.session_uid = gen_focus_session_uid();
+            self.segment_seq = 0;
+            self.origin_device_id = None;
+            self.origin_device_name = None;
             self.target_secs = self.config.pomo_minutes.max(1) * 60;
             transitions.push(FocusTransition {
                 signal: FocusSignal::PomoStart,
@@ -322,8 +437,11 @@ impl FocusStateMachine {
                 duration_secs: self.target_secs,
                 completed_in_cycle: self.completed_in_cycle,
             });
-        } else if !self.running && self.elapsed_secs == 0 {
-            self.emit_phase_start_transition(&mut transitions);
+        } else {
+            self.ensure_session_uid();
+            if !self.running && self.elapsed_secs == 0 {
+                self.emit_phase_start_transition(&mut transitions);
+            }
         }
         self.running = true;
         transitions
@@ -337,6 +455,11 @@ impl FocusStateMachine {
         self.mode = FocusMode::Stopwatch;
         self.phase = FocusPhase::Stopwatch;
         self.elapsed_secs = 0;
+        self.segment_elapsed_secs = 0;
+        self.session_uid = gen_focus_session_uid();
+        self.segment_seq = 0;
+        self.origin_device_id = None;
+        self.origin_device_name = None;
         self.target_secs = 0;
         self.running = true;
     }
@@ -415,6 +538,7 @@ impl FocusStateMachine {
         self.running = false;
         self.phase = FocusPhase::Idle;
         self.elapsed_secs = 0;
+        self.reset_session_tracking();
         self.target_secs = self.config.pomo_minutes.max(1) * 60;
         transitions
     }
@@ -428,6 +552,9 @@ impl FocusStateMachine {
         self.mode = FocusMode::Pomodoro;
         self.phase = FocusPhase::Focus;
         self.elapsed_secs = 0;
+        self.segment_elapsed_secs = 0;
+        self.session_uid = gen_focus_session_uid();
+        self.segment_seq = 0;
         self.target_secs = self.config.pomo_minutes.max(1) * 60;
         self.running = true;
         vec![
@@ -462,6 +589,7 @@ impl FocusStateMachine {
         self.running = false;
         self.phase = FocusPhase::Idle;
         self.elapsed_secs = 0;
+        self.reset_session_tracking();
         self.completed_in_cycle = 0;
         self.target_secs = self.config.pomo_minutes * 60;
         transitions
@@ -472,24 +600,27 @@ impl FocusStateMachine {
             self.reset();
             return None;
         }
-        let elapsed = self.elapsed_secs;
+        let seg_dur = self.segment_elapsed_secs;
+        let sid = self.current_session_id();
         let transitions = vec![FocusTransition {
             signal: FocusSignal::StopwatchEnd,
             item_uid: self.linked_item_uid.clone(),
             item_title: self.linked_item_title.clone(),
-            duration_secs: elapsed,
+            duration_secs: seg_dur,
             completed_in_cycle: self.completed_in_cycle,
         }];
         let evt = FocusCompletionEvent {
             item_uid: self.linked_item_uid.clone(),
             mode: FocusMode::Stopwatch,
-            duration_secs: elapsed,
+            duration_secs: seg_dur,
             phase_finished: FocusPhase::Stopwatch,
             transitions,
+            session_id: sid,
         };
         self.running = false;
         self.phase = FocusPhase::Idle;
         self.elapsed_secs = 0;
+        self.reset_session_tracking();
         self.target_secs = self.config.pomo_minutes * 60;
         Some(evt)
     }
@@ -500,6 +631,9 @@ impl FocusStateMachine {
             return None;
         }
         self.elapsed_secs = self.elapsed_secs.saturating_add(1);
+        if matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) {
+            self.segment_elapsed_secs = self.segment_elapsed_secs.saturating_add(1);
+        }
         if self.mode == FocusMode::Stopwatch {
             return None;
         }
@@ -509,6 +643,8 @@ impl FocusStateMachine {
 
         let finished = self.phase;
         let duration = self.target_secs;
+        let seg_duration = self.segment_elapsed_secs;
+        let sid = self.current_session_id();
         match finished {
             FocusPhase::Focus => {
                 self.completed_in_cycle = self.completed_in_cycle.saturating_add(1);
@@ -520,6 +656,7 @@ impl FocusStateMachine {
                     FocusPhase::ShortBreak
                 };
                 self.elapsed_secs = 0;
+                self.segment_elapsed_secs = 0;
                 self.target_secs = if is_long {
                     self.config.long_break_minutes.max(1) * 60
                 } else {
@@ -545,15 +682,19 @@ impl FocusStateMachine {
                 Some(FocusCompletionEvent {
                     item_uid: self.linked_item_uid.clone(),
                     mode: FocusMode::Pomodoro,
-                    duration_secs: duration,
+                    duration_secs: seg_duration,
                     phase_finished: finished,
                     transitions,
+                    session_id: sid,
                 })
             }
             FocusPhase::ShortBreak | FocusPhase::LongBreak => {
                 let was_long = finished == FocusPhase::LongBreak;
                 self.phase = FocusPhase::Focus;
                 self.elapsed_secs = 0;
+                self.segment_elapsed_secs = 0;
+                self.session_uid = gen_focus_session_uid();
+                self.segment_seq = 0;
                 self.target_secs = self.config.pomo_minutes.max(1) * 60;
                 self.running = self.config.auto_pomo;
                 let mut transitions = vec![FocusTransition {
@@ -578,6 +719,7 @@ impl FocusStateMachine {
                     duration_secs: duration,
                     phase_finished: finished,
                     transitions,
+                    session_id: None,
                 })
             }
             FocusPhase::Idle | FocusPhase::Stopwatch => None,
@@ -595,7 +737,82 @@ impl FocusStateMachine {
             linked_item_uid: self.linked_item_uid.clone(),
             linked_item_title: self.linked_item_title.clone(),
             saved_at_epoch_secs: now_epoch_secs,
+            session_uid: self.session_uid.clone(),
+            segment_seq: self.segment_seq,
+            segment_elapsed_secs: self.segment_elapsed_secs,
+            origin_device_id: self.origin_device_id.clone(),
+            origin_device_name: self.origin_device_name.clone(),
         }
+    }
+
+    pub fn export_runtime_sync_payload(
+        &self,
+        now_epoch_ms: i64,
+        origin_device_id: &str,
+        origin_device_name: &str,
+        transition_kind: &str,
+    ) -> FocusRuntimeSyncPayload {
+        FocusRuntimeSyncPayload {
+            session_uid: self.session_uid.clone(),
+            segment_seq: self.segment_seq,
+            mode: self.mode,
+            phase: self.phase,
+            running: self.running,
+            target_secs: self.target_secs,
+            elapsed_at_anchor_secs: self.elapsed_secs,
+            segment_elapsed_at_anchor_secs: self.segment_elapsed_secs,
+            anchor_epoch_ms: now_epoch_ms,
+            completed_in_cycle: self.completed_in_cycle,
+            linked_item_uid: self.linked_item_uid.clone(),
+            linked_item_title: self.linked_item_title.clone(),
+            origin_device_id: origin_device_id.to_string(),
+            origin_device_name: origin_device_name.to_string(),
+            transition_kind: transition_kind.to_string(),
+        }
+    }
+
+    /// Rehydrates timer state from a peer's `focus_runtime` transition op (BL-186).
+    /// Returns `true` when transitioning from active Focus to Idle (remote Stop), so the desktop
+    /// shell can restore `FOCUS_TUNNEL_SNAPSHOT` without spawning a duplicate Pomodoro Summary.
+    pub fn apply_remote_runtime_sync(
+        &mut self,
+        payload: &FocusRuntimeSyncPayload,
+        now_epoch_ms: i64,
+    ) -> bool {
+        let was_active_focus = self.phase == FocusPhase::Focus && (self.running || self.elapsed_secs > 0);
+        let delta_secs = if payload.running {
+            ((now_epoch_ms.saturating_sub(payload.anchor_epoch_ms)).max(0) / 1000) as u32
+        } else {
+            0
+        };
+        let mut next_elapsed = payload.elapsed_at_anchor_secs.saturating_add(delta_secs);
+        let mut next_seg = payload.segment_elapsed_at_anchor_secs.saturating_add(delta_secs);
+        if payload.mode == FocusMode::Pomodoro && payload.target_secs > 0 {
+            if next_elapsed > payload.target_secs {
+                next_elapsed = payload.target_secs;
+            }
+            if next_seg > payload.target_secs {
+                next_seg = payload.target_secs;
+            }
+        }
+        self.mode = payload.mode;
+        self.phase = payload.phase;
+        self.running = payload.running && !(payload.mode == FocusMode::Pomodoro && payload.target_secs > 0 && next_elapsed >= payload.target_secs);
+        self.elapsed_secs = if payload.phase == FocusPhase::Idle { 0 } else { next_elapsed };
+        self.segment_elapsed_secs = if payload.phase == FocusPhase::Idle { 0 } else { next_seg };
+        self.target_secs = if payload.target_secs > 0 || payload.mode == FocusMode::Stopwatch {
+            payload.target_secs
+        } else {
+            self.config.pomo_minutes.max(1) * 60
+        };
+        self.completed_in_cycle = payload.completed_in_cycle;
+        self.session_uid = payload.session_uid.clone();
+        self.segment_seq = payload.segment_seq;
+        self.linked_item_uid = payload.linked_item_uid.clone();
+        self.linked_item_title = payload.linked_item_title.clone();
+        self.origin_device_id = Some(payload.origin_device_id.clone()).filter(|s| !s.is_empty());
+        self.origin_device_name = Some(payload.origin_device_name.clone()).filter(|s| !s.is_empty());
+        was_active_focus && payload.phase == FocusPhase::Idle
     }
 
     /// Restores timer state after restart or forced process kill using wall-clock delta.
@@ -629,10 +846,16 @@ impl FocusStateMachine {
                 self.completed_in_cycle = state.completed_in_cycle;
                 self.linked_item_uid = state.linked_item_uid;
                 self.linked_item_title = state.linked_item_title;
+                self.session_uid = state.session_uid;
+                self.segment_seq = state.segment_seq;
+                self.segment_elapsed_secs = state.segment_elapsed_secs.min(state.elapsed_secs);
+                self.origin_device_id = state.origin_device_id;
+                self.origin_device_name = state.origin_device_name;
             } else {
                 self.running = false;
                 self.phase = FocusPhase::Idle;
                 self.elapsed_secs = 0;
+                self.reset_session_tracking();
                 self.target_secs = self.config.pomo_minutes * 60;
             }
             return None;
@@ -645,11 +868,17 @@ impl FocusStateMachine {
             self.completed_in_cycle = state.completed_in_cycle;
             self.linked_item_uid = state.linked_item_uid;
             self.linked_item_title = state.linked_item_title;
+            self.session_uid = state.session_uid;
+            self.segment_seq = state.segment_seq;
+            self.origin_device_id = state.origin_device_id;
+            self.origin_device_name = state.origin_device_name;
             if delta <= 8 * 3600 {
                 self.elapsed_secs = state.elapsed_secs.saturating_add(delta as u32);
+                self.segment_elapsed_secs = state.segment_elapsed_secs.saturating_add(delta as u32);
                 self.running = true;
             } else {
                 self.elapsed_secs = state.elapsed_secs;
+                self.segment_elapsed_secs = state.segment_elapsed_secs;
                 self.running = false;
             }
             return None;
@@ -660,6 +889,7 @@ impl FocusStateMachine {
             self.running = false;
             self.phase = FocusPhase::Idle;
             self.elapsed_secs = 0;
+            self.reset_session_tracking();
             self.completed_in_cycle = 0;
             self.target_secs = self.config.pomo_minutes * 60;
             return None;
@@ -675,10 +905,15 @@ impl FocusStateMachine {
         self.completed_in_cycle = state.completed_in_cycle;
         self.linked_item_uid = state.linked_item_uid;
         self.linked_item_title = state.linked_item_title;
+        self.session_uid = state.session_uid;
+        self.segment_seq = state.segment_seq;
+        self.origin_device_id = state.origin_device_id;
+        self.origin_device_name = state.origin_device_name;
 
         if total_elapsed < target as u64 {
             self.phase = state.phase;
             self.elapsed_secs = total_elapsed as u32;
+            self.segment_elapsed_secs = state.segment_elapsed_secs.saturating_add(delta as u32).min(self.elapsed_secs);
             self.target_secs = target;
             self.running = true;
             return None;
@@ -738,10 +973,12 @@ impl FocusStateMachine {
                 let evt = FocusCompletionEvent {
                     item_uid: self.linked_item_uid.clone(),
                     mode: FocusMode::Pomodoro,
-                    duration_secs: target,
+                    duration_secs: if self.segment_elapsed_secs > 0 { self.segment_elapsed_secs } else { target },
                     phase_finished: FocusPhase::Focus,
                     transitions,
+                    session_id: self.current_session_id(),
                 };
+                self.segment_elapsed_secs = 0;
                 Some(evt)
             }
             FocusPhase::ShortBreak | FocusPhase::LongBreak => {
@@ -783,6 +1020,11 @@ impl FocusStateMachine {
             completed_in_cycle: self.completed_in_cycle,
             linked_item_uid: self.linked_item_uid.clone(),
             linked_item_title: self.linked_item_title.clone(),
+            segment_elapsed_secs: self.segment_elapsed_secs,
+            session_uid: self.session_uid.clone(),
+            segment_seq: self.segment_seq,
+            origin_device_id: self.origin_device_id.clone(),
+            origin_device_name: self.origin_device_name.clone(),
             config: self.config.clone(),
             total_sessions_all_time,
             total_minutes_all_time,
@@ -836,6 +1078,78 @@ mod tests {
             sm.tick_one_sec();
         }
         assert_eq!(sm.phase, FocusPhase::LongBreak);
+    }
+
+    #[test]
+    fn bl185_multi_switch_preserves_countdown_and_splits_segments_without_double_count() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 25; // 1500s
+        let mut sm = FocusStateMachine::new(cfg);
+
+        sm.start_focus_with_segment(Some("task_a".into()), Some("Task A".into()), 60);
+        for _ in 0..180 {
+            assert!(sm.tick_one_sec().is_none());
+        }
+        assert_eq!(sm.target_secs - sm.elapsed_secs, 1320); // 22:00 left
+
+        // Click Pomo on Task B -> saves 180s to Task A, keeps 22:00 countdown running!
+        let (saved_a, _) = sm.start_focus_with_segment(Some("task_b".into()), Some("Task B".into()), 60);
+        let seg_a = saved_a.expect("Task A segment saved");
+        assert_eq!(seg_a.item_uid.as_deref(), Some("task_a"));
+        assert_eq!(seg_a.duration_secs, 180);
+        assert!(sm.running);
+        assert_eq!(sm.elapsed_secs, 180);
+        assert_eq!(sm.segment_elapsed_secs, 0);
+        assert_eq!(sm.linked_item_uid.as_deref(), Some("task_b"));
+
+        // Work 240s on Task B, then switch via switch_task_with_segment to Task C
+        for _ in 0..240 {
+            assert!(sm.tick_one_sec().is_none());
+        }
+        let seg_b = sm.switch_task_with_segment(Some("task_c".into()), Some("Task C".into()), 60).expect("Task B segment");
+        assert_eq!(seg_b.item_uid.as_deref(), Some("task_b"));
+        assert_eq!(seg_b.duration_secs, 240);
+        assert_ne!(seg_a.session_id, seg_b.session_id);
+        assert_eq!(sm.target_secs - sm.elapsed_secs, 1080); // 18:00 left
+
+        // Finish remaining 1080s on Task C
+        let mut final_evt = None;
+        for _ in 0..1080 {
+            if let Some(e) = sm.tick_one_sec() {
+                final_evt = Some(e);
+            }
+        }
+        let seg_c = final_evt.expect("Task C completes block");
+        assert_eq!(seg_c.item_uid.as_deref(), Some("task_c"));
+        assert_eq!(seg_c.duration_secs, 1080);
+        assert_eq!(seg_a.duration_secs + seg_b.duration_secs + seg_c.duration_secs, 1500);
+    }
+
+    #[test]
+    fn bl186_remote_runtime_sync_extrapolates_and_detects_remote_stop() {
+        let cfg = FocusConfig::default();
+        let mut peer_a = FocusStateMachine::new(cfg.clone());
+        peer_a.start_focus(Some("t1".into()), Some("Remote Task".into()));
+        for _ in 0..120 {
+            peer_a.tick_one_sec();
+        }
+        let payload = peer_a.export_runtime_sync_payload(1_000_000, "dev-pc", "Desktop", "start");
+
+        let mut peer_b = FocusStateMachine::new(cfg);
+        let stopped = peer_b.apply_remote_runtime_sync(&payload, 1_045_000); // 45s later
+        assert!(!stopped);
+        assert!(peer_b.running);
+        assert_eq!(peer_b.elapsed_secs, 165);
+        assert_eq!(peer_b.target_secs - peer_b.elapsed_secs, 1500 - 165);
+        assert_eq!(peer_b.origin_device_name.as_deref(), Some("Desktop"));
+        assert_eq!(peer_b.session_uid, peer_a.session_uid);
+
+        peer_a.stop_series();
+        let stop_payload = peer_a.export_runtime_sync_payload(1_060_000, "dev-pc", "Desktop", "stop");
+        let stopped_now = peer_b.apply_remote_runtime_sync(&stop_payload, 1_061_000);
+        assert!(stopped_now, "must signal remote Focus -> Idle stop for Focus Tunnel restore");
+        assert_eq!(peer_b.phase, FocusPhase::Idle);
+        assert!(!peer_b.running);
     }
 
     #[test]
@@ -1083,8 +1397,10 @@ mod tests {
             .expect("must save Task A segment >= 60s");
         assert_eq!(seg1.item_uid.as_deref(), Some("a"));
         assert_eq!(seg1.duration_secs, 180);
-        // Elapsed resets to 0 so Task B does not double-count Task A's 180s
-        assert_eq!(sm.elapsed_secs, 0);
+        // BL-185: Countdown elapsed_secs stays at 180 while segment_elapsed_secs resets to 0
+        // so Task B does not double-count Task A's 180s.
+        assert_eq!(sm.elapsed_secs, 180);
+        assert_eq!(sm.segment_elapsed_secs, 0);
         assert!(sm.running);
         assert_eq!(sm.linked_item_uid.as_deref(), Some("b"));
 

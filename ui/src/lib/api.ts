@@ -126,6 +126,40 @@ export interface ItemSummaryDto {
   defer_until?: number | null;
   last_rephrased_at?: number | null;
   repeat_mode?: "calendar" | "after_completion" | string;
+  folder_uid?: string | null;
+}
+
+export interface NoteFolderDto {
+  uid: string;
+  list_uid: string;
+  parent_uid: string | null;
+  name: string;
+  sort_order: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  deleted_at?: string | null;
+}
+
+export interface NoteFolderPreviewDto {
+  root_dir: string;
+  folder_count: number;
+  md_count: number;
+  txt_count: number;
+  pdf_count: number;
+  skipped_count: number;
+  total_bytes: number;
+  sample_paths: string[];
+}
+
+export interface NoteImportSummaryDto {
+  target_list_uid: string;
+  folders_created: number;
+  notes_created: number;
+  notes_updated: number;
+  pdfs_imported: number;
+  skipped: number;
+  errors: string[];
+  created_uids: string[];
 }
 
 export interface ItemParentCrumbDto {
@@ -171,6 +205,7 @@ export interface ItemDetailDto {
   defer_until?: number | null;
   last_rephrased_at?: number | null;
   repeat_mode?: "calendar" | "after_completion" | string;
+  folder_uid?: string | null;
 }
 
 export interface SidebarCountsDto {
@@ -271,6 +306,11 @@ export interface FocusSnapshot {
   completed_in_cycle: number;
   linked_item_uid: string | null;
   linked_item_title: string | null;
+  segment_elapsed_secs?: number;
+  session_uid?: string;
+  segment_seq?: number;
+  origin_device_id?: string | null;
+  origin_device_name?: string | null;
   config: FocusConfig;
   total_sessions_all_time: number;
   total_minutes_all_time: number;
@@ -3761,6 +3801,20 @@ export const api = {
   toggleJediFocusTunnel,
   getJediFocusTunnelState,
   getJediGmailMailDays,
+  moveTag,
+  listNoteFolders,
+  createNoteFolder,
+  renameNoteFolder,
+  moveNoteFolder,
+  deleteNoteFolder,
+  setItemFolder,
+  previewNoteFolderImport,
+  importNoteFiles,
+  importNoteFolder,
+  importNoteText,
+  readAttachmentBytes,
+  writeBinaryFile,
+  resizeToastOverlay,
 };
 
 let previewHabitsCache: HabitViewDto[] = [
@@ -4452,4 +4506,184 @@ export async function getJediGmailMailDays(forceRefresh = false): Promise<GmailM
     };
   }
   return await invoke<GmailMailDaysDto>("get_jedi_gmail_mail_days_cmd", { forceRefresh });
+}
+
+export async function moveTag(
+  uid: string,
+  newParentUid: string | null,
+  orderedSiblingUids: string[],
+): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return await invoke<boolean>("move_tag", {
+    uid,
+    newParentUid,
+    orderedSiblingUids,
+  });
+}
+
+let previewNoteFolders: NoteFolderDto[] = [];
+
+export async function listNoteFolders(listUid?: string | null): Promise<NoteFolderDto[]> {
+  if (!isTauriRuntime()) {
+    return listUid
+      ? previewNoteFolders.filter((f) => f.list_uid === listUid && !f.deleted_at)
+      : previewNoteFolders.filter((f) => !f.deleted_at);
+  }
+  return await invoke<NoteFolderDto[]>("list_note_folders", { listUid: listUid ?? null });
+}
+
+export async function createNoteFolder(
+  listUid: string,
+  parentUid: string | null,
+  name: string,
+): Promise<NoteFolderDto> {
+  if (!isTauriRuntime()) {
+    const now = new Date().toISOString();
+    const created: NoteFolderDto = {
+      uid: `nf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      list_uid: listUid,
+      parent_uid: parentUid ?? null,
+      name: name.trim(),
+      sort_order: String(previewNoteFolders.length * 1024),
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
+    previewNoteFolders = [...previewNoteFolders, created];
+    return created;
+  }
+  return await invoke<NoteFolderDto>("create_note_folder", { listUid, parentUid, name });
+}
+
+export async function renameNoteFolder(uid: string, name: string): Promise<NoteFolderDto | null> {
+  if (!isTauriRuntime()) {
+    let found: NoteFolderDto | null = null;
+    previewNoteFolders = previewNoteFolders.map((f) => {
+      if (f.uid === uid) {
+        found = { ...f, name: name.trim(), updated_at: new Date().toISOString() };
+        return found;
+      }
+      return f;
+    });
+    return found;
+  }
+  return await invoke<NoteFolderDto | null>("rename_note_folder", { uid, name });
+}
+
+export async function moveNoteFolder(
+  uid: string,
+  newParentUid: string | null,
+  sortOrder?: number | null,
+): Promise<NoteFolderDto | null> {
+  if (!isTauriRuntime()) {
+    let found: NoteFolderDto | null = null;
+    previewNoteFolders = previewNoteFolders.map((f) => {
+      if (f.uid === uid) {
+        found = {
+          ...f,
+          parent_uid: newParentUid ?? null,
+          sort_order: sortOrder != null ? String(sortOrder) : f.sort_order,
+          updated_at: new Date().toISOString(),
+        };
+        return found;
+      }
+      return f;
+    });
+    return found;
+  }
+  return await invoke<NoteFolderDto | null>("move_note_folder", {
+    uid,
+    newParentUid,
+    sortOrder: sortOrder ?? null,
+  });
+}
+
+export async function deleteNoteFolder(uid: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const target = previewNoteFolders.find((f) => f.uid === uid);
+    const parent = target?.parent_uid ?? null;
+    previewNoteFolders = previewNoteFolders
+      .filter((f) => f.uid !== uid)
+      .map((f) => (f.parent_uid === uid ? { ...f, parent_uid: parent } : f));
+    return true;
+  }
+  return await invoke<boolean>("delete_note_folder", { uid });
+}
+
+export async function setItemFolder(
+  itemUid: string,
+  folderUid: string | null,
+): Promise<ItemDetailDto | null> {
+  if (!isTauriRuntime()) {
+    const it = previewItems.find((x) => x.uid === itemUid);
+    if (it) it.folder_uid = folderUid ?? null;
+    return null;
+  }
+  return await invoke<ItemDetailDto | null>("set_item_folder", { itemUid, folderUid });
+}
+
+export async function previewNoteFolderImport(dirPath: string): Promise<NoteFolderPreviewDto> {
+  return await invoke<NoteFolderPreviewDto>("preview_note_folder_import_cmd", { dirPath });
+}
+
+export async function importNoteFiles(args: {
+  filePaths: string[];
+  listUid?: string | null;
+  folderUid?: string | null;
+  extraTags?: string[];
+  dupPolicy?: "skip" | "overwrite" | "copy";
+}): Promise<NoteImportSummaryDto> {
+  return await invoke<NoteImportSummaryDto>("import_note_files_cmd", {
+    filePaths: args.filePaths,
+    listUid: args.listUid ?? null,
+    folderUid: args.folderUid ?? null,
+    extraTags: args.extraTags ?? [],
+    dupPolicy: args.dupPolicy ?? "skip",
+  });
+}
+
+export async function importNoteFolder(args: {
+  dirPath: string;
+  listUid?: string | null;
+  parentFolderUid?: string | null;
+  extraTags?: string[];
+  dupPolicy?: "skip" | "overwrite" | "copy";
+}): Promise<NoteImportSummaryDto> {
+  return await invoke<NoteImportSummaryDto>("import_note_folder_cmd", {
+    dirPath: args.dirPath,
+    listUid: args.listUid ?? null,
+    parentFolderUid: args.parentFolderUid ?? null,
+    extraTags: args.extraTags ?? [],
+    dupPolicy: args.dupPolicy ?? "skip",
+  });
+}
+
+export async function importNoteText(args: {
+  title?: string | null;
+  rawText: string;
+  listUid?: string | null;
+  folderUid?: string | null;
+  extraTags?: string[];
+}): Promise<ItemDetailDto> {
+  return await invoke<ItemDetailDto>("import_note_text_cmd", {
+    title: args.title ?? null,
+    rawText: args.rawText,
+    listUid: args.listUid ?? null,
+    folderUid: args.folderUid ?? null,
+    extraTags: args.extraTags ?? [],
+  });
+}
+
+export async function readAttachmentBytes(itemUid: string, attId: string): Promise<Uint8Array> {
+  const arr = await invoke<number[]>("read_attachment_bytes_cmd", { itemUid, attId });
+  return new Uint8Array(arr);
+}
+
+export async function writeBinaryFile(path: string, bytes: Uint8Array): Promise<void> {
+  await invoke<void>("write_binary_file_cmd", { path, bytes: Array.from(bytes) });
+}
+
+export async function resizeToastOverlay(heightLogical: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("resize_toast_overlay", { heightLogical });
 }

@@ -269,6 +269,9 @@
       void refreshNextMeetingHint();
       void hydrateJediPomoState();
     }
+    if (active && store.focus?.config?.sync_across_devices && store.syncConfigured) {
+      void store.runSyncNow(false);
+    }
   });
 
   async function setPomoDurationMins(mins: number) {
@@ -783,6 +786,11 @@
             {:else}{t("focusPhase")} · {f.config.pomo_minutes}{t("focusMinutesShort")}
             {/if}
           </div>
+          {#if f.origin_device_name && f.phase !== "idle"}
+            <div class="pomo-synced-pill">
+              {t("syncedFromDevice").replace("{device}", f.origin_device_name)}
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -1657,9 +1665,22 @@
   }
   .clock-display {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    min-width: 148px;
+    text-align: center;
     font-size: 46px;
     font-weight: 700;
     color: var(--ink-primary);
+  }
+  .pomo-synced-pill {
+    margin-top: 2px;
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    white-space: nowrap;
   }
   .phase-sub {
     font-size: 12px;
@@ -2079,7 +2100,7 @@
     background: var(--bg-void, #0d0d14);
   }
   .jedi-aux-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .jedi-aux-clock { font-size: 20px; font-weight: 700; color: var(--accent-text); }
+  .jedi-aux-clock { font-size: 20px; font-weight: 700; color: var(--accent-text); font-variant-numeric: tabular-nums; min-width: 68px; text-align: center; display: inline-block; }
   .relax-step-txt { margin: 0; font-size: 14px; line-height: 1.5; color: var(--ink-primary); font-style: italic; }
   .subj-res-box {
     margin-top: 8px;

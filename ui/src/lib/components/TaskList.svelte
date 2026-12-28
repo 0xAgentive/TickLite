@@ -21,6 +21,7 @@
   import RecurrencePicker from "./RecurrencePicker.svelte";
   import DateTimePicker from "./DateTimePicker.svelte";
   import HabitQuickModals from "./HabitQuickModals.svelte";
+  import NoteFolderTree from "./NoteFolderTree.svelte";
   import Icon from "./Icon.svelte";
   import { checkRadishOverlap, detectTrapVerb, isBannerBlindMs, kanoEmoji, parseBracketStep } from "../jedi";
 
@@ -460,11 +461,68 @@
   let qaPriority = $state<string>("none");
   let qaTags = $state<string[]>([]);
   let qaListUid = $state<string | null>(null);
+  let qaFolderUid = $state<string | null>(null);
   let qaSectionUid = $state<string | null>(null);
   let qaGroupChipLabel = $state<string | null>(null);
   let qaRepeatRrule = $state<string | null>(null);
   let qaPicker = $state<"date" | "prio" | "tags" | "list" | "repeat" | "tpl" | null>(null);
+  let qaTagQuery = $state("");
+  let qaListQuery = $state("");
   let qaCustomDate = $state("");
+
+  $effect(() => {
+    if (qaPicker !== "tags") qaTagQuery = "";
+    if (qaPicker !== "list") qaListQuery = "";
+  });
+
+  let activeListObj = $derived.by(() => {
+    const view = store.currentView;
+    if (view.kind !== "list") return null;
+    return (store.sidebar?.lists ?? []).find((l) => l.uid === view.uid) ?? null;
+  });
+  let isNoteListView = $derived(Boolean(activeListObj?.kind === "note"));
+
+  let normalizedQaTagQuery = $derived(qaTagQuery.trim().replace(/^#+/, "").trim());
+  let filteredQaTags = $derived.by(() => {
+    const q = normalizedQaTagQuery.toLowerCase();
+    const all = store.sidebar?.tags ?? [];
+    if (!q) return all;
+    return all.filter((tg) => tg.label.toLowerCase().includes(q));
+  });
+  let qaTagExactMatch = $derived(
+    normalizedQaTagQuery.length > 0 &&
+      (store.sidebar?.tags ?? []).some((tg) => tg.label.toLowerCase() === normalizedQaTagQuery.toLowerCase()),
+  );
+
+  let normalizedQaListQuery = $derived(qaListQuery.trim());
+  let filteredQaLists = $derived.by(() => {
+    const q = normalizedQaListQuery.toLowerCase();
+    const all = store.sidebar?.lists ?? [];
+    if (!q) return all;
+    return all.filter((lst) => lst.name.toLowerCase().includes(q));
+  });
+  let qaListExactMatch = $derived(
+    normalizedQaListQuery.length > 0 &&
+      (store.sidebar?.lists ?? []).some((lst) => lst.name.toLowerCase() === normalizedQaListQuery.toLowerCase()),
+  );
+  let filteredQaNoteFolders = $derived.by(() => {
+    if (!isNoteListView || !activeListObj) return [];
+    const q = normalizedQaListQuery.toLowerCase();
+    const all = (store.noteFolders ?? []).filter((f) => f.list_uid === activeListObj.uid && !f.deleted_at);
+    if (!q) return all;
+    return all.filter((f) => f.name.toLowerCase().includes(q));
+  });
+  let qaFolderExactMatch = $derived(
+    isNoteListView &&
+      Boolean(activeListObj) &&
+      normalizedQaListQuery.length > 0 &&
+      (store.noteFolders ?? []).some(
+        (f) =>
+          f.list_uid === activeListObj!.uid &&
+          !f.deleted_at &&
+          f.name.toLowerCase() === normalizedQaListQuery.toLowerCase(),
+      ),
+  );
   let effectiveRowHeight = $derived(store.appPrefs.display_density === "comfortable" ? 50 : ROW_HEIGHT);
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -1359,6 +1417,101 @@
     qaTags = exists ? qaTags.filter((t) => t.toLowerCase() !== label.toLowerCase()) : [...qaTags, label];
   }
 
+  async function createOrSelectQaTag(explicitLabel?: string) {
+    const raw = (explicitLabel ?? normalizedQaTagQuery).replace(/^#+/, "").trim();
+    if (!raw) return;
+    const match = (store.sidebar?.tags ?? []).find((tg) => tg.label.toLowerCase() === raw.toLowerCase());
+    if (match) {
+      if (!qaTags.some((t) => t.toLowerCase() === match.label.toLowerCase())) {
+        qaTags = [...qaTags, match.label];
+      }
+      qaTagQuery = "";
+      return;
+    }
+    try {
+      const created = await api.createTag(raw);
+      await store.refreshSidebar();
+      if (!qaTags.some((t) => t.toLowerCase() === created.label.toLowerCase())) {
+        qaTags = [...qaTags, created.label];
+      }
+      qaTagQuery = "";
+    } catch (err) {
+      store.showToast(isEn() ? `Failed to create tag: ${err}` : `Не удалось создать метку: ${err}`);
+    }
+  }
+
+  async function createOrSelectQaFolder(explicitName?: string) {
+    if (!activeListObj) return;
+    const name = (explicitName ?? normalizedQaListQuery).trim();
+    if (!name) return;
+    const existing = (store.noteFolders ?? []).find(
+      (f) => f.list_uid === activeListObj.uid && !f.deleted_at && f.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (existing) {
+      qaListUid = activeListObj.uid;
+      qaFolderUid = existing.uid;
+      qaListQuery = "";
+      qaPicker = null;
+      return;
+    }
+    try {
+      const created = await api.createNoteFolder(activeListObj.uid, null, name);
+      await store.refreshNoteFolders(activeListObj.uid);
+      qaListUid = activeListObj.uid;
+      qaFolderUid = created.uid;
+      qaListQuery = "";
+      qaPicker = null;
+      store.showToast(isEn() ? `Folder "${created.name}" created` : `Папка «${created.name}» создана`);
+    } catch (err) {
+      store.showToast(isEn() ? `Failed to create folder: ${err}` : `Не удалось создать папку: ${err}`);
+    }
+  }
+
+  async function createOrSelectQaList(explicitName?: string) {
+    const name = (explicitName ?? normalizedQaListQuery).trim();
+    if (!name) return;
+    if (isNoteListView && activeListObj) {
+      const folderMatch = (store.noteFolders ?? []).find(
+        (f) => f.list_uid === activeListObj.uid && !f.deleted_at && f.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (folderMatch) {
+        qaListUid = activeListObj.uid;
+        qaFolderUid = folderMatch.uid;
+        qaListQuery = "";
+        qaPicker = null;
+        return;
+      }
+      const listMatch = (store.sidebar?.lists ?? []).find((lst) => lst.name.toLowerCase() === name.toLowerCase());
+      if (listMatch) {
+        qaListUid = listMatch.uid;
+        qaFolderUid = null;
+        qaListQuery = "";
+        qaPicker = null;
+        return;
+      }
+      await createOrSelectQaFolder(name);
+      return;
+    }
+    const match = (store.sidebar?.lists ?? []).find((lst) => lst.name.toLowerCase() === name.toLowerCase());
+    if (match) {
+      qaListUid = match.uid;
+      qaFolderUid = null;
+      qaListQuery = "";
+      qaPicker = null;
+      return;
+    }
+    try {
+      const created = await api.createList(name, null, "task");
+      await store.refreshSidebar();
+      qaListUid = created.uid;
+      qaFolderUid = null;
+      qaListQuery = "";
+      qaPicker = null;
+    } catch (err) {
+      store.showToast(isEn() ? `Failed to create list: ${err}` : `Не удалось создать список: ${err}`);
+    }
+  }
+
   function repeatLabel(rrule: string | null): string {
     return formatRruleHuman(rrule) || t("repeat");
   }
@@ -1449,7 +1602,12 @@
       existingCreatedUid: pendingQaCreated?.sig === sig ? pendingQaCreated.uid : undefined,
     };
     try {
-      await store.quickAdd(txt, opts);
+      const targetFolderUid = qaFolderUid;
+      const created = await store.quickAdd(txt, opts);
+      if (targetFolderUid && created?.uid) {
+        await api.setItemFolder(created.uid, targetFolderUid);
+        await store.refreshAfterMutation(created.uid);
+      }
       pendingQaCreated = null;
       quickAddError = null;
       quickInput = "";
@@ -1459,6 +1617,7 @@
       qaPriority = "none";
       qaTags = [];
       qaListUid = null;
+      qaFolderUid = null;
       qaSectionUid = null;
       qaGroupChipLabel = null;
       qaRepeatRrule = null;
@@ -2346,8 +2505,33 @@
             <button type="button" onclick={() => { qaPriority = "none"; qaPicker = null; }}><Icon name="flag" size={13} /> {isEn() ? "None" : "Нет"}</button>
           </div>
         {:else if qaPicker === "tags"}
+          <div class="qa-combo-row">
+            <span class="qa-combo-prefix">#</span>
+            <input
+              type="text"
+              class="qa-combo-input"
+              bind:value={qaTagQuery}
+              placeholder={isEn() ? "Search or create tag…" : "Поиск или новая метка…"}
+              autofocus
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void createOrSelectQaTag();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  qaPicker = null;
+                }
+              }}
+            />
+          </div>
           <div class="qa-pop-list scroll">
-            {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+            {#if normalizedQaTagQuery && !qaTagExactMatch}
+              <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaTag()}>
+                <span>+ {isEn() ? `Create "#${normalizedQaTagQuery}"` : `Создать «#${normalizedQaTagQuery}»`}</span>
+              </button>
+            {/if}
+            {#each filteredQaTags as tg (tg.uid)}
               {@const checked = qaTags.some((t) => t.toLowerCase() === tg.label.toLowerCase())}
               <button type="button" onclick={() => toggleQaTag(tg.label)}>
                 <span>#{tg.label}</span>
@@ -2356,11 +2540,52 @@
             {/each}
           </div>
         {:else if qaPicker === "list"}
+          <div class="qa-combo-row">
+            <span class="qa-combo-prefix"><Icon name="folder" size={12} color="var(--ink-muted)" /></span>
+            <input
+              type="text"
+              class="qa-combo-input"
+              bind:value={qaListQuery}
+              placeholder={isNoteListView
+                ? (isEn() ? "Search or create folder / list…" : "Поиск или новая папка / список…")
+                : (isEn() ? "Search or create list…" : "Поиск или новый список…")}
+              autofocus
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void createOrSelectQaList();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  qaPicker = null;
+                }
+              }}
+            />
+          </div>
           <div class="qa-pop-list scroll">
-            {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
-              <button type="button" onclick={() => { qaListUid = lst.uid; qaPicker = null; }}>
+            {#if normalizedQaListQuery && isNoteListView && !qaFolderExactMatch}
+              <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaFolder()}>
+                <span>+ {isEn() ? `Create folder "${normalizedQaListQuery}"` : `Создать папку «${normalizedQaListQuery}»`}</span>
+              </button>
+            {/if}
+            {#if normalizedQaListQuery && !qaListExactMatch && !isNoteListView}
+              <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaList()}>
+                <span>+ {isEn() ? `Create "${normalizedQaListQuery}"` : `Создать «${normalizedQaListQuery}»`}</span>
+              </button>
+            {/if}
+            {#if isNoteListView && filteredQaNoteFolders.length > 0}
+              {#each filteredQaNoteFolders as nf (nf.uid)}
+                <button type="button" onclick={() => { qaListUid = activeListObj?.uid ?? null; qaFolderUid = nf.uid; qaPicker = null; }}>
+                  <span>📁 {nf.name}</span>
+                  {#if qaFolderUid === nf.uid}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
+                </button>
+              {/each}
+              <div class="qa-pop-sep"></div>
+            {/if}
+            {#each filteredQaLists as lst (lst.uid)}
+              <button type="button" onclick={() => { qaListUid = lst.uid; qaFolderUid = null; qaPicker = null; }}>
                 <span>{lst.name}</span>
-                {#if qaListUid === lst.uid}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
+                {#if qaListUid === lst.uid && !qaFolderUid}<Icon name="check" size={13} color="var(--accent-text)" />{/if}
               </button>
             {/each}
           </div>
@@ -2403,6 +2628,16 @@
                 </button>
               {/each}
             {/if}
+            <div class="qa-pop-sep"></div>
+            <button
+              type="button"
+              onclick={() => {
+                qaPicker = null;
+                store.openNoteImport(activeListObj?.uid ?? qaListUid ?? "notes", null);
+              }}
+            >
+              <span><Icon name="download" size={12} /> {isEn() ? "Import (MD / Text / PDF / Folder)…" : "Импорт (MD / Текст / PDF / Папка)…"}</span>
+            </button>
           </div>
         {/if}
       </div>
@@ -2693,6 +2928,8 @@
         {/if}
       </section>
     </div>
+  {:else if isNoteListView && activeListObj}
+    <NoteFolderTree listUid={activeListObj.uid} items={sortedItems} />
   {:else if store.viewPrefs.view_mode === "kanban"}
     <div class="kanban-shell">
       <KanbanBoard items={sortedItems} {compactDrawerMode} {onOpenCompactDetail} />
@@ -3527,17 +3764,79 @@
           <button type="button" onclick={() => { qaPriority = "none"; qaPicker = null; }}>{t("priorityNone")}</button>
         </div>
       {:else if qaPicker === "list"}
+        <div class="qa-combo-row mqa-combo">
+          <span class="qa-combo-prefix"><Icon name="folder" size={13} color="var(--ink-muted)" /></span>
+          <input
+            type="text"
+            class="qa-combo-input"
+            bind:value={qaListQuery}
+            placeholder={isNoteListView
+              ? (isEn() ? "Search or create folder / list…" : "Поиск или новая папка / список…")
+              : (isEn() ? "Search or create list…" : "Поиск или новый список…")}
+            onkeydown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                void createOrSelectQaList();
+              } else if (e.key === "Escape") {
+                e.stopPropagation();
+                qaPicker = null;
+              }
+            }}
+          />
+        </div>
         <div class="mqa-sub scroll">
-          {#each store.sidebar?.lists ?? [] as lst (lst.uid)}
-            <button type="button" class:active={qaListUid === lst.uid} onclick={() => { qaListUid = lst.uid; qaPicker = null; }}>
+          {#if normalizedQaListQuery && isNoteListView && !qaFolderExactMatch}
+            <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaFolder()}>
+              + {isEn() ? `Create folder "${normalizedQaListQuery}"` : `Создать папку «${normalizedQaListQuery}»`}
+            </button>
+          {/if}
+          {#if normalizedQaListQuery && !qaListExactMatch && !isNoteListView}
+            <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaList()}>
+              + {isEn() ? `Create "${normalizedQaListQuery}"` : `Создать «${normalizedQaListQuery}»`}
+            </button>
+          {/if}
+          {#if isNoteListView && filteredQaNoteFolders.length > 0}
+            {#each filteredQaNoteFolders as nf (nf.uid)}
+              <button type="button" class:active={qaFolderUid === nf.uid} onclick={() => { qaListUid = activeListObj?.uid ?? null; qaFolderUid = nf.uid; qaPicker = null; }}>
+                <span>📁 {nf.name}</span>
+              </button>
+            {/each}
+          {/if}
+          {#each filteredQaLists as lst (lst.uid)}
+            <button type="button" class:active={qaListUid === lst.uid && !qaFolderUid} onclick={() => { qaListUid = lst.uid; qaFolderUid = null; qaPicker = null; }}>
               <span class="grp-dot" style="background: {lst.color || 'var(--ink-muted)'}"></span>
               <span>{lst.name}</span>
             </button>
           {/each}
         </div>
       {:else if qaPicker === "tags"}
+        <div class="qa-combo-row mqa-combo">
+          <span class="qa-combo-prefix">#</span>
+          <input
+            type="text"
+            class="qa-combo-input"
+            bind:value={qaTagQuery}
+            placeholder={isEn() ? "Search or create tag…" : "Поиск или новая метка…"}
+            onkeydown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                void createOrSelectQaTag();
+              } else if (e.key === "Escape") {
+                e.stopPropagation();
+                qaPicker = null;
+              }
+            }}
+          />
+        </div>
         <div class="mqa-sub scroll">
-          {#each store.sidebar?.tags ?? [] as tg (tg.uid)}
+          {#if normalizedQaTagQuery && !qaTagExactMatch}
+            <button type="button" class="qa-combo-create" onclick={() => void createOrSelectQaTag()}>
+              + {isEn() ? `Create "#${normalizedQaTagQuery}"` : `Создать «#${normalizedQaTagQuery}»`}
+            </button>
+          {/if}
+          {#each filteredQaTags as tg (tg.uid)}
             <button type="button" class:active={qaTags.some((x) => x.toLowerCase() === tg.label.toLowerCase())} onclick={() => toggleQaTag(tg.label)}>#{tg.label}</button>
           {/each}
         </div>
@@ -4072,6 +4371,52 @@
   .qa-pop-list button:hover {
     background: var(--bg-interactive);
     color: var(--ink-primary);
+  }
+  .qa-combo-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    margin-bottom: 6px;
+    height: 30px;
+    border-radius: 7px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-void);
+  }
+  .qa-combo-row:focus-within {
+    border-color: var(--accent-border);
+  }
+  .qa-combo-row.mqa-combo {
+    height: 36px;
+    margin-bottom: 2px;
+  }
+  .qa-combo-prefix {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .qa-combo-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--ink-primary);
+    font-size: 12.5px;
+  }
+  .qa-combo-create {
+    color: var(--accent-text) !important;
+    background: var(--accent-soft) !important;
+    border: 1px solid var(--accent-border) !important;
+    font-weight: 600;
+  }
+  .qa-pop-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 4px 2px;
   }
   .virtual-scroll {
     flex: 1;

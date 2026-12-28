@@ -79,6 +79,8 @@
     if (store.onboardingOpen) loadLazy("OnboardingWizard", () => import("./lib/components/OnboardingWizard.svelte"));
     if (store.jediCrowbarOpen) loadLazy("JediCrowbarModal", () => import("./lib/components/JediCrowbarModal.svelte"));
     if (store.jediInboxDigestOpen) loadLazy("InboxDigestModal", () => import("./lib/components/InboxDigestModal.svelte"));
+    if (store.pdfExportTarget) loadLazy("PdfExportModal", () => import("./lib/components/PdfExportModal.svelte"));
+    if (store.noteImportModal?.open) loadLazy("NoteImportModal", () => import("./lib/components/NoteImportModal.svelte"));
   });
 
   $effect(() => {
@@ -565,6 +567,8 @@
     let unlistenLock: (() => void) | null = null;
     let unlistenOpenPanel: (() => void) | null = null;
     let unlistenAiReady: (() => void) | null = null;
+    let unlistenFocusSync: (() => void) | null = null;
+    let unlistenTunnelChanged: (() => void) | null = null;
     let itemsDebounce: ReturnType<typeof setTimeout> | undefined;
     let pendingPrefs = false;
     let pendingItems = false;
@@ -726,6 +730,16 @@
         }).then((fn) => {
           unlistenAiReady = fn;
         });
+        listen("focus:sync_needed", () => {
+          store.scheduleAutoSync();
+        }).then((fn) => {
+          unlistenFocusSync = fn;
+        }).catch(() => {});
+        listen<boolean>("jedi:focus_tunnel_changed", (e) => {
+          store.jediFocusTunnelActive = Boolean(e.payload);
+        }).then((fn) => {
+          unlistenTunnelChanged = fn;
+        }).catch(() => {});
       }
       // Quick-Doze-safe sync when mobile/desktop app returns to foreground or goes background
       document.addEventListener("visibilitychange", onVisibilityChange);
@@ -742,6 +756,8 @@
       unlistenLock?.();
       unlistenOpenPanel?.();
       unlistenAiReady?.();
+      unlistenFocusSync?.();
+      unlistenTunnelChanged?.();
       window.visualViewport?.removeEventListener("resize", syncImeState);
       document.removeEventListener("focusin", onVvFocus);
       document.removeEventListener("focusout", onVvFocus);
@@ -1022,6 +1038,18 @@
   {#if store.jediInboxDigestOpen && lazyComps.InboxDigestModal}
     {@const DigestComp = lazyComps.InboxDigestModal}
     <DigestComp />
+  {/if}
+  {#if store.pdfExportTarget && lazyComps.PdfExportModal}
+    {@const PdfExpComp = lazyComps.PdfExportModal}
+    <PdfExpComp item={store.pdfExportTarget} onClose={() => (store.pdfExportTarget = null)} />
+  {/if}
+  {#if store.noteImportModal?.open && lazyComps.NoteImportModal}
+    {@const NoteImpComp = lazyComps.NoteImportModal}
+    <NoteImpComp
+      listUid={store.noteImportModal.listUid ?? null}
+      folderUid={store.noteImportModal.folderUid ?? null}
+      onClose={() => (store.noteImportModal = null)}
+    />
   {/if}
   <ReminderPopup />
   <WindowControls />

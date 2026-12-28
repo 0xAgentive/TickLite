@@ -260,6 +260,51 @@ pub struct ItemRecord {
     pub last_rephrased_at: Option<i64>,
     #[serde(default = "default_repeat_mode")]
     pub repeat_mode: String,
+    #[serde(default)]
+    pub folder_uid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFolderDto {
+    pub uid: String,
+    pub list_uid: String,
+    #[serde(default)]
+    pub parent_uid: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NoteFolderPreviewDto {
+    pub root_dir: String,
+    pub folder_count: usize,
+    pub md_count: usize,
+    pub txt_count: usize,
+    pub pdf_count: usize,
+    pub skipped_count: usize,
+    pub total_bytes: u64,
+    pub sample_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NoteImportSummaryDto {
+    pub target_list_uid: String,
+    pub folders_created: usize,
+    pub notes_created: usize,
+    pub notes_updated: usize,
+    pub pdfs_imported: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub created_uids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +388,7 @@ pub enum PortableEntity {
     Habit(HabitRecord),
     HabitCheckin(HabitCheckinRecord),
     JediDailyReflection(JediDailyReflectionDto),
+    NoteFolder(NoteFolderDto),
 }
 
 fn default_source() -> String {
@@ -461,6 +507,8 @@ pub struct ItemSummaryDto {
     pub last_rephrased_at: Option<i64>,
     #[serde(default = "default_repeat_mode")]
     pub repeat_mode: String,
+    #[serde(default)]
+    pub folder_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +566,8 @@ pub struct ItemDetailDto {
     pub last_rephrased_at: Option<i64>,
     #[serde(default = "default_repeat_mode")]
     pub repeat_mode: String,
+    #[serde(default)]
+    pub folder_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

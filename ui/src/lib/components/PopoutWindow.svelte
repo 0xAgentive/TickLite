@@ -11,6 +11,8 @@
   import DetailPane from "./DetailPane.svelte";
   import FocusSettingsModal from "./FocusSettingsModal.svelte";
   import HabitsView from "./HabitsView.svelte";
+  import NoteImportModal from "./NoteImportModal.svelte";
+  import PdfExportModal from "./PdfExportModal.svelte";
   import PomodoroView from "./PomodoroView.svelte";
   import TaskList from "./TaskList.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -927,6 +929,16 @@
       </div>
       {#if headerTip.desc}<div class="pht-desc">{headerTip.desc}</div>{/if}
     </div>
+  {/if}
+  {#if store.pdfExportTarget}
+    <PdfExportModal item={store.pdfExportTarget} onClose={() => (store.pdfExportTarget = null)} />
+  {/if}
+  {#if store.noteImportModal?.open}
+    <NoteImportModal
+      listUid={store.noteImportModal.listUid ?? null}
+      folderUid={store.noteImportModal.folderUid ?? null}
+      onClose={() => (store.noteImportModal = null)}
+    />
   {/if}
 </div>
 

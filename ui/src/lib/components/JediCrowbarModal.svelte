@@ -249,6 +249,9 @@
   .jc-timer {
     font-size: 24px;
     font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    min-width: 82px;
+    text-align: center;
     color: var(--accent-text);
     background: var(--accent-soft, rgba(154, 124, 224, 0.14));
     border: 1px solid var(--accent-border, var(--border-default));

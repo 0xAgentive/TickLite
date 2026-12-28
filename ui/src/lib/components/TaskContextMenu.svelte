@@ -625,6 +625,19 @@
               <Icon name="paperclip" size={12} />
             </button>
           </div>
+          <div class="ctx-item-wrap">
+            <button
+              class="ctx-row"
+              onclick={async () => {
+                const targetUid = item.uid;
+                close();
+                const det = await api.getItemDetail(targetUid);
+                if (det) store.openPdfExport(det);
+              }}
+            >
+              <span class="ctx-left"><Icon name="file-text" size={14} /><span>{t("exportPdf")}</span></span>
+            </button>
+          </div>
         {/if}
 
         <div class="sep"></div>

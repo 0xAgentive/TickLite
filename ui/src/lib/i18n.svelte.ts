@@ -398,6 +398,12 @@ const DICT = {
     jediPomoSummaryTitle: "Итог помидора",
     jediCalendarMeetingsOnly: "Только встречи и жёсткие слоты",
     jediGmailMailDaysTitle: "Письмодни Gmail",
+    exportPdf: "Экспортировать в PDF",
+    importNotes: "Импорт заметок",
+    newFolder: "Новая папка",
+    newNote: "Новая заметка",
+    syncedFromDevice: "Синхронизировано · {device}",
+    addChecklistOrReview: "Добавить чек-лист / Запустить таймер обзора",
   },
   en: {
     // Core navigation & tabs
@@ -794,6 +800,12 @@ const DICT = {
     jediPomoSummaryTitle: "Pomodoro Summary",
     jediCalendarMeetingsOnly: "Meetings & hard time slots only",
     jediGmailMailDaysTitle: "Gmail Mail-days",
+    exportPdf: "Export to PDF",
+    importNotes: "Import notes",
+    newFolder: "New folder",
+    newNote: "New note",
+    syncedFromDevice: "Synced · {device}",
+    addChecklistOrReview: "Add checklist / Start review timer",
   },
 } as const;
 

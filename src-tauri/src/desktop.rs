@@ -1476,6 +1476,25 @@ pub fn hide_toast_overlay(app: &AppHandle) {
     }
 }
 
+pub fn resize_toast_overlay(app: &AppHandle, height_logical: f64) -> Result<(), String> {
+    let clamped_h = height_logical.clamp(120.0, 520.0);
+    if let Some(win) = app.get_webview_window("toast_overlay") {
+        let primary_scale = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.0);
+        let scale = win.scale_factor().unwrap_or(primary_scale);
+        let (phys_x, phys_y) = toast_overlay_physical_position(scale, clamped_h);
+        win.set_size(tauri::LogicalSize::new(TOAST_W_LOGICAL, clamped_h))
+            .map_err(|e| e.to_string())?;
+        win.set_position(tauri::PhysicalPosition::new(phys_x, phys_y))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn toast_overlay_physical_position(scale: f64, h_logical: f64) -> (i32, i32) {
     #[cfg(target_os = "windows")]
     {

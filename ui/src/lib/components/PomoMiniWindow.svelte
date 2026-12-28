@@ -80,6 +80,8 @@
   }
   .mini-clock {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    min-width: 88px;
     font-size: 28px;
     font-weight: 700;
     color: var(--ink-primary);

@@ -3,6 +3,24 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-28
+
+### Added
+- **Jedi Productivity Edition (Iterations 1 & 2):** calm Monkey View (`Must Today` / `Can This Week` / collapsed `Tails` + daily praise), active Projects view, Inbox `1 → N` digest (`InboxDigestModal`) with `Вес взят` zero-state, `Гвоздодёр (90s)` Rust timer modal, Focus Tunnel window preset, Rust-backed Pomodoro & review timers (`⏱️ Обзор 5м | 15м`), read-only Gmail `Письмодни`, opt-in Telegram morning anchor / evening crowbar / gratitude parser, `jedi_quiet_alarms` (`all_day == 0`) & `jedi_vacation_mode` (`is_work_scope`), and Android widget/alarm parity.
+- **Unbranded 4-Theme PDF Export (`BL-190`):** lazy-loaded pure-JS PDF 1.7 rendering core (`light`, `studio`, `dark`, `note` Cornell themes, Cyrillic/code/table/checklist support, anti-orphan pagination, zero branding strings) accessible from `DetailPane` `…` menu, `TaskContextMenu`, and `PopoutWindow`, with `localStorage` theme persistence.
+- **Obsidian-Grade Nested Note Folders (`BL-191`):** arbitrary-depth synced `note_folders` hierarchy strictly scoped to `list.kind === "note"` (isolated from flat Monkey View & `incubator`), toolbar actions, drag-and-drop reparenting with descendant-cycle guard, confirm-before-delete, and `⋮`/RMB menu with `"Move folder to…"` / `"Переместить папку в…"`.
+- **MD/TXT/PDF Import & Built-In PDF Viewer (`BL-192`):** 3-tab `NoteImportModal` (Files, recursive Folder with preview & duplicate policy, Paste Markdown), YAML frontmatter extraction, Android `content://` URI staging, symlink & depth-32 guards, path-traversal-protected `resolve_attachment_local_path` with VPS blob auto-download, and lazy-loaded `pdfjs-dist` inline `PdfViewer` (`loadingTask.destroy()` cleanup). Zero impact on Jedi `task_days`/`inbox_days`/`net_delta_7d` metrics.
+- **Quick-Add Search-or-Create Comboboxes (`BL-193`):** inline `#` Tag and `📁` List / Note Folder search-or-create comboboxes on both Desktop and Mobile (`Enter` selects/creates without submitting the outer Quick-Add form; Mobile Top-3 strip preserved).
+- **Live Cross-Device Pomodoro Sync (`BL-186`):** transition-triggered HLC `focus_runtime` ops (`sync_across_devices`), extrapolation on peer rehydration, `focus:sync_needed` push scheduling, `jedi:focus_tunnel_changed` restore on remote Stop, and `session_uid` idempotency preventing double-counting.
+- **Inline Toast Quick Actions Editor (`BL-195`):** customize global notification quick actions directly inside `ToastOverlayWindow` (pauses auto-dismiss, resizes cleanly, resets on dismiss, preserves `jedi_quiet_alarms`/`jedi_vacation_mode`).
+
+### Fixed
+- **Seamless Pomodoro Task Switching (`BL-185`):** switching focus to another task preserves the remaining countdown, logs the elapsed segment (`segment_elapsed_secs`) to the previous task without touching `FOCUS_TUNNEL_SNAPSHOT` or spawning premature summary cards, and uses `start_focus` when switching away from paused/break states.
+- **Sidebar Tag Drag-and-Drop Nesting (`BL-187`):** 3-zone pointer DnD (`before` / `nest` / `after` + root drop zone) backed by `move_tag` with cycle guard & `op_log` sync, eliminating dark drag-ghost shadow halos.
+- **Clean `#tag` Stripping in Quick-Add (`BL-188`):** strips single-word and underscore `#tag` phrases cleanly while preserving URL fragments and `chrono::Local` parsing; tag-only input creates `"Без названия"`/`"Untitled"` without false trap-verb warnings.
+- **Full-Window Note Mode (`BL-189`):** hides task checkbox, subtasks, empty attachments, and empty checklist in `isNoteMode` (preserving Checklist + `⏱️ Обзор 5м | 15м` when `checklist.length > 0`) and lifts all `42vh`/`380px`/`440px` height caps in Edit and Read modes.
+- **Zero Timer Jitter (`BL-194`):** applied `tabular-nums` + fixed widths across Pomodoro header, `PomodoroView`, `PomoMiniWindow`, and Jedi timer clocks.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
