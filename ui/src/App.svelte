@@ -79,6 +79,8 @@
     if (store.onboardingOpen) loadLazy("OnboardingWizard", () => import("./lib/components/OnboardingWizard.svelte"));
     if (store.jediCrowbarOpen) loadLazy("JediCrowbarModal", () => import("./lib/components/JediCrowbarModal.svelte"));
     if (store.jediInboxDigestOpen) loadLazy("InboxDigestModal", () => import("./lib/components/InboxDigestModal.svelte"));
+    if (store.jediOnboardingOpen) loadLazy("JediOnboardingWizard", () => import("./lib/components/JediOnboardingWizard.svelte"));
+    if (store.jediRitualOpen) loadLazy("JediRitualModal", () => import("./lib/components/JediRitualModal.svelte"));
     if (store.pdfExportTarget) loadLazy("PdfExportModal", () => import("./lib/components/PdfExportModal.svelte"));
     if (store.noteImportModal?.open) loadLazy("NoteImportModal", () => import("./lib/components/NoteImportModal.svelte"));
   });
@@ -331,6 +333,14 @@
       }
       if (store.jediInboxDigestOpen) {
         store.jediInboxDigestOpen = false;
+        return true;
+      }
+      if (store.jediRitualOpen) {
+        store.jediRitualOpen = false;
+        return true;
+      }
+      if (store.jediOnboardingOpen) {
+        store.jediOnboardingOpen = false;
         return true;
       }
       if (store.settingsModalOpen) {
@@ -1039,6 +1049,14 @@
     {@const DigestComp = lazyComps.InboxDigestModal}
     <DigestComp />
   {/if}
+  {#if store.jediOnboardingOpen && lazyComps.JediOnboardingWizard}
+    {@const OnbJediComp = lazyComps.JediOnboardingWizard}
+    <OnbJediComp />
+  {/if}
+  {#if store.jediRitualOpen && lazyComps.JediRitualModal}
+    {@const RitualComp = lazyComps.JediRitualModal}
+    <RitualComp />
+  {/if}
   {#if store.pdfExportTarget && lazyComps.PdfExportModal}
     {@const PdfExpComp = lazyComps.PdfExportModal}
     <PdfExpComp item={store.pdfExportTarget} onClose={() => (store.pdfExportTarget = null)} />
@@ -1209,19 +1227,23 @@
 {#if store.toastMsg}
   <div class="toast hairline-panel" role="status" aria-live="polite">
     <span class="toast-txt">{store.toastMsg}</span>
-    {#if store.toastAction}
-      <button
-        type="button"
-        class="toast-undo-btn"
-        onclick={() => {
-          const act = store.toastAction;
-          store.toastMsg = null;
-          store.toastAction = null;
-          act?.onClick();
-        }}
-      >
-        {store.toastAction.label}
-      </button>
+    {#if store.toastActions.length > 0}
+      <div class="toast-btns">
+        {#each store.toastActions as act (act.label)}
+          <button
+            type="button"
+            class="toast-undo-btn"
+            onclick={() => {
+              store.toastMsg = null;
+              store.toastAction = null;
+              store.toastActions = [];
+              act.onClick();
+            }}
+          >
+            {act.label}
+          </button>
+        {/each}
+      </div>
     {/if}
   </div>
 {/if}
@@ -1271,6 +1293,13 @@
   }
   .toast-txt {
     min-width: 0;
+  }
+  .toast-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
   }
   .toast-undo-btn {
     flex-shrink: 0;

@@ -6,9 +6,9 @@
       "kind": "vaccine",
       "input_mode": "boolean",
       "title_ru": "Отключить все некритичные пуши и красные бейджи (телефон, ПК, Telegram)",
-      "why_ru": "Даже проигнорированное уведомление сбрасывает глубокое мышление (DMN) и оставляет шлейф ошибок.",
+      "why_ru": "Даже проигнорированное уведомление сбрасывает глубокое мышление и оставляет шлейф ошибок.",
       "title_en": "Disable all non-critical push notifications and red badges (phone, PC, Telegram)",
-      "why_en": "Even an ignored notification interrupts deep thinking (DMN) and leaves a trail of errors."
+      "why_en": "Even an ignored notification interrupts deep thinking and leaves a trail of errors."
     },
     {
       "id": "vac_no_phone_bed",
@@ -16,9 +16,9 @@
       "kind": "vaccine",
       "input_mode": "boolean",
       "title_ru": "Убрать телефон и зарядку из спальни и из туалета",
-      "why_ru": "Эмпирически (курс ДС 2026): практики цифровой гигиены сильнее всего снижают эмоциональное истощение.",
+      "why_ru": "На практике привычки цифровой гигиены сильнее всего снижают эмоциональное истощение.",
       "title_en": "Keep phone and charger out of the bedroom and bathroom",
-      "why_en": "Empirically (DS 2026 course): digital hygiene practices show the strongest link with lower emotional exhaustion."
+      "why_en": "In practice, digital hygiene habits show the strongest link with lower emotional exhaustion."
     },
     {
       "id": "vac_clean_tab",
@@ -26,9 +26,9 @@
       "kind": "vaccine",
       "input_mode": "boolean",
       "title_ru": "Включить чистую новую вкладку и скрыть ленту рекомендаций YouTube",
-      "why_ru": "Убирает пассивные капканы внимания и короткое замыкание через Обезьянку.",
+      "why_ru": "Убирает пассивные ловушки внимания и снижает число случайных отвлечений.",
       "title_en": "Enable a blank new tab and hide YouTube recommendation feeds",
-      "why_en": "Removes passive attention traps and short-circuits impulsive detours."
+      "why_en": "Removes passive attention traps and reduces impulsive detours."
     },
     {
       "id": "ind_fresh",
@@ -36,9 +36,9 @@
       "kind": "indicator",
       "input_mode": "scale_1_10",
       "title_ru": "Проснулся свежим и отдохнувшим (1–10)",
-      "why_ru": "Опрос N=733: главный коррелят успевания на работе — сильнее формулировок и обзоров.",
+      "why_ru": "Главный ориентир продуктивности на работе — важнее формулировок задач и обзоров.",
       "title_en": "Woke up refreshed and rested (1–10)",
-      "why_en": "Survey N=733: strongest correlate of getting things done at work — stronger than wording or reviews."
+      "why_en": "Strongest signal of how well your day will go — more predictive than wording or reviews."
     },
     {
       "id": "ind_sleep",
@@ -46,9 +46,9 @@
       "kind": "indicator",
       "input_mode": "number",
       "title_ru": "Часы сна",
-      "why_ru": "При недосыпе в голове остаются две обезьяны, а Рациональный тип отключается.",
+      "why_ru": "При недосыпе импульсы берут верх, а способность спокойно планировать резко падает.",
       "title_en": "Hours of sleep",
-      "why_en": "With sleep deprivation, impulse takes over and the Rational Type goes offline."
+      "why_en": "With sleep deprivation, impulses take over and calm planning goes offline."
     },
     {
       "id": "prac_silence_2m",
@@ -56,18 +56,18 @@
       "kind": "practice",
       "input_mode": "boolean",
       "title_ru": "2–4 минуты тишины или подсчёта выдохов",
-      "why_ru": "Тренирует внутренний тормоз и успокаивает «котелок мыслей».",
+      "why_ru": "Тренирует паузу перед реакцией и успокаивает поток мыслей.",
       "title_en": "2–4 minutes of silence or counting exhales",
-      "why_en": "Trains the inner brake and quiets mental chatter."
+      "why_en": "Trains pausing before reacting and quiets mental chatter."
     },
     {
       "id": "prac_nail_pull",
       "level": 1,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Вечерний «Гвоздодёр» (90 сек)",
+      "title_ru": "Вечерняя выгрузка мыслей (90 сек)",
       "why_ru": "Разгружает рабочую память до сна, чтобы забытые дела не всплыли в 3 часа ночи.",
-      "title_en": "Evening Nail-Puller (90 sec)",
+      "title_en": "Evening brain dump (90 sec)",
       "why_en": "Clears working memory before bed so forgotten tasks do not surface at 3 AM."
     },
     {
@@ -75,10 +75,10 @@
       "level": 2,
       "kind": "vaccine",
       "input_mode": "boolean",
-      "title_ru": "Вынести единый список задач (личное + работа) под руку (хоткей / виджет)",
-      "why_ru": "Опрос N=185: 86% довольных держат список под рукой, 80% ведут единый список.",
+      "title_ru": "Держать единый список задач (личное + работа) под рукой (хоткей / виджет)",
+      "why_ru": "Когда все дела в одном месте и быстро открываются, меньше тревоги и потерь.",
       "title_en": "Keep a single unified task list (personal + work) at hand (hotkey / widget)",
-      "why_en": "Survey N=185: 86% of satisfied users keep their list handy, 80% use one unified list."
+      "why_en": "Keeping all commitments in one easily accessible place reduces stress and dropped items."
     },
     {
       "id": "prac_only_list",
@@ -86,7 +86,7 @@
       "kind": "practice",
       "input_mode": "boolean",
       "title_ru": "Делать задачи только из списка (сначала записал — потом делай)",
-      "why_ru": "Снимает «бонус к ощущению важности» свежеприлетевшего импульса.",
+      "why_ru": "Снимает ложную срочность только что прилетевшей мысли или просьбы.",
       "title_en": "Work only from the list (write down first, then act)",
       "why_en": "Removes the false urgency bonus of a freshly arrived impulse."
     },
@@ -95,9 +95,9 @@
       "level": 2,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Порадовать себя / свою Обезьянку без чувства вины",
-      "why_ru": "Защита от награждения себя за хорошую работу новой работой.",
-      "title_en": "Give yourself / your Monkey guilt-free joy",
+      "title_ru": "Порадовать себя без чувства вины",
+      "why_ru": "Защита от привычки награждать себя за хорошую работу новой работой.",
+      "title_en": "Give yourself guilt-free joy",
       "why_en": "Protects against rewarding good work with more work."
     },
     {
@@ -105,10 +105,10 @@
       "level": 2,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Переформулировать 1 зависшую задачу («Редиска»)",
-      "why_ru": "Снимает баннерную слепоту и речевой стереотип.",
-      "title_en": "Rephrase 1 stuck task (Radish rewrite)",
-      "why_en": "Breaks banner blindness and verbal habit loops."
+      "title_ru": "Переформулировать 1 зависшую задачу в простой первый шаг",
+      "why_ru": "Снимает замыленность взгляда и убирает ступор перед стартом.",
+      "title_en": "Rewrite 1 stuck task into a simple first step",
+      "why_en": "Breaks visual fatigue and removes hesitation before starting."
     },
     {
       "id": "prac_no_morning_mail",
@@ -116,7 +116,7 @@
       "kind": "practice",
       "input_mode": "boolean",
       "title_ru": "Не открывать почту, чаты и новости до первой задачи утра",
-      "why_ru": "Предотвращает информационную передозировку и потерю утреннего ресурса.",
+      "why_ru": "Предотвращает информационную перегрузку и бережёт свежую голову с утра.",
       "title_en": "Do not open email, chats, or news before the first morning task",
       "why_en": "Prevents information overload and protects morning mental fuel."
     },
@@ -125,10 +125,10 @@
       "level": 3,
       "kind": "vaccine",
       "input_mode": "boolean",
-      "title_ru": "Настроить Telegram: архив замьюченных, Saved Messages как инбокс, папки без прочитанных",
-      "why_ru": "Снижает визуальный шум и риск перегруза (опрос N=620).",
+      "title_ru": "Настроить Telegram: архив без звука, Избранное как входящие, папки без прочитанных",
+      "why_ru": "Снижает визуальный шум и риск перегруза сообщениями.",
       "title_en": "Configure Telegram: archive muted chats, Saved Messages as inbox, clean folders",
-      "why_en": "Lowers visual noise and overload risk (survey N=620)."
+      "why_en": "Lowers visual noise and message overload risk."
     },
     {
       "id": "vac_repeat_after",
@@ -136,7 +136,7 @@
       "kind": "vaccine",
       "input_mode": "boolean",
       "title_ru": "Перевести рутинные повторы в режим «после завершения предыдущей»",
-      "why_ru": "Убирает лавину клонов просроченных задач.",
+      "why_ru": "Убирает лавину дубликатов просроченных задач.",
       "title_en": "Switch routine recurrences to after-completion mode",
       "why_en": "Prevents an avalanche of overdue duplicate tasks."
     },
@@ -145,40 +145,40 @@
       "level": 3,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Увидеть дно инбокса хотя бы на 1 секунду",
-      "why_ru": "Фиксация «веса взятого» и контроль старых входящих (анти-Линди).",
+      "title_ru": "Разобрать Входящие до нуля хотя бы на 1 секунду",
+      "why_ru": "Даёт чувство контроля и не позволяет старым записям залёживаться.",
       "title_en": "Reach Inbox Zero for at least 1 second",
-      "why_en": "Marks progress and controls aging inbox items (anti-Lindy)."
+      "why_en": "Marks progress and prevents old notes from piling up."
     },
     {
       "id": "prac_weekly_15",
       "level": 3,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "«Пригладить списки» 15 мин по таймеру (раз в неделю)",
-      "why_ru": "Мотоциклетный взгляд на 1–2 недели вперёд предотвращает внезапные пожары.",
-      "title_en": "Tidy up lists for 15 min on a timer (weekly)",
-      "why_en": "Looking 1–2 weeks ahead prevents sudden firefighting."
+      "title_ru": "Обзор недели за 15 мин по таймеру",
+      "why_ru": "Взгляд на 1–2 недели вперёд помогает замечать важные дела заранее без авралов.",
+      "title_en": "15-minute weekly review on a timer",
+      "why_en": "Looking 1–2 weeks ahead helps spot deadlines early and prevents sudden firefighting."
     },
     {
       "id": "prac_relax",
       "level": 3,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "5–10 минут «Расслаблячки» днём или при тревоге",
-      "why_ru": "Тело как генератор: физическое расслабление снижает внутреннее напряжение.",
+      "title_ru": "5–10 минут расслабления тела днём или при тревоге",
+      "why_ru": "Физическое расслабление напрямую снижает внутреннее напряжение.",
       "title_en": "5–10 minutes of progressive relaxation midday or when tense",
-      "why_en": "Body first: physical relaxation reduces internal tension."
+      "why_en": "Physical relaxation directly reduces internal tension."
     },
     {
       "id": "prac_brake",
       "level": 3,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "«Осознанный тормоз» (15 мин работы → жёсткий стоп + 20 вдохов)",
-      "why_ru": "Учит вовремя останавливаться, чтобы руки не опережали мысль.",
-      "title_en": "Conscious Brake (15 min work → hard stop + 20 breaths)",
-      "why_en": "Teaches stopping on time so hands do not outrun thought."
+      "title_ru": "Работа с остановкой (15 мин работы → пауза + 20 выдохов)",
+      "why_ru": "Учит вовремя останавливаться, чтобы суета не опережала мысль.",
+      "title_en": "Work with a hard stop (15 min work → pause + 20 breaths)",
+      "why_en": "Teaches stopping on time so busywork does not outrun thought."
     },
     {
       "id": "vac_wip_5",
@@ -186,39 +186,39 @@
       "kind": "vaccine",
       "input_mode": "boolean",
       "title_ru": "Ограничить число активных проектов до 3–5 штук",
-      "why_ru": "Законы впихивания: лишний проект выпихивает ранее начатые.",
+      "why_ru": "Каждый лишний активный проект вытесняет и замедляет уже начатые.",
       "title_en": "Cap active projects at 3–5",
-      "why_en": "Law of cramming: each extra project pushes out an already started one."
+      "why_en": "Each extra active project pushes out and slows down already started ones."
     },
     {
       "id": "prac_morning_green",
       "level": 4,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Начать день с 15–60 мин 🟢 Зелёной задачи",
-      "why_ru": "Опрос N~300: начало дня с малой зелёной задачи статистически связано со счастьем.",
-      "title_en": "Start the day with 15–60 min on a 🟢 Green task",
-      "why_en": "Survey N~300: starting the day with a small green task correlates with well-being."
+      "title_ru": "Начать день с 15–60 мин по 1 задаче «К цели» (🟢)",
+      "why_ru": "Даже короткий шаг по важному личному делу с утра заметно улучшает самочувствие и ощущение смысла.",
+      "title_en": "Start the day with 15–60 min on 1 goal-moving task (🟢)",
+      "why_en": "Even a short morning step toward a meaningful goal noticeably lifts well-being."
     },
     {
       "id": "prac_kano_red",
       "level": 4,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Применить «Осознанное рукожопие» к 1 🔴 Красной задаче ради 🟢 Зелёной",
-      "why_ru": "Принцип Золушки: идеальное мытьё полов не приближает к целям.",
-      "title_en": "Apply 'good enough' to 1 🔴 Red task to protect a 🟢 Green one",
-      "why_en": "Cinderella principle: perfecting chores never moves your real goals."
+      "title_ru": "Сделать 1 срочную рутину «достаточно хорошо» ради задачи «К цели» (🟢)",
+      "why_ru": "Идеальная шлифовка рутины редко приближает к главным целям.",
+      "title_en": "Keep 1 urgent routine task 'good enough' to protect a 🟢 goal task",
+      "why_en": "Perfecting routine chores rarely moves your real goals forward."
     },
     {
       "id": "prac_incubate",
       "level": 4,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Сеанс инкубации идей (15 мин) + обнуление хвоста старых закладок",
-      "why_ru": "Лечит динамику притока, а не статический бардак.",
-      "title_en": "15-min idea incubation session + trim old bookmark tail",
-      "why_en": "Fixes the inflow rate, not just static clutter."
+      "title_ru": "15 минут на разбор идей + чистка старых закладок",
+      "why_ru": "Снижает поток нового шума, а не только разгребает старые завалы.",
+      "title_en": "15-min idea review session + trim old bookmarks",
+      "why_en": "Reduces incoming clutter rate, not just existing backlog."
     },
     {
       "id": "prac_no_list_day",
@@ -226,53 +226,53 @@
       "kind": "practice",
       "input_mode": "boolean",
       "title_ru": "Провести «День без списка задач» (или полдня после 1–3 критичных дел)",
-      "why_ru": "Возвращает спонтанность и вкус к жизни на зрелых уровнях.",
+      "why_ru": "Возвращает спонтанность и вкус к жизни.",
       "title_en": "Take a 'No-List Day' (or half-day after 1–3 critical items)",
-      "why_en": "Restores spontaneity and joy at mature levels."
+      "why_en": "Restores spontaneity and enjoyment of life."
     },
     {
       "id": "prac_prune_10",
       "level": 5,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Осмысленно проредить 10% списка («Не буду выполнять»)",
-      "why_ru": "Снимает «тёмную сторону списка» и синдром кальсонных гномов.",
-      "title_en": "Consciously prune 10% of the list (Won't Do)",
-      "why_en": "Removes the dark side of endless lists and false obligations."
+      "title_ru": "Осмысленно убрать 10% старого списка («Не буду выполнять»)",
+      "why_ru": "Снимает давление бесконечных списков и ложных обязательств.",
+      "title_en": "Consciously drop 10% of the oldest backlog ('Won't Do')",
+      "why_en": "Removes the weight of endless lists and outdated obligations."
     },
     {
       "id": "prac_gorilla",
       "level": 5,
       "kind": "practice",
       "input_mode": "boolean",
-      "title_ru": "Поиск «Гориллы» и Комбоцели из уже имеющихся кубиков",
-      "why_ru": "Выход из игры с нулевой суммой («у кого отнять ресурс?»).",
-      "title_en": "Look for the hidden 'Gorilla' and combo-goal from existing pieces",
+      "title_ru": "Найти простое решение, закрывающее сразу несколько целей",
+      "why_ru": "Помогает выйти из тупика «отнять ресурс у одного ради другого».",
+      "title_en": "Look for a simple move that advances multiple goals at once",
       "why_en": "Steps out of zero-sum thinking."
     }
   ],
   "daily_thoughts_ru": [
     "В нашем мире не всё, везде и всегда, а кое-что, иногда и местами.",
     "Список задач нужен, чтобы снижать стресс, а не культивировать чувство вины.",
-    "Некоммутативность умственного труда: Мелочь + Важное ≠ Важное + Мелочь.",
-    "Принцип Золушки: сколь усердно полы ни мой, за принца замуж не выйдешь.",
+    "Порядок имеет значение: сначала важное, потом мелочи — наоборот работает хуже.",
+    "Даже идеальное выполнение мелкой рутины редко приближает к главным целям.",
     "Если не знаешь, как правильно — делай, как проще.",
     "Отдых — это образ жизни, а не отпуск раз в полгода.",
     "Сначала проверь усталость и сон, и только потом называй это прокрастинацией.",
     "Цена любой задачи при полном бэклоге — не часы, а другие несделанные задачи.",
-    "Закон Хомяка: делание зелёных не гарантирует цель, но неделание гарантирует её отсутствие.",
-    "На входе надо думать, а не на выходе решать проблемы (правило после срочного пожара)."
+    "Регулярные маленькие шаги к цели не гарантируют результат, но их отсутствие гарантирует, что цель не сдвинется.",
+    "На входе надо думать, а не на выходе тушить пожары."
   ],
   "daily_thoughts_en": [
     "In our world, it is not everything, everywhere, and always — only some things, sometimes, and in some places.",
     "A task list exists to reduce stress, never to cultivate guilt.",
-    "Non-commutativity of knowledge work: Trivia + Important ≠ Important + Trivia.",
-    "Cinderella principle: scrubbing floors harder never wins the real goal.",
+    "Order matters: important work first, trivia second — reversing it works worse.",
+    "Perfecting minor routine work rarely moves your real goals forward.",
     "If you do not know the right way, do the simpler way.",
     "Rest is a way of living, not a vacation twice a year.",
     "Check fatigue and sleep first before calling it procrastination.",
     "On a full backlog, the cost of any task is not hours — it is other undone tasks.",
-    "Hamster Law: doing green tasks does not guarantee the goal, but skipping them guarantees missing it.",
+    "Small steady steps toward a goal don't guarantee success, but skipping them guarantees standing still.",
     "Think at the entrance instead of firefighting at the exit."
   ]
 }

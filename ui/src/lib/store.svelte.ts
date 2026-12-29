@@ -14,6 +14,7 @@ import {
   type ItemSummaryDto,
   type JediDailyReflectionDto,
   type JediMetricsDto,
+  type JediTodayAnchorDto,
   type NoteFolderDto,
   type QuickAddOptions,
   type SearchResultItem,
@@ -106,9 +107,13 @@ export class AppStore {
   habits = $state.raw<HabitViewDto[]>([]);
   jediMetrics = $state.raw<JediMetricsDto | null>(null);
   jediTodayReflection = $state.raw<JediDailyReflectionDto | null>(null);
+  jediTodayAnchor = $state.raw<JediTodayAnchorDto | null>(null);
   jediCrowbarOpen = $state(false);
   jediInboxDigestOpen = $state(false);
-  jediPomoTargetTab = $state<"pomo" | "stopwatch" | "brake" | "subj_min" | null>(null);
+  jediOnboardingOpen = $state(false);
+  jediRitualOpen = $state(false);
+  jediRitualTab = $state<"morning" | "evening" | "weekly" | null>(null);
+  jediPomoTargetTab = $state<"pomo" | "stopwatch" | "reset" | null>(null);
   jediStatsOpenPrune = $state(false);
   jediFocusTunnelActive = $state(false);
   noteFolders = $state.raw<NoteFolderDto[]>([]);
@@ -162,6 +167,7 @@ export class AppStore {
   mobileSelectAllSeq = $state(0);
   toastMsg = $state<string | null>(null);
   toastAction = $state<{ label: string; onClick: () => void } | null>(null);
+  toastActions = $state<Array<{ label: string; onClick: () => void }>>([]);
   onboardingOpen = $state(false);
   demoModeActive = $state(false);
   appUpdateInfo = $state.raw<AppUpdateInfoDto | null>(null);
@@ -381,16 +387,23 @@ export class AppStore {
     refreshUid?: string | null;
   } | null>(null);
 
-  showToast(msg: string, action?: { label: string; onClick: () => void }, durationMs = 3400) {
+  showToast(
+    msg: string,
+    action?: { label: string; onClick: () => void } | Array<{ label: string; onClick: () => void }>,
+    durationMs = 3400,
+  ) {
     clearTimeout(this.toastTimer);
     this.toastMsg = msg;
-    this.toastAction = action ?? null;
+    const list = Array.isArray(action) ? action : action ? [action] : [];
+    this.toastAction = list[0] ?? null;
+    this.toastActions = list;
     this.toastTimer = setTimeout(() => {
       if (this.toastMsg === msg) {
         this.toastMsg = null;
         this.toastAction = null;
+        this.toastActions = [];
       }
-    }, action ? Math.max(durationMs, 5000) : durationMs);
+    }, list.length > 0 ? Math.max(durationMs, 6500) : durationMs);
   }
 
   applyTheme(theme: AppPrefsDto["theme"] = this.appPrefs.theme) {
@@ -801,12 +814,15 @@ export class AppStore {
 
   async refreshJediState() {
     try {
-      const [m, r] = await Promise.all([
+      const lim = Math.max(1, this.appPrefs.jedi_must_today_limit ?? 3);
+      const [m, r, a] = await Promise.all([
         api.getJediMetrics(),
         api.getJediReflection(this.todayKey),
+        api.getJediTodayAnchor(lim),
       ]);
       this.jediMetrics = m;
       this.jediTodayReflection = r;
+      this.jediTodayAnchor = a;
     } catch (err) {
       console.warn("[jedi] refreshJediState failed:", err);
     }
@@ -828,7 +844,13 @@ export class AppStore {
     this.noteImportModal = { open: true, listUid: listUid ?? null, folderUid: folderUid ?? null };
   }
 
+  openJediRitual(tab?: "morning" | "evening" | "weekly" | null) {
+    this.jediRitualTab = tab ?? null;
+    this.jediRitualOpen = true;
+  }
+
   async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {
+    const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
     if (mode === "off") {
       await this.saveAppPrefs({ jedi_mode: "off" });
       return;
@@ -855,6 +877,9 @@ export class AppStore {
     }
     await this.refreshJediState();
     await this.refreshAfterMutation(this.selectedUid, false, true);
+    if (wasOff && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
+      this.jediOnboardingOpen = true;
+    }
   }
 
   async saveAppPrefs(patch: Partial<AppPrefsDto>) {

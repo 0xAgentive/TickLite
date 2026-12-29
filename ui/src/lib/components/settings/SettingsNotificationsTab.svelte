@@ -793,7 +793,7 @@
     {/each}
   </div>
 
-  <div class="st-subhead">{isEn() ? "Jedi digests & inbound" : "Джедай-дайджесты и ответы"}</div>
+  <div class="st-subhead">{isEn() ? "Daily digests & inbound" : "Ежедневные сводки и ответы"}</div>
   <div class="tg-jedi-grid">
     <div class="st-row">
       <label class="st-check">
@@ -803,7 +803,7 @@
           checked={Boolean(tgPrefs.jedi_morning_anchor_enabled)}
           onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_morning_anchor_enabled: (e.currentTarget as HTMLInputElement).checked })}
         />
-        <span>🌱 {isEn() ? "Morning Anchor (Top-3)" : "Утренний якорь (Топ-3)"}</span>
+        <span>🌱 {isEn() ? "Morning plan (Top-3)" : "Утренний план (Топ-3)"}</span>
       </label>
       <input
         class="st-num"
@@ -821,7 +821,7 @@
           checked={Boolean(tgPrefs.jedi_evening_crowbar_enabled)}
           onchange={(e) => void onSaveTg({ ...tgPrefs, jedi_evening_crowbar_enabled: (e.currentTarget as HTMLInputElement).checked })}
         />
-        <span>🔨 {isEn() ? "Evening Crowbar (90s)" : "Вечерний Гвоздодёр (90с)"}</span>
+        <span>🧠 {isEn() ? "Evening brain dump (90s)" : "Вечерняя выгрузка мыслей (90с)"}</span>
       </label>
       <input
         class="st-num"

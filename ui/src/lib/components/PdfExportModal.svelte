@@ -132,10 +132,22 @@
           return;
         }
         await api.writeBinaryFile(path, res.bytes);
+        const savedPath = path;
         store.showToast(
           isEn()
             ? `PDF saved (${res.pageCount}p): ${fileName}`
-            : `PDF сохранён (${res.pageCount} стр.): ${fileName}`
+            : `PDF сохранён (${res.pageCount} стр.): ${fileName}`,
+          [
+            {
+              label: isEn() ? "Open PDF" : "Открыть PDF",
+              onClick: () => void api.openFileDirectly(savedPath).catch((err) => store.showToast(String(err))),
+            },
+            {
+              label: isEn() ? "Show in folder" : "Показать в папке",
+              onClick: () => void api.openLocalPath(savedPath).catch((err) => store.showToast(String(err))),
+            },
+          ],
+          8000,
         );
       } else {
         const blob = new Blob([new Uint8Array(res.bytes)], { type: "application/pdf" });
@@ -207,14 +219,14 @@
           class:active={orientation === "portrait"}
           onclick={() => (orientation = "portrait")}
           disabled={busy}
-        >{isEn() ? "Portrait" : "Книжная"}</button>
+        >{isEn() ? "▯ Vertical (Portrait)" : "▯ Вертикальная (Книжная)"}</button>
         <button
           type="button"
           class="pe-pill"
           class:active={orientation === "landscape"}
           onclick={() => (orientation = "landscape")}
           disabled={busy}
-        >{isEn() ? "Landscape" : "Альбомная"}</button>
+        >{isEn() ? "▭ Horizontal (Landscape)" : "▭ Горизонтальная (Альбомная)"}</button>
       </div>
     </div>
 

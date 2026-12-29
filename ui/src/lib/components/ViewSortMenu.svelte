@@ -84,7 +84,7 @@
       <div class="pop-title">
         <span>{isEn() ? "Group by" : "Группировать по"}</span>
         <div class="fold-pills">
-          {#if store.viewPrefs.group_by !== "none" && hasGroups && onToggleAllGroups}
+          {#if hasGroups && onToggleAllGroups}
             <button type="button" class="dir-pill" onclick={() => onToggleAllGroups?.()}>
               <Icon name={allGroupsCollapsed ? "expand-all" : "collapse-all"} size={11} />
               {allGroupsCollapsed

@@ -151,7 +151,7 @@
   <div class="jedi-crowbar-card" role="dialog" aria-modal="true" aria-label={t("jediCrowbarBtn")}>
     <div class="jc-head">
       <div>
-        <div class="jc-title">🔨 {t("jediCrowbarBtn")}</div>
+        <div class="jc-title">🧠 {t("jediCrowbarBtn")}</div>
         <div class="jc-sub">
           {isEn()
             ? "Rewind the day backward: dump anything floating in memory into Inbox."

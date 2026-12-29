@@ -383,8 +383,270 @@
     return effectiveDiffOps.filter((op) => op.allowed && selectedOps[op.index] !== false).length;
   });
 
+  let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+
   let quickActions = $derived.by(() => {
     const en = isEn();
+    if (jediEnabled) {
+      const mustLim = Math.max(1, store.appPrefs.jedi_must_today_limit ?? 3);
+      const mustCnt = store.jediMetrics?.must_today_count ?? store.items.length;
+      if (selectedScope === "today") {
+        return en
+          ? [
+              {
+                icon: "sun",
+                label:
+                  mustCnt > mustLim
+                    ? `Unload Focus Today (${mustCnt} → ${mustLim})`
+                    : "Build calm daily plan (1–3 priorities)",
+                sub: "Keep only what matters today and move the rest to This Week",
+                prompt: `Review Today's list: keep at most ${mustLim} main priorities (including 1 🟢 goal-moving task for the morning) and move secondary items to can_week. Never delete tasks.`,
+              },
+              {
+                icon: "sparkles",
+                label: "Pick 1 goal-moving task for morning",
+                sub: "Choose one 🟢 meaningful task before email and chats",
+                prompt:
+                  "Read my wishlist/goals note if present and recommend 1 genuine 🟢 goal-moving task for the first 15–30 minutes of the morning (distinguish true goals from urgent routine).",
+              },
+              {
+                icon: "edit",
+                label: "Simplify stuck tasks (first step)",
+                sub: "Rewrite vague wording into easy 10–15 min physical actions",
+                prompt:
+                  "Find vague or carried-over tasks in Today and rewrite them into concrete 10–15 minute physical first steps with fresh wording (update_task, mark_rephrased: true).",
+              },
+              {
+                icon: "ban",
+                label: "Prune old tails (-10%)",
+                sub: "Suggest safe cancel_task (with reason) or Incubator moves",
+                prompt:
+                  "Identify stale, low-value tasks and propose cancel_task with a short reason or moving them to Incubator (never delete!).",
+              },
+            ]
+          : [
+              {
+                icon: "sun",
+                label:
+                  mustCnt > mustLim
+                    ? `Разгрузить «Главные на сегодня» (${mustCnt} → ${mustLim})`
+                    : "Собрать спокойный план дня (1–3 главных)",
+                sub: "Оставить действительно важное, остальное перенести на неделю",
+                prompt: `Разгрузи «Главные на сегодня» до ${mustLim} задач (включая 1 дело «🟢 К цели» на утро). Остальное перенеси в can_week. Ничего не удаляй.`,
+              },
+              {
+                icon: "sparkles",
+                label: "Выбрать 1 дело «К цели» на утро",
+                sub: "Один осмысленный шаг на 15–30 мин до почты и чатов",
+                prompt:
+                  "Сверься с заметкой целей/желаний (если есть) и предложи 1 задачу «🟢 К цели» на первые 15–30 минут утра (отделяя важные цели от срочной рутины).",
+              },
+              {
+                icon: "edit",
+                label: "Упростить зависшие задачи (первый шаг)",
+                sub: "Переписать размытые дела в понятное действие на 10–15 мин",
+                prompt:
+                  "Найди размытые или застоявшиеся задачи и перепиши их другими словами в простой физический первый шаг на 10–15 мин (update_task, mark_rephrased: true).",
+              },
+              {
+                icon: "ban",
+                label: "Проредить старые хвосты (-10%)",
+                sub: "Предложить cancel_task с причиной или перенос в Инкубатор",
+                prompt:
+                  "Выдели устаревшие или потерявшие ценность задачи и предложи cancel_task с короткой причиной или перенос в Инкубатор (без удалений!).",
+              },
+            ];
+      }
+      if (selectedScope === "projects" || (selectedScope === "task" && store.selectedDetail?.kind !== "note")) {
+        return en
+          ? [
+              {
+                icon: "subtask",
+                label: "Extract 1 immediate next step",
+                sub: "Pick a concrete 10–20 min action for this week",
+                prompt:
+                  "Extract 1–2 concrete, unblocked physical next steps (10–20 min) for this week via create_subtask or update_task.",
+              },
+              {
+                icon: "shield",
+                label: "Reluctant to start — check why",
+                sub: "Spot hidden fear, missing clarity, or fatigue calmly",
+                prompt:
+                  "Analyze resistance and hesitation around this task/project calmly (check fatigue first, then hidden risks/assumptions via clear if-then-because logic). Return structured Markdown.",
+              },
+              {
+                icon: "sliders",
+                label: "Weigh pros and risks of decision",
+                sub: "Balanced 4 positive / 4 negative consequences (save as Note)",
+                prompt:
+                  "Evaluate this decision with 4 plausible positive and 4 negative consequences, plus arguments for and against each. Return clear Markdown suitable for saving as a Note.",
+              },
+            ]
+          : [
+              {
+                icon: "subtask",
+                label: "Вытащить 1 ближайший шаг",
+                sub: "Конкретное простое действие на 10–20 мин на эту неделю",
+                prompt:
+                  "Выдели 1–2 простых конкретных ближайших шага (на 10–20 мин) на эту неделю через create_subtask или update_task.",
+              },
+              {
+                icon: "shield",
+                label: "Не хочется браться — разобрать причину",
+                sub: "Спокойно проверить усталость, страхи и логику без чувства вины",
+                prompt:
+                  "Спокойно разбери, почему не хочется браться за эту задачу/проект: сначала проверь возможную усталость, затем скрытые риски и предположения (связка «Если…, то…, потому что…»). Верни структурированный Markdown.",
+              },
+              {
+                icon: "sliders",
+                label: "Взвесить плюсы и риски решения",
+                sub: "Сбалансированный разбор (4 плюса / 4 риска) для сохранения в Заметку",
+                prompt:
+                  "Разбери решение: сформулируй 4 вероятных плюса и 4 риска с аргументами «за» и «против». Верни чистый Markdown, удобный для сохранения в Заметку.",
+              },
+            ];
+      }
+      if (selectedScope === "inbox") {
+        return en
+          ? [
+              {
+                icon: "inbox",
+                label: "Process oldest Inbox items (1 → N)",
+                sub: "Clear actions, projects (+1 step), or Incubator",
+                prompt:
+                  "Process the oldest Inbox items: turn actionable ones into concrete 10–15 min steps, multi-step ones into projects (+1 step), and books/articles/ideas into Incubator.",
+              },
+              {
+                icon: "tag",
+                label: "Sort into buckets & tags",
+                sub: "Assign realistic boxes without overloading Today",
+                prompt:
+                  "Organize Inbox items across must_today (max 3 total), can_week, later, and Incubator with clean tags. Never delete items; use cancel_task with reason if obsolete.",
+              },
+            ]
+          : [
+              {
+                icon: "inbox",
+                label: "Разобрать старейшие входящие (1 → N)",
+                sub: "Понятные шаги, проекты (+1 шаг) или в Инкубатор",
+                prompt:
+                  "Разбери старейшие записи Входящих: действия перепиши в понятные шаги на 10–15 мин, многошаговое — в проекты (+1 шаг), книги/статьи/идеи — в Инкубатор.",
+              },
+              {
+                icon: "tag",
+                label: "Разложить по шагам и убрать идеи в Инкубатор",
+                sub: "Не перегружать «Главные на сегодня» и ничего не удалять",
+                prompt:
+                  "Распредели записи Входящих между can_week, later и Инкубатором (must_today — только до 3 дел всего). Ничего не удаляй, устаревшее отмечай cancel_task с причиной.",
+              },
+            ];
+      }
+      if (selectedScope === "notes" || (selectedScope === "task" && store.selectedDetail?.kind === "note")) {
+        return en
+          ? [
+              {
+                icon: "sliders",
+                label: "Weigh pros and risks of decision",
+                sub: "Balanced 4+/4- analysis to keep in a Note",
+                prompt:
+                  "Analyze the decision in these notes with 4 positive and 4 negative plausible outcomes plus pros/cons. Return structured Markdown.",
+              },
+              {
+                icon: "check-square",
+                label: "Extract 1–2 concrete steps",
+                sub: "Only real actions — preserve all links and facts",
+                prompt:
+                  "Read carefully, preserve every link/path, summarize the core idea in advisory_markdown, and extract only 1–2 concrete actionable next steps.",
+              },
+              {
+                icon: "shield",
+                label: "Check logic of arguments",
+                sub: "Spot weak assumptions or missing middle steps",
+                prompt:
+                  "Audit the key claims in this note for hidden assumptions, cause-effect gaps, and logical errors. Keep tone calm and constructive.",
+              },
+            ]
+          : [
+              {
+                icon: "sliders",
+                label: "Взвесить плюсы и риски решения",
+                sub: "Сбалансированный разбор (4+/4−) для сохранения в Заметку",
+                prompt:
+                  "Проанализируй решение в заметке: 4 вероятных плюса и 4 риска с аргументами «за» и «против». Верни структурированный Markdown.",
+              },
+              {
+                icon: "check-square",
+                label: "Выделить 1–2 конкретных шага из заметки",
+                sub: "Сохранить все ссылки и факты, вытянув только реальные действия",
+                prompt:
+                  "Сохрани все ссылки и пути, подведи суть в advisory_markdown и предложи 1–2 конкретных первых шага только там, где нужно действие.",
+              },
+              {
+                icon: "shield",
+                label: "Проверить логику аргументов",
+                sub: "Найти скрытые допущения и пропущенные шаги плана",
+                prompt:
+                  "Бережно проверь ключевые тезисы заметки на скрытые допущения, подмену причин и пропущенные промежуточные шаги.",
+              },
+            ];
+      }
+      if (selectedScope === "habits") {
+        return en
+          ? [
+              {
+                icon: "sparkles",
+                label: "Pick 1 gentle experiment for this week",
+                sub: "Small, guilt-free adjustment — no harsh streaks",
+                prompt:
+                  "Review my habits and suggest 1 tiny, calm experiment for the coming week (zero guilt, focus on rest, energy, and digital hygiene).",
+              },
+            ]
+          : [
+              {
+                icon: "sparkles",
+                label: "Подобрать 1 мягкий эксперимент на неделю",
+                sub: "Маленький спокойный шаг без жёстких серий и чувства вины",
+                prompt:
+                  "Посмотри мои привычки и предложи 1 маленький спокойный эксперимент на эту неделю (без чувства вины, с опорой на сон, отдых и снижение шума).",
+              },
+            ];
+      }
+      if (selectedScope === "statistics") {
+        return en
+          ? [
+              {
+                icon: "ban",
+                label: "Prune 10% oldest tasks",
+                sub: "Safely drop stale backlog via cancel_task or Incubator",
+                prompt:
+                  "Propose a calm -10% pruning plan for my oldest tasks (cancel_task with reason or move to Incubator, never delete).",
+              },
+              {
+                icon: "bar-chart",
+                label: "Balance weekly inflow & outflow",
+                sub: "Plain summary of trends (no daily noise panic)",
+                prompt:
+                  "Review weekly inflow/outflow balance and backlog age trends. Give 2–3 calm, practical suggestions without daily noise overreaction.",
+              },
+            ]
+          : [
+              {
+                icon: "ban",
+                label: "Проредить 10% самых старых задач",
+                sub: "Бережно убрать балласт через cancel_task или Инкубатор",
+                prompt:
+                  "Предложи спокойный план прореживания 10% самых старых задач (cancel_task с причиной или перенос в Инкубатор, без удалений).",
+              },
+              {
+                icon: "bar-chart",
+                label: "Сбалансировать приток и отток недели",
+                sub: "Короткий вывод по тренду недели без тревоги от дневных скачков",
+                prompt:
+                  "Разбери баланс притока/оттока за неделю и возраст списка. Дай 2–3 спокойные практичные рекомендации.",
+              },
+            ];
+      }
+    }
     if (selectedScope === "task" && store.selectedDetail) {
       const det = store.selectedDetail;
       const chkCount = det.checklist.length;
@@ -1062,164 +1324,6 @@
           ];
     }
 
-    if (selectedScope === "inbox" && (store.appPrefs.jedi_mode ?? "off") !== "off") {
-      return en
-        ? [
-            {
-              icon: "inbox",
-              label: "Inbox Digester (1→N)",
-              sub: "Turn vague captures into physical steps or incubator notes",
-              prompt:
-                "Digest Inbox using Jedi rules: split multi-item captures into crisp physical steps (10-15 min verbs), route non-urgent ideas to Incubator (move_task), and propose cancel_task only for obsolete noise.",
-            },
-            {
-              icon: "tag",
-              label: "Clean & tag Inbox",
-              sub: "Assign list roles, #tags, and realistic boxes",
-              prompt:
-                "Organize Inbox items by list role, tags, and jedi_box (must_today / can_week / later). Never delete items; use cancel_task with reason if obsolete.",
-            },
-          ]
-        : [
-            {
-              icon: "inbox",
-              label: "Разобрать Входящие (1→N)",
-              sub: "Физические шаги на 10–15 мин, идеи — в Инкубатор",
-              prompt:
-                "Разбери Входящие по джедайским правилам: формулируй заголовки как понятный физический шаг на 10–15 мин, необязательные идеи отправляй в Инкубатор, а явно неактуальное помечай cancel_task с reason.",
-            },
-            {
-              icon: "tag",
-              label: "Разместить по коробкам и #меткам",
-              sub: "Распределить по ролям списков и jedi_box без перегруза",
-              prompt:
-                "Разложи записи Входящих по ролям списков и коробкам (must_today / can_week / later), не удаляя ничего и не перегружая Сегодня.",
-            },
-          ];
-    }
-
-    if (selectedScope === "notes" && (store.appPrefs.jedi_mode ?? "off") !== "off") {
-      return en
-        ? [
-            {
-              icon: "note",
-              label: "Thinking Note: extract next steps",
-              sub: "Turn prose into crisp checklist or future tasks",
-              prompt:
-                "Read these notes carefully (Jedi Thinking Note): preserve every URL and path, summarize key insights in advisory_markdown, and propose concrete 10-min next steps only if actionable.",
-            },
-            {
-              icon: "tag",
-              label: "Structure & tag notes",
-              sub: "Organize headings and context #tags",
-              prompt:
-                "Improve Markdown structure of notes via update_task and assign consistent #tags without losing original facts.",
-            },
-          ]
-        : [
-            {
-              icon: "note",
-              label: "Мыслетопливная заметка → шаги",
-              sub: "Вытянуть только реальные действия, оставив текст целым",
-              prompt:
-                "Разбери заметку в джедайском стиле: сохрани все ссылки и пути, подведи суть в advisory_markdown и предложи 10-минутные первые шаги только там, где реально нужно действие.",
-            },
-            {
-              icon: "tag",
-              label: "Структурировать и разметить",
-              sub: "Заголовки и контекстные #метки без потери фактов",
-              prompt:
-                "Упорядочь структуру заметки через update_task и расставь #метки без потери исходных данных.",
-            },
-          ];
-    }
-
-    if ((selectedScope === "today" || selectedScope === "task") && (store.appPrefs.jedi_mode ?? "off") !== "off") {
-      return en
-        ? [
-            {
-              icon: "sparkles",
-              label: "Monkey & Radish rewrite (3 options)",
-              sub: "Rewrite vague wording into 10-15 min physical steps",
-              prompt:
-                "Apply Jedi Monkey & Radish rules: spot vague/trap verbs, propose 3 concrete 10-15 min physical step titles in advisory_markdown and update_task for the clearest one. Keep Today <= historical median.",
-            },
-            {
-              icon: "sun",
-              label: "Top-3 calm anchor",
-              sub: "Pick max 3 must-today tasks including 1 green task",
-              prompt:
-                "Pick at most 3 Must Today tasks (prioritizing 1 green task for the morning). Do not overload Today; suggest moving secondary items to can_week or later.",
-            },
-            {
-              icon: "ban",
-              label: "Kano pruning",
-              sub: "Propose cancel_task (with reason) for stale noise",
-              prompt:
-                "Find stale, low-value tasks and propose cancel_task with a short reason instead of deleting anything.",
-            },
-          ]
-        : [
-            {
-              icon: "sparkles",
-              label: "Редиска → 3 простых шага",
-              sub: "Переписать размытую задачу в действие на 10–15 мин",
-              prompt:
-                "Примени джедайские правила Обезьянки и Редиски: найди размытые глаголы-ловушки, предложи 3 конкретных физических действия на 10–15 минут в advisory_markdown и обновление через update_task. Не перегружай Сегодня выше медианы.",
-            },
-            {
-              icon: "sun",
-              label: "Спокойный якорь Топ-3",
-              sub: "Выбрать не более 3 задач в «Надо», включая 1 🟢 зелёную",
-              prompt:
-                "Выбери максимум 3 задачи в «Надо сегодня» (включая 1 зелёную на утро), а второстепенное предложи перенести в «На неделе» или «Позже».",
-            },
-            {
-              icon: "ban",
-              label: "Прополка по Кано (отмена шума)",
-              sub: "Предложить cancel_task с reason без удалений",
-              prompt:
-                "Выдели устаревшие или низкоценные задачи и предложи cancel_task с коротким reason (без удалений).",
-            },
-          ];
-    }
-
-    if ((selectedScope === "list" || selectedScope === "tag" || selectedScope === "projects") && (store.appPrefs.jedi_mode ?? "off") !== "off") {
-      return en
-        ? [
-            {
-              icon: "ban",
-              label: "Kano pruning (-10%)",
-              sub: "Safely forgive obsolete items via cancel_task with reason",
-              prompt:
-                "Perform gentle Kano pruning on this scope: propose cancel_task (with reason) for stale low-value items and highlight projects lacking a step this week.",
-            },
-            {
-              icon: "subtask",
-              label: "Find next step for projects",
-              sub: "Ensure every active project has 1 concrete weekly step",
-              prompt:
-                "Check projects in this scope: propose 1 small physical next step (create_subtask or update_task) for any project missing a weekly step.",
-            },
-          ]
-        : [
-            {
-              icon: "ban",
-              label: "Прополка по Кано (-10%)",
-              sub: "Мягко простить устаревшее через cancel_task с reason",
-              prompt:
-                "Проведи бережную прополку по Кано: предложи cancel_task с коротким reason для устаревшего шума и отметь проекты без шага на эту неделю.",
-            },
-            {
-              icon: "subtask",
-              label: "Найти следующий шаг проекта",
-              sub: "По 1 простому действию на эту неделю для каждого проекта",
-              prompt:
-                "Проверь проекты в этой области и предложи по 1 простому физическому шагу (create_subtask или update_task) там, где его нет на этой неделе.",
-            },
-          ];
-    }
-
     if (selectedScope === "list" || selectedScope === "tag") {
       return en
         ? [
@@ -1827,6 +1931,9 @@
           <Icon name="sparkles" size={14} color="var(--accent-text)" />
         </span>
         <h3>{t("aiAgent")}</h3>
+        {#if jediEnabled}
+          <span class="ai-coach-badge">{t("jediCoachBadge")}</span>
+        {/if}
         <span class="ai-prov-badge" title={platform.caps.is_desktop ? (agyPath ?? undefined) : providerLabel}>
           <span class="status-led" class:ok={providerReady}></span>
           {platform.caps.is_mobile
@@ -2935,6 +3042,18 @@
     font-size: 15px;
     font-weight: 700;
     color: var(--ink-primary);
+    white-space: nowrap;
+  }
+  .ai-coach-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
     white-space: nowrap;
   }
   .ai-prov-badge {

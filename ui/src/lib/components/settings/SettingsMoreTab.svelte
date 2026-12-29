@@ -474,9 +474,10 @@
       <div class="st-row-lbl">{t("jediEdition")}</div>
       <div class="st-note">
         {isEn()
-          ? "Calm Monkey View, Top-3 anchor, Experiment Diary, and noise-free stats."
-          : "Спокойный Monkey View, якорь Топ-3, Дневник экспериментов и статистика без шума."}
+          ? "Calm focus screen, Top-3 priorities, Practice Diary, and low-noise stats."
+          : "Спокойный экран «Сегодня», 1–3 главных дела, Дневник практик и статистика без шума."}
       </div>
+      <div class="st-note" style="margin-top:3px;color:var(--accent-text);">{t("jediUnifiedDbNote")}</div>
     </div>
     <select
       class="st-select"
@@ -495,7 +496,13 @@
 
   {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
     <div class="st-row">
-      <span class="st-row-lbl">{isEn() ? "Must Today limit" : "Лимит «Надо сегодня»"}</span>
+      <span class="st-row-lbl">{t("jediSetupWizardBtn")}</span>
+      <button type="button" class="btn sm primary" onclick={() => { store.settingsModalOpen = false; store.jediOnboardingOpen = true; }}>
+        {isEn() ? "Open wizard" : "Запустить"}
+      </button>
+    </div>
+    <div class="st-row">
+      <span class="st-row-lbl">{isEn() ? "Focus Today limit" : "Лимит «Главных на сегодня»"}</span>
       <input
         class="st-num"
         type="number"

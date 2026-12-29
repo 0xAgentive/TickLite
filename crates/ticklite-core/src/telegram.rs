@@ -340,9 +340,9 @@ pub fn render_jedi_morning_anchor(anchor: &JediTodayAnchorDto, limit: u32, is_en
     }
     let list_lines = if anchor.tasks.is_empty() {
         if is_en {
-            "— (empty — pick 1 task from Can Week or enjoy the quiet)".to_string()
+            "— (empty — pick 1 task from This Week or enjoy the quiet)".to_string()
         } else {
-            "— (пусто — можно отдохнуть или добрать 1 задачу из «Можно сегодня»)".to_string()
+            "— (пусто — можно отдохнуть или добрать 1 задачу из «На этой неделе»)".to_string()
         }
     } else {
         anchor
@@ -362,12 +362,12 @@ pub fn render_jedi_morning_anchor(anchor: &JediTodayAnchorDto, limit: u32, is_en
     };
     if is_en {
         format!(
-            "🌱 Good morning!\nIf energy allows, start with 15–30 min on one 🟢 Green task before mail and chats.\n\nMust Today ({} / {} · median: {:.1}):\n{}\n\nIf something \"urgent\" pops up — reply here and it goes straight to TickLite Inbox.",
+            "🌱 Good morning!\nIf energy allows, start with 15–30 min on one 🟢 Toward Goal task before mail and chats.\n\nFocus Today ({} · rec. up to {}, pace ~{:.1}/day):\n{}\n\nIf something \"urgent\" pops up — reply here and it goes straight to TickLite Inbox.",
             anchor.must_today_count, limit, anchor.historical_median, list_lines
         )
     } else {
         format!(
-            "🌱 Доброе утро!\nЕсли силы позволяют — начнём день с 15–30 мин по одной 🟢 Зелёной задаче до почты и чатов.\n\nНадо сегодня ({} / {} · медиана: {:.1}):\n{}\n\nЕсли прилетит «срочное» — просто ответь сюда, оно сразу упадёт во Входящие TickLite.",
+            "🌱 Доброе утро!\nЕсли силы позволяют — начнём день с 15–30 мин по одной задаче «🟢 К цели» до почты и чатов.\n\nГлавные на сегодня ({} · рек. до {}, ваш темп ~{:.1}/день):\n{}\n\nЕсли прилетит «срочное» — просто ответь сюда, оно сразу упадёт во Входящие TickLite.",
             anchor.must_today_count, limit, anchor.historical_median, list_lines
         )
     }
@@ -375,9 +375,9 @@ pub fn render_jedi_morning_anchor(anchor: &JediTodayAnchorDto, limit: u32, is_en
 
 pub fn render_jedi_evening_crowbar(is_en: bool) -> String {
     if is_en {
-        "🔨 Evening Crowbar (90 sec)\nRewind your day backwards: what did you nearly forget so it won't pop up at 3 AM?\n— Reply with anything that surfaces (goes to Inbox).\n\n🙏 And 1 line: what are you grateful to yesterday's self for?\n(Start with \"Thanks: …\" to save to your Diary).".into()
+        "🧠 Evening brain dump (90 sec)\nRewind your day backwards: what did you nearly forget so it won't pop up at 3 AM?\n— Reply with anything that surfaces (goes to Inbox).\n\n🙏 And 1 line: what are you grateful to yesterday's self for?\n(Start with \"Thanks: …\" to save to your Diary).".into()
     } else {
-        "🔨 Вечерний Гвоздодёр (90 сек)\nПромотай день задом наперёд: что ты чуть не забыл, чтобы оно не всплыло в 3 часа ночи?\n— Напиши ответом всё, что всплыло (упадёт во Входящие).\n\n🙏 И 1 строка: за что ты сегодня благодарен себе вчерашнему?\n(Начни сообщение с «Спасибо: …» — запишется в Дневник).".into()
+        "🧠 Вечерняя выгрузка мыслей (90 сек)\nПромотай день задом наперёд: что ты чуть не забыл, чтобы оно не всплыло в 3 часа ночи?\n— Напиши ответом всё, что всплыло (упадёт во Входящие).\n\n🙏 И 1 строка: за что ты сегодня благодарен себе вчерашнему?\n(Начни сообщение с «Спасибо: …» — запишется в Дневник).".into()
     }
 }
 

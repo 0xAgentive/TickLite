@@ -15,7 +15,7 @@
   import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
-  import { FLANEUR_TEMPLATE_EN, FLANEUR_TEMPLATE_RU, kanoEmoji } from "../jedi";
+  import { inspectProjectStructure, isAiConfigured, toggleProjectStructure } from "../jedi";
   import { store } from "../store.svelte";
   import EditorToolbar from "./EditorToolbar.svelte";
   import InlineMetaPicker from "./InlineMetaPicker.svelte";
@@ -247,8 +247,8 @@
       await store.notifyMutated({ sync: true, invalidate: true, sidebar: true });
       store.showToast(
         isEn()
-          ? `Created ${created} task(s) in Can Today`
-          : `Создано задач в «Можно сегодня»: ${created}`,
+          ? `Created ${created} task(s) in This Week`
+          : `Создано задач в «На этой неделе»: ${created}`,
       );
     } catch (err) {
       store.showToast(String(err));
@@ -2356,6 +2356,30 @@
         <Icon name="file-text" size={14} color="var(--accent-text)" />
         <span>{t("exportPdf")}</span>
       </button>
+      {#if det.kind !== "note" && jediEnabled}
+        {@const structState = inspectProjectStructure(contentDraft)}
+        <button
+          type="button"
+          onclick={() => {
+            headerMoreOpen = false;
+            footerMenuOpen = false;
+            const res = toggleProjectStructure(contentDraft, isEn());
+            if (res.status === "filled") {
+              store.showToast(t("jediStructureAdded"));
+              return;
+            }
+            contentDraft = res.next;
+            if (view) {
+              view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: res.next } });
+            }
+            scheduleSave(["content"]);
+            void flushPendingSave();
+          }}
+        >
+          <Icon name="layers" size={14} />
+          <span>{structState === "filled" ? t("jediStructureAdded") : structState === "empty" ? t("jediStructureRemove") : t("jediFlaneurTemplate")}</span>
+        </button>
+      {/if}
       {#if isNoteMode && det.checklist.length === 0}
         <button
           type="button"
@@ -3187,74 +3211,81 @@
       </div>
     </div>
 
-    {#if (store.appPrefs.jedi_mode ?? "off") !== "off" && det.kind !== "note"}
+    {#if det.kind !== "note"}
+      {@const isProjCard = Boolean(det.is_project) || det.subtasks.length > 0}
+      {@const structState = inspectProjectStructure(contentDraft)}
       <div class="jedi-detail-bar">
-        <div class="jedi-detail-boxes">
-          <button
-            type="button"
-            class="jedi-pill-btn"
-            class:active={det.jedi_box === "must_today"}
-            onclick={async () => {
-              try {
-                const updated = await api.moveItemJediBox(det.uid, "must_today");
-                applyDetailIfActive(det.uid, updated);
-                await store.refreshAfterMutation(det.uid);
-              } catch (err) {
-                console.warn("[jedi] moveItemJediBox failed:", err);
-                store.showToast(String(err));
-              }
-            }}
-          >{t("jediToMust")}</button>
-          <button
-            type="button"
-            class="jedi-pill-btn"
-            class:active={det.jedi_box === "can_week"}
-            onclick={async () => {
-              try {
-                const updated = await api.moveItemJediBox(det.uid, "can_week");
-                applyDetailIfActive(det.uid, updated);
-                await store.refreshAfterMutation(det.uid);
-              } catch (err) {
-                console.warn("[jedi] moveItemJediBox failed:", err);
-                store.showToast(String(err));
-              }
-            }}
-          >{t("jediToWeek")}</button>
-          <button
-            type="button"
-            class="jedi-pill-btn"
-            class:active={det.jedi_box === "later"}
-            onclick={async () => {
-              try {
-                const updated = await api.moveItemJediBox(det.uid, "later");
-                applyDetailIfActive(det.uid, updated);
-                await store.refreshAfterMutation(det.uid);
-              } catch (err) {
-                console.warn("[jedi] moveItemJediBox failed:", err);
-                store.showToast(String(err));
-              }
-            }}
-          >{t("jediToLater")}</button>
-          <button
-            type="button"
-            class="jedi-pill-btn"
-            title={t("jediFairyHideUntil")}
-            onclick={async () => {
-              try {
-                const updated = await api.moveItemJediBox(det.uid, "later", Date.now() + 7 * 86_400_000);
-                applyDetailIfActive(det.uid, updated);
-                await store.refreshAfterMutation(det.uid);
-                store.showToast(isEn() ? "Hidden for 7 days (Fairy)" : "Скрыто на 7 дней (Фея)");
-              } catch (err) {
-                console.warn("[jedi] moveItemJediBox fairy failed:", err);
-                store.showToast(String(err));
-              }
-            }}
-          >🧚 +7</button>
-        </div>
+        {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+          <div class="jedi-detail-boxes">
+            <button
+              type="button"
+              class="jedi-pill-btn"
+              class:active={det.jedi_box === "must_today"}
+              title={t("jediMustTodayHint")}
+              onclick={async () => {
+                try {
+                  const updated = await api.moveItemJediBox(det.uid, "must_today");
+                  applyDetailIfActive(det.uid, updated);
+                  await store.refreshAfterMutation(det.uid);
+                } catch (err) {
+                  console.warn("[jedi] moveItemJediBox failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToMust")}</button>
+            <button
+              type="button"
+              class="jedi-pill-btn"
+              class:active={det.jedi_box === "can_week"}
+              title={t("jediCanWeekHint")}
+              onclick={async () => {
+                try {
+                  const updated = await api.moveItemJediBox(det.uid, "can_week");
+                  applyDetailIfActive(det.uid, updated);
+                  await store.refreshAfterMutation(det.uid);
+                } catch (err) {
+                  console.warn("[jedi] moveItemJediBox failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToWeek")}</button>
+            <button
+              type="button"
+              class="jedi-pill-btn"
+              class:active={det.jedi_box === "later"}
+              title={t("jediLaterHint")}
+              onclick={async () => {
+                try {
+                  const updated = await api.moveItemJediBox(det.uid, "later");
+                  applyDetailIfActive(det.uid, updated);
+                  await store.refreshAfterMutation(det.uid);
+                } catch (err) {
+                  console.warn("[jedi] moveItemJediBox failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >{t("jediToLater")}</button>
+            <button
+              type="button"
+              class="jedi-pill-btn"
+              title={t("jediFairyHint")}
+              onclick={async () => {
+                try {
+                  const updated = await api.moveItemJediBox(det.uid, "later", Date.now() + 7 * 86_400_000);
+                  applyDetailIfActive(det.uid, updated);
+                  await store.refreshAfterMutation(det.uid);
+                  store.showToast(isEn() ? "Deferred for 7 days" : "Отложено на 7 дней");
+                } catch (err) {
+                  console.warn("[jedi] moveItemJediBox defer failed:", err);
+                  store.showToast(String(err));
+                }
+              }}
+            >📅 +7</button>
+          </div>
+        {/if}
         <button
           type="button"
-          class="jedi-pill-btn"
+          class="jedi-pill-btn green-toggle"
           class:active={Boolean(det.is_green)}
           onclick={async () => {
             try {
@@ -3266,39 +3297,45 @@
               store.showToast(String(err));
             }
           }}
-          title={t("jediGreenToggle")}
-        >{kanoEmoji(det.is_green, det.priority)} {isEn() ? "Green" : "Зелёная"}</button>
-        <button
-          type="button"
-          class="jedi-pill-btn"
-          class:active={Boolean(det.is_project)}
-          onclick={async () => {
-            try {
-              const updated = await api.setItemJediFlags({ uid: det.uid, isProject: !det.is_project });
-              applyDetailIfActive(det.uid, updated);
-              await store.refreshAfterMutation(det.uid);
-            } catch (err) {
-              console.warn("[jedi] setItemJediFlags isProject failed:", err);
-              store.showToast(String(err));
-            }
-          }}
-          title={t("jediProjectToggle")}
-        >📁 {isEn() ? "Project" : "Проект"}</button>
-        {#if det.is_project || det.subtasks.length > 0}
+          title={t("jediGreenHint")}
+        >{det.is_green ? "🟢" : "○"} {isEn() ? "Toward goal" : "К цели"}</button>
+        {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
           <button
             type="button"
             class="jedi-pill-btn"
-            onclick={() => {
-              const tpl = isEn() ? FLANEUR_TEMPLATE_EN : FLANEUR_TEMPLATE_RU;
-              const next = contentDraft.trim() ? `${contentDraft.trim()}\n\n${tpl}` : tpl;
-              contentDraft = next;
-              if (view) {
-                view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } });
+            class:active={Boolean(det.is_project)}
+            onclick={async () => {
+              try {
+                const updated = await api.setItemJediFlags({ uid: det.uid, isProject: !det.is_project });
+                applyDetailIfActive(det.uid, updated);
+                await store.refreshAfterMutation(det.uid);
+              } catch (err) {
+                console.warn("[jedi] setItemJediFlags isProject failed:", err);
+                store.showToast(String(err));
               }
-              scheduleSave(["content"]);
-              void flushPendingSave();
             }}
-          >{t("jediFlaneurTemplate")}</button>
+            title={t("jediProjectsHint")}
+          >📁 {isEn() ? "Project" : "Проект"}</button>
+          {#if isProjCard}
+            <button
+              type="button"
+              class="jedi-pill-btn"
+              class:active={structState === "filled"}
+              disabled={structState === "filled"}
+              title={structState === "empty" ? t("jediStructureRemove") : t("jediFlaneurTemplate")}
+              onclick={() => {
+                const res = toggleProjectStructure(contentDraft, isEn());
+                if (res.status === "filled") return;
+                contentDraft = res.next;
+                if (view) {
+                  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: res.next } });
+                }
+                scheduleSave(["content"]);
+                void flushPendingSave();
+                store.showToast(res.status === "removed" ? (isEn() ? "Empty structure removed" : "Пустая структура убрана") : (isEn() ? "Structure added" : "Структура добавлена"));
+              }}
+            >{structState === "filled" ? t("jediStructureAdded") : structState === "empty" ? t("jediStructureRemove") : t("jediFlaneurTemplate")}</button>
+          {/if}
         {/if}
       </div>
     {/if}
@@ -3395,11 +3432,95 @@
 
       {:else if secId === "subtasks" && (!isNoteMode || det.subtasks.length > 0)}
         {@const visibleSubtasks = showCompletedInCard ? det.subtasks : det.subtasks.filter((s) => s.status !== "completed" && s.status !== "cancelled")}
+        {@const isProjectLike = Boolean(det.is_project) || det.subtasks.length > 0}
+        {@const projPausedUntil = det.defer_until && det.defer_until > Date.now() ? det.defer_until : null}
+        {@const weekCutoff = Date.now() + 7 * 86_400_000}
+        {@const hasStepThisWeek = det.subtasks.some((s) => {
+          if (s.status !== "open") return false;
+          if (s.jedi_box === "must_today" || s.jedi_box === "can_week") return true;
+          if (s.due_at) {
+            const ms = Date.parse(s.due_at);
+            return !Number.isNaN(ms) && ms <= weekCutoff;
+          }
+          return false;
+        })}
+        {@const incubatorList = (store.sidebar?.lists ?? []).find((l) => l.list_role === "incubator")}
+        {@const aiReady = isAiConfigured(store.appPrefs, platform.caps.is_desktop, store.syncConfigured)}
         <div class="subtasks-box">
           <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
             <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
             <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
           </button>
+          {#if jediEnabled && isProjectLike && det.kind !== "note" && projPausedUntil}
+            <div class="jedi-proj-action-box paused">
+              <span>⏸ {isEn() ? `Project paused until ${new Date(projPausedUntil).toLocaleDateString()}` : `Проект на паузе до ${new Date(projPausedUntil).toLocaleDateString("ru-RU")}`}</span>
+              <button
+                type="button"
+                class="jedi-pill-btn"
+                onclick={async () => {
+                  const updated = await api.setItemJediFlags({ uid: det.uid, clearDeferUntil: true });
+                  applyDetailIfActive(det.uid, updated);
+                  await store.refreshAfterMutation(det.uid);
+                }}
+              >{t("jediResumeProject")}</button>
+            </div>
+          {:else if jediEnabled && isProjectLike && det.kind !== "note" && !hasStepThisWeek}
+            <div class="jedi-proj-action-box">
+              <div class="jedi-proj-act-txt">
+                {isEn()
+                  ? "Nothing is planned for this project this week — pick 1–2 simple next steps below or pause it."
+                  : "По проекту ничего не запланировано на эту неделю — выберите 1–2 простых ближайших шага ниже или поставьте проект на паузу."}
+              </div>
+              <div class="jedi-proj-act-btns">
+                {#if aiReady}
+                  <button
+                    type="button"
+                    class="jedi-pill-btn active"
+                    onclick={() =>
+                      store.openAiPanel(
+                        "task",
+                        det.uid,
+                        det.title,
+                        isEn()
+                          ? "Extract 1–2 concrete next physical steps (10–20 min) for this week from this project."
+                          : "Вытащи из этого проекта 1–2 простых ближайших шага (на 10–20 мин) на эту неделю.",
+                      )}
+                  >{isEn() ? "✨ Suggest step with AI" : "✨ Предложить шаг с ИИ"}</button>
+                {/if}
+                <button
+                  type="button"
+                  class="jedi-pill-btn"
+                  onclick={async () => {
+                    const updated = await api.setItemJediFlags({ uid: det.uid, deferUntilMs: Date.now() + 14 * 86_400_000 });
+                    applyDetailIfActive(det.uid, updated);
+                    await store.refreshAfterMutation(det.uid);
+                    store.showToast(isEn() ? "Paused for 2 weeks" : "Проект на паузе (2 нед)");
+                  }}
+                >{isEn() ? "Pause 2w" : "На паузу (2 нед)"}</button>
+                <button
+                  type="button"
+                  class="jedi-pill-btn"
+                  onclick={async () => {
+                    const updated = await api.setItemJediFlags({ uid: det.uid, deferUntilMs: Date.now() + 30 * 86_400_000 });
+                    applyDetailIfActive(det.uid, updated);
+                    await store.refreshAfterMutation(det.uid);
+                    store.showToast(isEn() ? "Paused for 1 month" : "Проект на паузе (1 мес)");
+                  }}
+                >{isEn() ? "Pause 1m" : "На паузу (1 мес)"}</button>
+                {#if incubatorList}
+                  <button
+                    type="button"
+                    class="jedi-pill-btn"
+                    onclick={async () => {
+                      await api.moveItemToList(det.uid, incubatorList.uid);
+                      await store.refreshAfterMutation(det.uid);
+                      store.showToast(isEn() ? "Moved to Incubator" : "Перенесено в Инкубатор");
+                    }}
+                  >{t("jediToIncubator")}</button>
+                {/if}
+              </div>
+            </div>
+          {/if}
           {#if !subtasksCollapsed}
             <form class="chk-add" onsubmit={addSubtask}>
               <input type="text" bind:this={subtaskInputEl} bind:value={newSubTitle} placeholder={t("addSubtask")} />
@@ -3460,6 +3581,30 @@
                 {/if}
                 {#if sub.subtask_total > 0}
                   <span class="sub-meta-cnt tabular">↳{sub.subtask_done}/{sub.subtask_total}</span>
+                {/if}
+                {#if jediEnabled && sub.status === "open" && sub.kind !== "note"}
+                  <button
+                    type="button"
+                    class="sub-jedi-btn"
+                    class:active={sub.jedi_box === "can_week"}
+                    onclick={async (e) => {
+                      e.stopPropagation();
+                      await api.moveItemJediBox(sub.uid, "can_week");
+                      await store.refreshAfterMutation(det.uid);
+                    }}
+                    title={isEn() ? "Add to This Week" : "Добавить на эту неделю"}
+                  >{isEn() ? "+ Week" : "+ На неделю"}</button>
+                  <button
+                    type="button"
+                    class="sub-jedi-btn"
+                    class:active={sub.jedi_box === "must_today"}
+                    onclick={async (e) => {
+                      e.stopPropagation();
+                      await api.moveItemJediBox(sub.uid, "must_today");
+                      await store.refreshAfterMutation(det.uid);
+                    }}
+                    title={isEn() ? "Add to Focus Today" : "Добавить в главные на сегодня"}
+                  >{isEn() ? "+ Today" : "+ На сегодня"}</button>
                 {/if}
                 <button
                   type="button"
@@ -6562,6 +6707,59 @@
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent-text);
+    font-weight: 600;
+  }
+  .jedi-pill-btn.green-toggle.active {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.55);
+    color: #22c55e;
+  }
+  .jedi-proj-action-box {
+    margin: 6px 0 8px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .jedi-proj-action-box.paused {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    border-style: dashed;
+  }
+  .jedi-proj-act-txt {
+    line-height: 1.4;
+  }
+  .jedi-proj-act-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .sub-jedi-btn {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-void);
+    color: var(--ink-muted);
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .sub-jedi-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .sub-jedi-btn.active {
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.12);
+    color: #22c55e;
     font-weight: 600;
   }
   .chk-review-pill {

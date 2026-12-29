@@ -1394,6 +1394,7 @@ pub fn minimize_all_window_groups(app: &AppHandle, state: &SharedState) -> Resul
             }
         }
     }
+    clear_last_active_group_id(None);
     let _ = app.emit("window_groups:changed", "all");
     Ok(minimized)
 }
@@ -1429,6 +1430,7 @@ pub fn close_all_windows_except_main(
             affected += 1;
         }
     }
+    clear_last_active_group_id(None);
     let _ = app.emit("window_groups:changed", "all");
     Ok(affected)
 }
@@ -2616,77 +2618,155 @@ fn clamp_to_virtual_screen(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, i32, i3
     }
 }
 
+static LAST_ACTIVE_GROUP_ID: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn get_last_active_group_id() -> Option<String> {
+    LAST_ACTIVE_GROUP_ID
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_last_active_group_id(id: Option<String>) {
+    if let Ok(mut g) = LAST_ACTIVE_GROUP_ID
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *g = id;
+    }
+}
+
+pub fn clear_last_active_group_id(match_id: Option<&str>) {
+    if let Ok(mut g) = LAST_ACTIVE_GROUP_ID
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        match match_id {
+            None => *g = None,
+            Some(target) => {
+                if g.as_deref() == Some(target) {
+                    *g = None;
+                }
+            }
+        }
+    }
+}
+
 pub fn compute_window_groups_status(app: &AppHandle, groups: &[WindowGroupDto]) -> Vec<WindowGroupStatusDto> {
     let ext_wins = enumerate_desktop_windows(app);
-    groups
+    #[cfg(target_os = "windows")]
+    let last_active_id = get_last_active_group_id();
+
+    #[cfg(target_os = "windows")]
+    let mut raw: Vec<(WindowGroupStatusDto, bool)> = groups
         .iter()
         .map(|g| {
             let total = g.windows.len();
             if total == 0 {
-                return WindowGroupStatusDto {
-                    id: g.id.clone(),
-                    state: "empty".into(),
-                    open_count: 0,
-                    total_count: 0,
-                };
+                return (
+                    WindowGroupStatusDto {
+                        id: g.id.clone(),
+                        state: "empty".into(),
+                        open_count: 0,
+                        total_count: 0,
+                    },
+                    false,
+                );
             }
-            #[cfg(target_os = "windows")]
-            {
-                let mut live = Vec::new();
-                let mut claimed = std::collections::HashSet::new();
-                for m in &g.windows {
-                    if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &claimed) {
-                        claimed.insert(h);
-                        live.push(h);
-                    }
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+
+            let mut live = Vec::new();
+            let mut claimed = std::collections::HashSet::new();
+            for m in &g.windows {
+                if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &claimed) {
+                    claimed.insert(h);
+                    live.push(h);
                 }
-                let group_includes_main = g.windows.iter().any(|m| {
-                    m.kind == "ticklite" && m.target_kind.as_deref().unwrap_or("main") == "main"
+            }
+            let group_includes_main = g.windows.iter().any(|m| {
+                m.kind == "ticklite" && m.target_kind.as_deref().unwrap_or("main") == "main"
+            });
+            let total_members = g.windows.len();
+            let all_members_open = live.len() == total_members;
+            let any_minimized = live.iter().any(|&h| unsafe { IsIconic(h as HWND) != 0 });
+            let is_top_candidate = all_members_open
+                && !any_minimized
+                && is_group_fully_on_top(app, &live, !group_includes_main);
+
+            let state = if live.is_empty() {
+                "closed"
+            } else if is_top_candidate {
+                "active"
+            } else {
+                // BL-135: A closed group should not look "open/minimized" just because one incidental
+                // background browser/Explorer/main window happens to match. Require either:
+                // - at least 2 live members, OR
+                // - a dedicated TickLite popout window live, OR
+                // - all members live (single-window group).
+                let has_dedicated_popout = g.windows.iter().any(|m| {
+                    m.kind == "ticklite"
+                        && m.target_kind.as_deref().unwrap_or("main") != "main"
+                        && resolve_ticklite_window_for_member(app, m)
+                            .map(|w| w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
+                            .unwrap_or(false)
                 });
-                let total_members = g.windows.len();
-                let state = if live.is_empty() {
-                    "closed"
-                } else if is_group_fully_on_top(app, &live, !group_includes_main) {
-                    // Only report "active" when at least one non-main member (or all members for a main-only group) is visible.
-                    "active"
+                if live.len() >= 2 || has_dedicated_popout || all_members_open {
+                    "hidden"
                 } else {
-                    // BL-135: A closed group should not look "open/minimized" just because one incidental
-                    // background browser/Explorer/main window happens to match. Require either:
-                    // - at least 2 live members, OR
-                    // - a dedicated TickLite popout window live, OR
-                    // - all members live (single-window group).
-                    let has_dedicated_popout = g.windows.iter().any(|m| {
-                        m.kind == "ticklite"
-                            && m.target_kind.as_deref().unwrap_or("main") != "main"
-                            && resolve_ticklite_window_for_member(app, m)
-                                .map(|w| w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
-                                .unwrap_or(false)
-                    });
-                    if live.len() >= 2 || has_dedicated_popout || live.len() == total_members {
-                        "hidden"
-                    } else {
-                        "closed"
-                    }
-                };
+                    "closed"
+                }
+            };
+            (
                 WindowGroupStatusDto {
                     id: g.id.clone(),
                     state: state.into(),
                     open_count: live.len(),
                     total_count: total,
+                },
+                is_top_candidate,
+            )
+        })
+        .collect();
+
+    #[cfg(target_os = "windows")]
+    {
+        let active_count = raw.iter().filter(|(_, c)| *c).count();
+        if active_count > 1 {
+            // Multiple overlapping groups (e.g. sharing `main` or same visible windows):
+            // keep only the last explicitly activated group as `"active"`, others as `"hidden"`.
+            let keep_id = last_active_id
+                .as_deref()
+                .filter(|lid| raw.iter().any(|(d, c)| *c && d.id == *lid))
+                .map(|s| s.to_string())
+                .or_else(|| raw.iter().find(|(_, c)| *c).map(|(d, _)| d.id.clone()));
+            for (dto, is_cand) in &mut raw {
+                if *is_cand && keep_id.as_deref() != Some(dto.id.as_str()) {
+                    dto.state = "hidden".into();
                 }
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = &ext_wins;
+        }
+        return raw.into_iter().map(|(d, _)| d).collect();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = &ext_wins;
+        groups
+            .iter()
+            .map(|g| {
+                let total = g.windows.len();
                 WindowGroupStatusDto {
                     id: g.id.clone(),
-                    state: "closed".into(),
+                    state: if total == 0 { "empty" } else { "closed" }.into(),
                     open_count: 0,
                     total_count: total,
                 }
-            }
-        })
-        .collect()
+            })
+            .collect()
+    }
 }
 
 pub fn capture_window_group_from_desktop(
@@ -2941,10 +3021,54 @@ pub fn toggle_window_group_by_id(
             && is_group_fully_on_top(app, &existing_hwnds, ignore_main);
 
         let is_close_action = force_action == Some("close");
+        let last_active_id = get_last_active_group_id();
+        let other_last_active_is_live_top = match last_active_id.as_deref() {
+            Some(lid) if lid != grp.id => {
+                let maybe_other = state
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.get_window_group(lid).ok().flatten());
+                if let Some(other) = maybe_other {
+                    if !other.windows.is_empty() {
+                        let other_includes_main = other.windows.iter().any(|m| {
+                            m.kind == "ticklite"
+                                && m.target_kind.as_deref().unwrap_or("main") == "main"
+                        });
+                        let mut o_live = Vec::new();
+                        let mut o_claimed = std::collections::HashSet::new();
+                        for m in &other.windows {
+                            if let Some(h) = resolve_member_hwnd(app, m, &ext_wins, &o_claimed) {
+                                o_claimed.insert(h);
+                                o_live.push(h);
+                            }
+                        }
+                        let o_all_open = o_live.len() == other.windows.len();
+                        let o_any_min = o_live.iter().any(|&h| unsafe { IsIconic(h as HWND) != 0 });
+                        o_all_open
+                            && !o_any_min
+                            && is_group_fully_on_top(app, &o_live, !other_includes_main)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        let all_members_open = existing_pairs.len() == grp.windows.len();
         let should_hide = match force_action {
             Some("hide") | Some("close") => true,
             Some("show") => false,
-            _ => missing_ticklite_indices.is_empty() && missing_explorer_indices.is_empty() && on_top_now,
+            _ => {
+                all_members_open
+                    && missing_ticklite_indices.is_empty()
+                    && missing_explorer_indices.is_empty()
+                    && !any_minimized
+                    && on_top_now
+                    && !other_last_active_is_live_top
+            }
         };
 
         diag::log_trace(
@@ -2968,6 +3092,9 @@ pub fn toggle_window_group_by_id(
         );
 
         if should_hide {
+            if get_last_active_group_id().as_deref() == Some(grp.id.as_str()) {
+                set_last_active_group_id(None);
+            }
             let mut snapshot_updated = false;
             for &(idx, h) in &existing_pairs {
                 let is_main_member = grp.windows[idx].kind == "ticklite"
@@ -3278,6 +3405,7 @@ pub fn toggle_window_group_by_id(
             if let Some(dock) = app.get_webview_window("window_dock") {
                 apply_dock_noactivate_style(&dock, false);
             }
+            set_last_active_group_id(Some(grp.id.clone()));
         }
     }
 

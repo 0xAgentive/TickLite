@@ -330,10 +330,10 @@
     const enabled = (store.appPrefs.jedi_mode ?? "off") !== "off";
     if (!enabled) return [];
     const list: Array<{ id: string; label: string; icon: string; run: () => void | Promise<void> }> = [
-      { id: "crowbar", label: `🔨 ${t("jediCrowbarBtn")}`, icon: "zap", run: () => { store.jediCrowbarOpen = true; } },
-      { id: "digest", label: `🍽️ ${t("jediDigestBtn")}`, icon: "inbox", run: () => { store.jediInboxDigestOpen = true; } },
-      { id: "subj_min", label: `⏱️ ${t("jediSubjMinTab")}`, icon: "clock", run: () => { store.activeTab = "pomodoro"; store.jediPomoTargetTab = "subj_min"; } },
-      { id: "brake", label: `🛑 ${t("jediBrakeTab")}`, icon: "pause", run: () => { store.activeTab = "pomodoro"; store.jediPomoTargetTab = "brake"; } },
+      { id: "rhythm", label: t("jediRhythmBtn"), icon: "sun", run: () => { store.openJediRitual(null); } },
+      { id: "crowbar", label: `🧠 ${t("jediCrowbarBtn")}`, icon: "zap", run: () => { store.jediCrowbarOpen = true; } },
+      { id: "digest", label: `📥 ${t("jediDigestBtn")}`, icon: "inbox", run: () => { store.jediInboxDigestOpen = true; } },
+      { id: "reset", label: `🧘 ${t("jediResetTab")}`, icon: "pause", run: () => { store.activeTab = "pomodoro"; store.jediPomoTargetTab = "reset"; } },
       {
         id: "no_list_day",
         label: t("jediNoListDay"),

@@ -378,12 +378,13 @@ pub fn check_radish_overlap(old_title: &str, new_title: &str) -> Vec<String> {
 }
 
 pub fn kano_emoji(is_green: bool, priority: &str) -> &'static str {
-    let is_high = priority == "high";
-    match (is_green, is_high) {
-        (true, false) => "🟢",
-        (true, true) => "🟠",
-        (false, true) => "🔴",
-        (false, false) => "⚪",
+    if is_green {
+        return "🟢";
+    }
+    if priority == "high" {
+        "🔴"
+    } else {
+        "⚪"
     }
 }
 
@@ -394,7 +395,10 @@ pub fn select_jedi_skill(scope: &str, user_prompt: &str) -> (&'static str, &'sta
         || p_lc.contains("входящ")
         || p_lc.contains("1 → n")
         || p_lc.contains("1->n")
-        || p_lc.contains("инкубатор")
+        || p_lc.contains("process")
+        || p_lc.contains("inbox")
+        || p_lc.contains("разобрать")
+        || p_lc.contains("разобра")
     {
         return ("inbox_digester", PROMPT_SKILL_INBOX_DIGESTER);
     }
@@ -405,6 +409,18 @@ pub fn select_jedi_skill(scope: &str, user_prompt: &str) -> (&'static str, &'sta
         || p_lc.contains("челпанов")
         || p_lc.contains("цру")
         || p_lc.contains("сопротивлен")
+        || p_lc.contains("плюс")
+        || p_lc.contains("риск")
+        || p_lc.contains("решени")
+        || p_lc.contains("логик")
+        || p_lc.contains("причин")
+        || p_lc.contains("не хочется")
+        || p_lc.contains("допущ")
+        || p_lc.contains("resistance")
+        || p_lc.contains("pros")
+        || p_lc.contains("decision")
+        || p_lc.contains("logic")
+        || p_lc.contains("hesitation")
     {
         return ("thinking_note", PROMPT_SKILL_THINKING_NOTE);
     }
@@ -417,8 +433,23 @@ pub fn select_jedi_skill(scope: &str, user_prompt: &str) -> (&'static str, &'sta
         || p_lc.contains("чтобычтотор")
         || p_lc.contains("баланс")
         || p_lc.contains("медиан")
+        || p_lc.contains("к цели")
+        || p_lc.contains("хотелк")
+        || p_lc.contains("goal-moving")
+        || p_lc.contains("wishlist")
+        || p_lc.contains("prune")
+        || p_lc.contains("stale")
+        || p_lc.contains("cancel_task")
+        || p_lc.contains("хвост")
+        || p_lc.contains("приток")
+        || p_lc.contains("отток")
+        || p_lc.contains("разгруз")
+        || p_lc.contains("прореж")
     {
         return ("kano_pruning", PROMPT_SKILL_KANO_PRUNING);
+    }
+    if p_lc.contains("инкубатор") || p_lc.contains("incubator") {
+        return ("inbox_digester", PROMPT_SKILL_INBOX_DIGESTER);
     }
     ("monkey_radish", PROMPT_SKILL_MONKEY_RADISH)
 }
@@ -487,10 +518,10 @@ pub fn builtin_jedi_templates(lang: &str) -> Vec<BuiltinJediTemplate> {
                 content: "> Timer: 5 minutes. Goal — close the day calmly and remove morning rush.",
                 tags: &["jedi_review"],
                 checklist: &[
-                    "Review Must Today tails: rephrase (Radish), move to Can Week, or forgive (Won't Do)",
+                    "Review Focus Today leftovers: simplify into a first step, move to This Week, or drop ('Won't Do')",
                     "Check Calendar for tomorrow (hard meetings only: any prep needed?)",
-                    "Pick 1–3 tasks for Must Today tomorrow (checked against 30d median)",
-                    "Choose 1 🟢 Green task for the first 15–30 min in the morning (before mail and chats)",
+                    "Pick 1–3 tasks for Focus Today tomorrow (checked against 30d pace)",
+                    "Choose 1 🟢 Toward Goal task for the first 15–30 min in the morning (before mail and chats)",
                     "Look at Done Today ('Well done!') and write 1 line of thanks to yesterday's self",
                 ],
             },
@@ -500,18 +531,18 @@ pub fn builtin_jedi_templates(lang: &str) -> Vec<BuiltinJediTemplate> {
                 content: "> Timer: 15 minutes. Success means slightly cleaner than before. Stop when the timer rings and schedule leftover items for the week.",
                 tags: &["jedi_review"],
                 checklist: &[
-                    "Inbox (3–5 min): process oldest items first (lower Inbox-days)",
-                    "Brain dump: skim 3–5 rows from Trigger List",
-                    "Projects: confirm every active project has ≥1 clear step this week (aim for 3–5 projects)",
+                    "Inbox (3–5 min): process oldest items first so nothing stalls",
+                    "Memory sweep: skim 3–5 rows from the Memory Checklist",
+                    "Projects: confirm every active project has ≥1 clear step this week (aim for 3–5 active projects)",
                     "Calendar 2 weeks ahead: spot meetings, deadlines, and birthdays early",
-                    "Later (1–3 old items via Magic Fairy test): hide until date, rephrase, Incubator, or Won't Do",
-                    "Cross-check with #wishlist (Hamster Law): are there 🟢 Green tasks this week?",
+                    "Later (1–3 old items): if doing it tomorrow is pointless or too early, defer until a date; otherwise simplify, move to Incubator, or drop ('Won't Do')",
+                    "Cross-check with #wishlist: are there 🟢 Toward Goal tasks planned this week?",
                     "Open Completed (last 7 days) and say 'Well done!'",
                 ],
             },
             BuiltinJediTemplate {
                 id: "jedi_triggers_map",
-                title: "Trigger List (memory offload map)",
+                title: "Memory Checklist (quick offload map)",
                 content: "> Skim the list. Drop anything that surfaces straight into Inbox.\n\n### Work & Projects\n- Started but stalled projects\n- Promises to colleagues, clients, or manager\n- Waiting-for items to nudge (ball in someone else's court)\n- Emails and chats waiting for a reply\n- Reports, decks, approvals, edits\n- Upcoming meetings in the next 2 weeks\n\n### Personal, Family, People\n- Promises to loved ones and friends\n- Upcoming birthdays, holidays, gifts\n- People you wanted to call or meet\n- Learning, hobbies, trips, weekends\n\n### Health & Home\n- Doctors, labs, dentist, meds\n- Small repairs at home / car / gear\n- Documents, passport/insurance/tax dates\n- Bills, subscriptions, purchases\n\n### Digital World\n- Open browser tabs you hesitate to close\n- Files on Desktop and Downloads\n- Backups, passwords, updates\n- Paper notes and phone screenshots",
                 tags: &["jedi_triggers"],
                 checklist: &[],
@@ -541,7 +572,7 @@ pub fn builtin_jedi_templates(lang: &str) -> Vec<BuiltinJediTemplate> {
             BuiltinJediTemplate {
                 id: "jedi_wishlist",
                 title: "Wishlist",
-                content: "> Sincere wishes without invented SMART digits or forced 'shoulds'. Used to check the Hamster Law and mark 🟢 Green tasks.",
+                content: "> Sincere wishes without invented SMART digits or forced 'shoulds'. Used to pick and protect 🟢 Toward Goal tasks.",
                 tags: &["хотелки", "wishlist"],
                 checklist: &[
                     "Wish 1 — (for what?)",
@@ -553,54 +584,54 @@ pub fn builtin_jedi_templates(lang: &str) -> Vec<BuiltinJediTemplate> {
         vec![
             BuiltinJediTemplate {
                 id: "jedi_daily_review_5m",
-                title: "Ежедневный обзор — Полный конвейер (5 мин)",
+                title: "Ежедневный обзор (5 мин)",
                 content: "> Таймер: 5 минут. Цель — закрыть день спокойно и убрать утреннюю суету.",
                 tags: &["jedi_review"],
                 checklist: &[
-                    "Разобрать хвосты «Надо сегодня»: переформулировать («Редиска»), перенести в «Можно сегодня» или простить («Не буду выполнять»)",
-                    "Заглянуть в Календарь на завтра (только жёсткие встречи: нужна ли подготовка?)",
-                    "Набрать 1–3 задачи в «Надо сегодня» на завтра (сверяясь с медианой архива)",
-                    "Выбрать 1 🟢 Зелёную задачу на первые 15–30 минут утра (до почты и чатов)",
+                    "Разобрать остатки «Главных на сегодня»: упростить первый шаг, перенести на эту неделю или отменить («Не буду выполнять»)",
+                    "Заглянуть в Календарь на завтра (только встречи со временем: нужна ли подготовка?)",
+                    "Выбрать 1–3 задачи в «Главные на сегодня» на завтра (сверяясь со своим темпом)",
+                    "Выбрать 1 задачу «🟢 К цели» на первые 15–30 минут утра (до почты и чатов)",
                     "Посмотреть «Выполнено сегодня» («Я молодец!») и записать 1 строку «Спасибо вчерашнему себе»",
                 ],
             },
             BuiltinJediTemplate {
                 id: "jedi_weekly_review_15m",
-                title: "Еженедельный обзор — Пригладить списки (15 мин)",
+                title: "Обзор недели — порядок в списках (15 мин)",
                 content: "> Таймер: 15 минут. Успех — если стало чуть чище, чем было. По звонку таймера останавливаемся, а оставшееся отправляем задачей на неделю.",
                 tags: &["jedi_review"],
                 checklist: &[
-                    "Входящие (3–5 мин): разобрать самые старые элементы (снизить Инбокс-дни)",
-                    "Разгрузка памяти: пробежать глазами 3–5 строк из «Спусковых крючков»",
-                    "Проекты: проверить, у каждого ли активного проекта есть ≥1 понятный шаг на этой неделе (и не превышен ли комфортный предел 3–5 проектов)",
-                    "Календарь на 2 недели вперёд (мотоциклетный взгляд): заметить встречи, дедлайны и дни рождения заранее",
-                    "«Позже» (1–3 старые задачи через Тест Волшебной Феи): если вредно сделать завтра → скрыть до даты; если нет → «Редиска», в Инкубатор или «Не буду выполнять»",
-                    "Сверить список с #хотелки (Закон Хомяка): есть ли 🟢 Зелёные задачи на эту неделю?",
+                    "Входящие (3–5 мин): разобрать самые старые элементы, чтобы ничего не залёживалось",
+                    "Разгрузка памяти: пробежать глазами 3–5 строк из «Напоминалки для памяти»",
+                    "Проекты: проверить, у каждого ли активного проекта есть ≥1 понятный шаг на этой неделе (комфортный ориентир — 3–5 проектов)",
+                    "Календарь на 2 недели вперёд: заметить встречи, дедлайны и дни рождения заранее",
+                    "«Позже» (1–3 старые задачи): если делать завтра рано или вредно — отложить до даты; если нет — упростить шаг, убрать в Инкубатор или отменить («Не буду выполнять»)",
+                    "Сверить список с #хотелки: есть ли задачи «🟢 К цели» на эту неделю?",
                     "Открыть «Выполнено за 7 дней» и сказать себе «Я молодец!»",
                 ],
             },
             BuiltinJediTemplate {
                 id: "jedi_triggers_map",
-                title: "Спусковые крючки (карта разгрузки памяти)",
-                content: "> Пробеги глазами по списку. Всё, что всплыло и «царапает» голову, сразу скидывай во Входящие.\n\n### Работа и проекты\n- Начатые, но зависшие проекты\n- Обещания коллегам, клиентам, руководителю\n- Кого нужно пропинать (мяч на чужой стороне — «Список долгов»)\n- Письма и чаты, на которые отложил ответ\n- Отчёты, презентации, согласования, правки\n- Предстоящие встречи на 2 недели вперёд\n\n### Личное, семья, люди\n- Обещания близким и друзьям\n- Предстоящие дни рождения, праздники и подарки\n- С кем давно хотел созвониться или увидеться\n- Учёба, хобби, поездки и выходные\n\n### Здоровье и быт\n- Врачи, анализы, стоматолог, лекарства\n- Мелкий ремонт дома / машины / техники\n- Документы, сроки паспортов, страховки, налоги\n- Счета, подписки, долги, нужные покупки\n\n### Цифровой мир\n- Открытые вкладки браузера, которые жалко закрыть\n- Файлы на рабочем столе и в Загрузках\n- Резервные копии, пароли, обновления\n- Заметки на бумажках и скриншоты на телефоне",
+                title: "Напоминалка для памяти (карта разгрузки)",
+                content: "> Пробеги глазами по списку. Всё, что всплыло и «царапает» голову, сразу скидывай во Входящие.\n\n### Работа и проекты\n- Начатые, но зависшие проекты\n- Обещания коллегам, клиентам, руководителю\n- Кому нужно напомнить о себе (мяч на чужой стороне — «Список долгов»)\n- Письма и чаты, на которые отложил ответ\n- Отчёты, презентации, согласования, правки\n- Предстоящие встречи на 2 недели вперёд\n\n### Личное, семья, люди\n- Обещания близким и друзьям\n- Предстоящие дни рождения, праздники и подарки\n- С кем давно хотел созвониться или увидеться\n- Учёба, хобби, поездки и выходные\n\n### Здоровье и быт\n- Врачи, анализы, стоматолог, лекарства\n- Мелкий ремонт дома / машины / техники\n- Документы, сроки паспортов, страховки, налоги\n- Счета, подписки, долги, нужные покупки\n\n### Цифровой мир\n- Открытые вкладки браузера, которые жалко закрыть\n- Файлы на рабочем столе и в Загрузках\n- Резервные копии, пароли, обновления\n- Заметки на бумажках и скриншоты на телефоне",
                 tags: &["jedi_triggers"],
                 checklist: &[],
             },
             BuiltinJediTemplate {
                 id: "jedi_small_stuff_20m",
-                title: "Доза мелкой фигни (20 мин)",
-                content: "> Сюда скидываются мелкие несрочные дела (<5 мин), чтобы они не перебивали глубокую работу. Закрываются пакетом за 15–20 минут, а не по «правилу 2 минут» посреди дня.",
+                title: "Список мелких дел (20 мин)",
+                content: "> Сюда складываются мелкие несрочные дела (<5 мин), чтобы они не перебивали глубокую работу. Закрываются пакетом за 15–20 минут, а не посреди дня.",
                 tags: &["jedi_batch"],
                 checklist: &[
                     "Разобрать 5 старых скриншотов / закладок",
                     "Ответить на пару мелких несрочных сообщений",
-                    "(Идея для пилотирования: что в этой рутине можно упростить или вообще перестать делать?)",
+                    "(Спроси себя: что в этой рутине можно упростить или вообще перестать делать?)",
                 ],
             },
             BuiltinJediTemplate {
                 id: "jedi_joy_map",
                 title: "Карта радости",
-                content: "> Список простых вещей, которые радуют меня «просто потому что прёт» — без цели, без пользы и без чувства вины. Сюда направляем первые высвободившиеся силы вместо новой работы!",
+                content: "> Список простых вещей, которые радуют меня просто так — без цели, без пользы и без чувства вины. Сюда направляем первые высвободившиеся силы вместо новой работы!",
                 tags: &["карта_радости"],
                 checklist: &[
                     "15-минутные радости (кофе в тишине, прогулка без телефона, любимый трек…)",
@@ -610,12 +641,12 @@ pub fn builtin_jedi_templates(lang: &str) -> Vec<BuiltinJediTemplate> {
             },
             BuiltinJediTemplate {
                 id: "jedi_wishlist",
-                title: "Список Хотелок",
-                content: "> Искренние желания (от которых «шевелятся бабочки»), без выдуманных цифр SMART и навязанных «надо». Используется для проверки Закона Хомяка и разметки 🟢 Зелёных задач.",
+                title: "Список целей и желаний",
+                content: "> Искренние желания, без выдуманных цифр SMART и навязанных «надо». Используется, чтобы отмечать задачи «🟢 К цели».",
                 tags: &["хотелки"],
                 checklist: &[
-                    "Хотелка 1 — (чтобы что?)",
-                    "Хотелка 2 — (чтобы что?)",
+                    "Желание 1 — (для чего это важно?)",
+                    "Желание 2 — (для чего это важно?)",
                 ],
             },
         ]
@@ -1139,9 +1170,9 @@ pub fn get_jedi_today_anchor(
     }
 
     let formatted_anchor = if tasks.is_empty() {
-        "---\n**В «Надо сегодня» пусто** — можно отдохнуть или добрать 1 задачу из «Можно сегодня».".to_string()
+        "---\n**В «Главных на сегодня» пусто** — можно отдохнуть или добрать 1 задачу из «На этой неделе».".to_string()
     } else {
-        let mut lines = vec!["---".to_string(), "**А ещё сегодня тебе надо…**".to_string()];
+        let mut lines = vec!["---".to_string(), "**А ещё сегодня стоит сделать…**".to_string()];
         for t in &tasks {
             lines.push(format!("- {} {}", kano_emoji(t.is_green, &t.priority), t.title));
         }
@@ -1349,6 +1380,150 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n"),
             _ => text.to_string(),
+        }
+    }
+
+    #[test]
+    fn kano_emoji_green_always_pure_green() {
+        assert_eq!(kano_emoji(true, "high"), "🟢");
+        assert_eq!(kano_emoji(true, "medium"), "🟢");
+        assert_eq!(kano_emoji(true, "low"), "🟢");
+        assert_eq!(kano_emoji(true, "none"), "🟢");
+        assert_eq!(kano_emoji(false, "high"), "🔴");
+        assert_eq!(kano_emoji(false, "none"), "⚪");
+    }
+
+    #[test]
+    fn select_jedi_skill_routes_plain_language_prompts() {
+        assert_eq!(
+            select_jedi_skill("today", "Разгрузи «Главные на сегодня» до 3 задач").0,
+            "kano_pruning"
+        );
+        assert_eq!(
+            select_jedi_skill("today", "Предложи 1 задачу «🟢 К цели» на утро").0,
+            "kano_pruning"
+        );
+        assert_eq!(
+            select_jedi_skill("today", "Read my wishlist and recommend 1 goal-moving task").0,
+            "kano_pruning"
+        );
+        assert_eq!(
+            select_jedi_skill("today", "Найди размытые задачи и перепиши в первый шаг").0,
+            "monkey_radish"
+        );
+        assert_eq!(
+            select_jedi_skill("today", "Предложи прореживание старых хвостов или перенос в Инкубатор").0,
+            "kano_pruning"
+        );
+        assert_eq!(
+            select_jedi_skill("today", "Identify stale tasks and propose cancel_task or moving them to Incubator").0,
+            "kano_pruning"
+        );
+        assert_eq!(
+            select_jedi_skill("task", "Спокойно разбери, почему не хочется браться за эту задачу").0,
+            "thinking_note"
+        );
+        assert_eq!(
+            select_jedi_skill("task", "Evaluate this decision with 4 pros and 4 negative consequences").0,
+            "thinking_note"
+        );
+        assert_eq!(
+            select_jedi_skill("inbox", "Process the oldest items").0,
+            "inbox_digester"
+        );
+        assert_eq!(
+            select_jedi_skill("task", "Помоги разобрать эту запись из очереди").0,
+            "inbox_digester"
+        );
+        assert_eq!(
+            select_jedi_skill("notes", "Check logic of arguments").0,
+            "thinking_note"
+        );
+        assert_eq!(
+            select_jedi_skill("statistics", "Balance weekly inflow").0,
+            "kano_pruning"
+        );
+    }
+
+    #[test]
+    fn list_jedi_reflections_returns_recent_desc() {
+        let mut db = Database::open_in_memory("jedi-ref-list").unwrap();
+        for (dk, mf) in [("2026-12-20", 3), ("2026-12-22", 7), ("2026-12-21", 4)] {
+            db.save_jedi_reflection(&crate::models::JediDailyReflectionDto {
+                day_key: dk.into(),
+                morning_freshness: Some(mf),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let rows = db.list_jedi_reflections(2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].day_key, "2026-12-22");
+        assert_eq!(rows[1].day_key, "2026-12-21");
+    }
+
+    #[test]
+    fn ci_no_book_jargon_in_library_and_templates() {
+        let banned = [
+            "редиск",
+            "улитк",
+            "обезьян",
+            "фланёр",
+            "душнот",
+            "кальсон",
+            "горилл",
+            "золушк",
+            "рукожоп",
+            "гвоздодёр",
+            "задачедн",
+            "волшебной фе",
+            "закон хомяка",
+            "radish",
+            "snail",
+            "monkey",
+            "flaneur",
+            "flâneur",
+            "gorilla",
+            "cinderella",
+            "crowbar",
+            "nail-puller",
+            "magic fairy",
+            "hamster law",
+        ];
+        let raw_lib: RawLibraryFile = serde_json::from_str(JEDI_LIBRARY_JSON).unwrap();
+        let mut blobs: Vec<(String, String)> = Vec::new();
+        for p in raw_lib.practices {
+            blobs.push((
+                format!("library:{}", p.id),
+                format!("{} {} {} {}", p.title_ru, p.why_ru, p.title_en, p.why_en),
+            ));
+        }
+        blobs.push((
+            "library:daily_thoughts_ru".into(),
+            raw_lib.daily_thoughts_ru.join(" "),
+        ));
+        blobs.push((
+            "library:daily_thoughts_en".into(),
+            raw_lib.daily_thoughts_en.join(" "),
+        ));
+        for lang in ["ru", "en"] {
+            for t in builtin_jedi_templates(lang) {
+                blobs.push((
+                    format!("template:{lang}:{}", t.id),
+                    format!("{} {} {}", t.title, t.content, t.checklist.join(" ")),
+                ));
+            }
+        }
+        for (src, txt) in blobs {
+            let lc = txt.to_lowercase();
+            for term in banned {
+                assert!(
+                    !lc.contains(term),
+                    "Book jargon '{}' found in '{}'",
+                    term,
+                    src
+                );
+            }
         }
     }
 

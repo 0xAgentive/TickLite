@@ -342,73 +342,75 @@
           </button>
         </div>
 
-        {#if !isBulk && (store.appPrefs.jedi_mode ?? "off") !== "off" && item.kind !== "note"}
+        {#if !isBulk && item.kind !== "note"}
           <div class="sep"></div>
-          <div class="bar-label"><span>{t("jediEdition")}</span></div>
-          <div class="jedi-box-strip">
-            <button
-              type="button"
-              class="strip-btn jedi-box-btn"
-              class:active={item.jedi_box === "must_today"}
-              onclick={async () => {
-                const ref = refreshTargetUid(item.uid);
-                close();
-                try {
-                  await api.moveItemJediBox(item.uid, "must_today");
-                  await store.refreshAfterMutation(ref);
-                } catch (err) {
-                  console.warn("[jedi] ctx move must_today failed:", err);
-                  store.showToast(String(err));
-                }
-              }}
-            >{t("jediToMust")}</button>
-            <button
-              type="button"
-              class="strip-btn jedi-box-btn"
-              class:active={item.jedi_box === "can_week"}
-              onclick={async () => {
-                const ref = refreshTargetUid(item.uid);
-                close();
-                try {
-                  await api.moveItemJediBox(item.uid, "can_week");
-                  await store.refreshAfterMutation(ref);
-                } catch (err) {
-                  console.warn("[jedi] ctx move can_week failed:", err);
-                  store.showToast(String(err));
-                }
-              }}
-            >{t("jediToWeek")}</button>
-            <button
-              type="button"
-              class="strip-btn jedi-box-btn"
-              class:active={item.jedi_box === "later"}
-              onclick={async () => {
-                const ref = refreshTargetUid(item.uid);
-                close();
-                try {
-                  await api.moveItemJediBox(item.uid, "later");
-                  await store.refreshAfterMutation(ref);
-                } catch (err) {
-                  console.warn("[jedi] ctx move later failed:", err);
-                  store.showToast(String(err));
-                }
-              }}
-            >{t("jediToLater")}</button>
-          </div>
-          <div class="ctx-item-wrap">
-            <button
-              type="button"
-              class="ctx-row"
-              onclick={() => {
-                const d = new Date(Date.now() + 7 * 86_400_000);
-                fairyDateInput = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-                subMode = "fairy";
-              }}
-            >
-              <span class="ctx-left"><span>🧚</span><span>{t("jediFairyHideUntil")}</span></span>
-              <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
-            </button>
-          </div>
+          {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+            <div class="bar-label"><span>{t("jediEdition")}</span></div>
+            <div class="jedi-box-strip">
+              <button
+                type="button"
+                class="strip-btn jedi-box-btn"
+                class:active={item.jedi_box === "must_today"}
+                onclick={async () => {
+                  const ref = refreshTargetUid(item.uid);
+                  close();
+                  try {
+                    await api.moveItemJediBox(item.uid, "must_today");
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    console.warn("[jedi] ctx move must_today failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >{t("jediToMust")}</button>
+              <button
+                type="button"
+                class="strip-btn jedi-box-btn"
+                class:active={item.jedi_box === "can_week"}
+                onclick={async () => {
+                  const ref = refreshTargetUid(item.uid);
+                  close();
+                  try {
+                    await api.moveItemJediBox(item.uid, "can_week");
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    console.warn("[jedi] ctx move can_week failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >{t("jediToWeek")}</button>
+              <button
+                type="button"
+                class="strip-btn jedi-box-btn"
+                class:active={item.jedi_box === "later"}
+                onclick={async () => {
+                  const ref = refreshTargetUid(item.uid);
+                  close();
+                  try {
+                    await api.moveItemJediBox(item.uid, "later");
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    console.warn("[jedi] ctx move later failed:", err);
+                    store.showToast(String(err));
+                  }
+                }}
+              >{t("jediToLater")}</button>
+            </div>
+            <div class="ctx-item-wrap">
+              <button
+                type="button"
+                class="ctx-row"
+                onclick={() => {
+                  const d = new Date(Date.now() + 7 * 86_400_000);
+                  fairyDateInput = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+                  subMode = "fairy";
+                }}
+              >
+                <span class="ctx-left"><span>📅</span><span>{t("jediFairyHideUntil")}</span></span>
+                <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
+              </button>
+            </div>
+          {/if}
           <div class="ctx-item-wrap">
             <button
               type="button"
@@ -425,32 +427,34 @@
                 }
               }}
             >
-              <span class="ctx-left"><span>{item.is_green ? "🟢" : "⚪"}</span><span>{t("jediGreenToggle")}</span></span>
+              <span class="ctx-left"><span>{item.is_green ? "🟢" : "○"}</span><span>{t("jediGreenToggle")}</span></span>
               {#if item.is_green}<span class="acc"><Icon name="check" size={13} /></span>{/if}
             </button>
           </div>
-          <div class="ctx-item-wrap">
-            <button
-              type="button"
-              class="ctx-row"
-              onclick={async () => {
-                const ref = refreshTargetUid(item.uid);
-                close();
-                try {
-                  const res = await api.createWaitingFollowupTask(item.uid);
-                  await store.refreshAfterMutation(ref);
-                  if (res) {
-                    store.showToast(isEn() ? "Follow-up added to Waiting-For" : "Контроль добавлен в «Долги»");
+          {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+            <div class="ctx-item-wrap">
+              <button
+                type="button"
+                class="ctx-row"
+                onclick={async () => {
+                  const ref = refreshTargetUid(item.uid);
+                  close();
+                  try {
+                    const res = await api.createWaitingFollowupTask(item.uid);
+                    await store.refreshAfterMutation(ref);
+                    if (res) {
+                      store.showToast(isEn() ? "Follow-up added to Waiting-For" : "Контроль добавлен в «Долги»");
+                    }
+                  } catch (err) {
+                    console.warn("[jedi] ctx followup failed:", err);
+                    store.showToast(String(err));
                   }
-                } catch (err) {
-                  console.warn("[jedi] ctx followup failed:", err);
-                  store.showToast(String(err));
-                }
-              }}
-            >
-              <span class="ctx-left"><span>🤝</span><span class="truncate">{t("jediCreateWaitingFollowup")}</span></span>
-            </button>
-          </div>
+                }}
+              >
+                <span class="ctx-left"><span>🤝</span><span class="truncate">{t("jediCreateWaitingFollowup")}</span></span>
+              </button>
+            </div>
+          {/if}
         {/if}
 
         <div class="sep"></div>

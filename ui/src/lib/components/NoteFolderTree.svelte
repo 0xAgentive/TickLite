@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { api, type ItemSummaryDto, type NoteFolderDto } from "../api";
   import { isEn, t } from "../i18n.svelte";
   import { store } from "../store.svelte";
@@ -18,10 +19,28 @@
   let dropRoot = $state(false);
   let creatingInParent = $state<string | null | undefined>(undefined); // undefined=closed, null=root
   let newFolderName = $state("");
+  let newFolderInputEl = $state<HTMLInputElement | null>(null);
   let renamingUid = $state<string | null>(null);
   let renameDraft = $state("");
+  let renameInputEl = $state<HTMLInputElement | null>(null);
   let folderMenu = $state<{ x: number; y: number; folder: NoteFolderDto } | null>(null);
   let moveSubOpen = $state(false);
+
+  async function openCreateFolderInput(parentUid: string | null) {
+    creatingInParent = parentUid;
+    newFolderName = "";
+    await tick();
+    newFolderInputEl?.focus();
+    newFolderInputEl?.scrollIntoView({ block: "nearest" });
+  }
+
+  async function openRenameFolderInput(folder: NoteFolderDto) {
+    renamingUid = folder.uid;
+    renameDraft = folder.name;
+    await tick();
+    renameInputEl?.focus();
+    renameInputEl?.select();
+  }
 
   let folders = $derived(
     (store.noteFolders ?? []).filter((f) => f.list_uid === listUid && !f.deleted_at),
@@ -217,10 +236,7 @@
     <button
       type="button"
       class="nft-btn"
-      onclick={() => {
-        creatingInParent = null;
-        newFolderName = "";
-      }}
+      onclick={() => void openCreateFolderInput(null)}
       title={t("newFolder")}
     >
       <Icon name="folder" size={12} /> <span>{t("newFolder")}</span>
@@ -249,9 +265,9 @@
     <form class="nft-create-row" onsubmit={(e) => void submitNewFolder(e)}>
       <input
         type="text"
+        bind:this={newFolderInputEl}
         bind:value={newFolderName}
         placeholder={isEn() ? "Folder name..." : "Имя папки..."}
-        autofocus
         onkeydown={(e) => e.key === "Escape" && (creatingInParent = undefined)}
       />
       <button type="submit" class="nft-btn primary">{t("create")}</button>
@@ -329,8 +345,8 @@
             <input
               type="text"
               class="nft-rename-inp"
+              bind:this={renameInputEl}
               bind:value={renameDraft}
-              autofocus
               onclick={(e) => e.stopPropagation()}
               onkeydown={(e) => {
                 if (e.key === "Enter") void submitRename(f.uid);
@@ -339,7 +355,7 @@
               onblur={() => void submitRename(f.uid)}
             />
           {:else}
-            <span class="nft-name truncate">{f.name}</span>
+            <span class="nft-name clamp-2">{f.name}</span>
           {/if}
           <span class="nft-cnt tabular">{row.count}</span>
           <button
@@ -382,7 +398,7 @@
           }}
         >
           <Icon name="file-text" size={12} color="var(--ink-muted)" />
-          <span class="nft-name truncate">{it.title}</span>
+          <span class="nft-name clamp-2">{it.title}</span>
           {#if it.attachment_count > 0}
             <span class="nft-cnt tabular"><Icon name="paperclip" size={10} /></span>
           {/if}
@@ -405,8 +421,8 @@
     onclick={(e) => e.stopPropagation()}
   >
     <button type="button" onclick={() => { folderMenu = null; moveSubOpen = false; void createNoteIn(mf.uid); }}>{t("newNote")}</button>
-    <button type="button" onclick={() => { folderMenu = null; moveSubOpen = false; creatingInParent = mf.uid; newFolderName = ""; }}>{t("newFolder")}</button>
-    <button type="button" onclick={() => { folderMenu = null; moveSubOpen = false; renamingUid = mf.uid; renameDraft = mf.name; }}>{isEn() ? "Rename" : "Переименовать"}</button>
+    <button type="button" onclick={() => { folderMenu = null; moveSubOpen = false; void openCreateFolderInput(mf.uid); }}>{t("newFolder")}</button>
+    <button type="button" onclick={() => { folderMenu = null; moveSubOpen = false; void openRenameFolderInput(mf); }}>{isEn() ? "Rename" : "Переименовать"}</button>
     <button type="button" class="nft-ctx-sub-trigger" onclick={() => (moveSubOpen = !moveSubOpen)}>
       <span>{isEn() ? "Move folder to…" : "Переместить папку в…"}</span>
       <span>{moveSubOpen ? "▾" : "▸"}</span>
@@ -518,6 +534,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
     min-height: 28px;
     padding: 3px 8px;
     border-radius: 6px;
@@ -546,6 +563,17 @@
   .nft-name {
     flex: 1;
     min-width: 0;
+  }
+  .nft-name.clamp-2 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
   }
   .nft-cnt {
     font-size: 11px;

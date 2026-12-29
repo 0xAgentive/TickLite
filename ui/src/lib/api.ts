@@ -3463,6 +3463,10 @@ export const api = {
     if (!isTauriRuntime()) return rawPath;
     return invoke("open_local_path", { rawPath });
   },
+  async openFileDirectly(rawPath: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_file_directly", { rawPath });
+  },
   async toggleWindowInGroup(groupId: string, windowLabel: string): Promise<WindowGroupDto[]> {
     if (!isTauriRuntime()) return previewWindowGroups;
     return invoke("toggle_window_in_group", { groupId, windowLabel });
@@ -3786,11 +3790,13 @@ export const api = {
   setItemJediFlags,
   getJediMetrics,
   getJediReflection,
+  listJediReflections,
   saveJediReflection,
   getJediLibrary,
   installJediTemplates,
   detectJediMigrationHint,
   applyJediMigrationHint,
+  getJediTodayAnchor,
   createWaitingFollowupTask,
   startJediTimer,
   stopJediTimer,
@@ -4348,24 +4354,39 @@ export async function getJediMetrics(): Promise<JediMetricsDto> {
   return await invoke<JediMetricsDto>("get_jedi_metrics_cmd");
 }
 
+const previewJediReflections = new Map<string, JediDailyReflectionDto>();
+
 export async function getJediReflection(dayKey?: string): Promise<JediDailyReflectionDto> {
   if (!isTauriRuntime()) {
-    return {
-      day_key: dayKey || new Date().toISOString().slice(0, 10),
-      gratitude_yesterday: "",
-      morning_freshness: null,
-      subjective_minute_sec: null,
-      inbox_zero_reached: false,
-      no_list_day: false,
-      created_at: 0,
-      updated_at: 0,
-    };
+    const dk = dayKey || new Date().toISOString().slice(0, 10);
+    return (
+      previewJediReflections.get(dk) ?? {
+        day_key: dk,
+        gratitude_yesterday: "",
+        morning_freshness: null,
+        subjective_minute_sec: null,
+        inbox_zero_reached: false,
+        no_list_day: false,
+        created_at: 0,
+        updated_at: 0,
+      }
+    );
   }
   return await invoke<JediDailyReflectionDto>("get_jedi_reflection_cmd", { dayKey: dayKey ?? null });
 }
 
+export async function listJediReflections(limit = 14): Promise<JediDailyReflectionDto[]> {
+  if (!isTauriRuntime()) return Array.from(previewJediReflections.values()).slice(0, limit);
+  return await invoke<JediDailyReflectionDto[]>("list_jedi_reflections_cmd", { limit });
+}
+
 export async function saveJediReflection(input: JediDailyReflectionDto): Promise<JediDailyReflectionDto> {
-  if (!isTauriRuntime()) return input;
+  if (!isTauriRuntime()) {
+    const dk = input.day_key || new Date().toISOString().slice(0, 10);
+    const saved = { ...input, day_key: dk };
+    previewJediReflections.set(dk, saved);
+    return saved;
+  }
   return await invoke<JediDailyReflectionDto>("save_jedi_reflection_cmd", { input });
 }
 
@@ -4395,6 +4416,21 @@ export async function applyJediMigrationHint(
     applyLists,
     migrateGreenTag,
   });
+}
+
+export async function getJediTodayAnchor(limit = 3): Promise<JediTodayAnchorDto> {
+  if (!isTauriRuntime()) {
+    const today = new Date().toISOString().slice(0, 10);
+    const ref = previewJediReflections.get(today);
+    return {
+      is_no_list_day: Boolean(ref?.no_list_day),
+      must_today_count: 0,
+      historical_median: 3,
+      tasks: [],
+      formatted_anchor: "",
+    };
+  }
+  return await invoke<JediTodayAnchorDto>("get_jedi_today_anchor_cmd", { limit });
 }
 
 export async function createWaitingFollowupTask(sourceUid: string): Promise<ItemDetailDto | null> {

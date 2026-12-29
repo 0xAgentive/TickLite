@@ -14,6 +14,7 @@
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
   import { triggerHaptic } from "../haptics";
+  import { openOrCreateJoyMapNote } from "../jedi";
   import HabitQuickModals from "./HabitQuickModals.svelte";
   import Icon from "./Icon.svelte";
 
@@ -133,20 +134,11 @@
 
   async function openJoyMapNote() {
     try {
-      const title = isEn() ? "Joy Map" : "Карта радости";
-      const rows = await api.querySmartView({ kind: "notes" }, 200, 0);
-      const found = rows.find((x) => x.title.toLowerCase().includes("карта радости") || x.title.toLowerCase().includes("joy map"));
-      if (found) {
+      const uid = await openOrCreateJoyMapNote(isEn());
+      if (uid) {
+        await store.refreshAfterMutation(uid);
         store.activeTab = "tasks";
-        void store.selectItem(found.uid);
-        return;
-      }
-      const created = await api.quickAdd(title, { ignoreViewContext: true });
-      if (created) {
-        await api.convertItemKind(created.uid, "note");
-        await store.refreshAfterMutation(created.uid);
-        store.activeTab = "tasks";
-        void store.selectItem(created.uid);
+        void store.selectItem(uid);
       }
     } catch (err) {
       console.warn("[jedi] openJoyMapNote failed:", err);

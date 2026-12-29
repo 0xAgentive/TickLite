@@ -5,6 +5,7 @@
     api,
     isTauriRuntime,
     type GmailMailDaysDto,
+    type JediDailyReflectionDto,
     type StatisticsBundleDto,
     type StatsBreakdownRow,
     type StatsHeatmapCell,
@@ -12,7 +13,7 @@
   } from "../api";
   import { localIsoDate } from "../dateFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
-  import { FATIGUE_GUIDE_EN, FATIGUE_GUIDE_RU } from "../jedi";
+  import { FATIGUE_GUIDE_EN, FATIGUE_GUIDE_RU, isAiConfigured } from "../jedi";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
@@ -44,9 +45,25 @@
   let fatigueModalOpen = $state(false);
   let pruneModalOpen = $state(false);
   let gmailMailDays = $state.raw<GmailMailDaysDto | null>(null);
+  let recentReflections = $state.raw<JediDailyReflectionDto[]>([]);
   let gmailLoading = $state(false);
   let gmailError = $state<string | null>(null);
   let wasStatsActive = false;
+  let aiReadyStats = $derived(
+    isAiConfigured(store.appPrefs, platform.caps.is_desktop, store.syncConfigured),
+  );
+  let lowFreshDays = $derived(
+    recentReflections.filter((r) => r.morning_freshness !== null && r.morning_freshness <= 4).length,
+  );
+
+  async function loadRecentReflections() {
+    if (!jediEnabled) return;
+    try {
+      recentReflections = await api.listJediReflections(14);
+    } catch (err) {
+      console.warn("[jedi] listJediReflections failed:", err);
+    }
+  }
 
   async function loadGmailMailDays(force = false) {
     if (!jediEnabled || gmailLoading) return;
@@ -74,6 +91,7 @@
     const isJedi = jediEnabled;
     if (isNowActive && isJedi && !wasStatsActive) {
       untrack(() => {
+        void loadRecentReflections();
         const cur = gmailMailDays;
         const stale = !cur || !cur.fetched_at_ms || Date.now() - cur.fetched_at_ms >= 30 * 60_000;
         if (stale && !gmailLoading) {
@@ -995,7 +1013,7 @@
                       class="act-btn"
                       disabled={gmailLoading}
                       onclick={() => void loadGmailMailDays(true)}
-                      title={isEn() ? "Refresh Gmail mail-days" : "Обновить письмодни Gmail"}
+                      title={isEn() ? "Refresh Gmail unread age" : "Обновить возраст Gmail"}
                     >
                       {gmailLoading ? "…" : "↻"}
                     </button>
@@ -1022,6 +1040,57 @@
               </div>
             {/if}
           </div>
+
+          <div class="jedi-takeaway-box">
+            <span class="jedi-takeaway-txt">
+              {#if nd.net_delta > 2}
+                {isEn()
+                  ? `You added ${nd.net_delta} more tasks than you closed this week — trim 10% of the oldest items to lower pressure.`
+                  : `За неделю пришло на ${nd.net_delta} задач больше, чем закрылось — проредите 10% самых старых, чтобы снять давление.`}
+              {:else if ap.d30_plus >= 5}
+                {isEn()
+                  ? `${ap.d30_plus} items have been sitting for 30+ days — worth checking if you still want them.`
+                  : `В списке ${ap.d30_plus} дел старше 30 дней — стоит спокойно решить, какие ещё нужны.`}
+              {:else}
+                {isEn()
+                  ? "Healthy inflow/outflow balance this week — keep a calm pace."
+                  : "Хороший баланс притока и закрытых дел за неделю — держите спокойный темп."}
+              {/if}
+            </span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="act-btn" onclick={() => (pruneModalOpen = true)}>
+                {isEn() ? "Prune 10% oldest" : "Проредить 10% самых старых"}
+              </button>
+              {#if aiReadyStats}
+                <button
+                  type="button"
+                  class="act-btn"
+                  onclick={() =>
+                    store.openAiPanel(
+                      "statistics",
+                      null,
+                      t("statistics"),
+                      isEn()
+                        ? "Suggest a gentle 10% pruning plan for my oldest tasks (cancel_task with reason or Incubator, never delete) and summarize inflow/outflow balance."
+                        : "Предложи бережное прореживание 10% самых старых задач (cancel_task с причиной или Инкубатор, без удалений) и короткий вывод по балансу недели.",
+                    )}
+                >{t("jediWithAiBtn")}</button>
+              {/if}
+            </div>
+          </div>
+
+          {#if lowFreshDays >= 7}
+            <div class="jedi-fatigue-alert" role="note">
+              <span>
+                {isEn()
+                  ? `Low morning freshness (≤4/10) recorded on ${lowFreshDays} of the last 14 days. Consider lowering the load (No-List Day), prioritizing sleep, and checking in with a doctor (therapist/neurologist) if fatigue persists despite rest.`
+                  : `Низкая утренняя свежесть (≤4/10) отмечена в ${lowFreshDays} из последних 14 записей. Берегите сон, снизьте нагрузку («День без списка»), а если усталость не проходит после отдыха — стоит проконсультироваться с врачом (терапевт/невролог).`}
+              </span>
+              <button type="button" class="act-btn" onclick={() => (fatigueModalOpen = true)}>
+                {t("jediFatigueGuideLink")}
+              </button>
+            </div>
+          {/if}
 
           <div class="jedi-noise-row">
             <span class="jedi-noise-note">{t("jediNoiseFootnote")}</span>
@@ -1600,6 +1669,40 @@
     border-radius: 9px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
+  }
+  .jedi-takeaway-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--ink-primary);
+  }
+  .jedi-takeaway-txt {
+    flex: 1;
+    min-width: 220px;
+    line-height: 1.4;
+  }
+  .jedi-fatigue-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--warn) 10%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border-subtle));
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    line-height: 1.4;
   }
   .jedi-noise-note { font-size: 11.5px; color: var(--ink-muted); }
   .jedi-modal-backdrop {

@@ -1,8 +1,8 @@
-### SKILL: "ЧТОБЫЧТОТОР" (GREEN TASKS), CAPACITY BALANCING & CONSCIOUS -10% PRUNING
-1. Capacity check: compare `must_today` against `historical_median` (30d). If overloaded, apply Законы впихивания and propose moving excess items to `can_week`.
-2. Kano matrix (`is_green` + `priority`):
-   - `is_green = true` (🟢 Green): directly advances user's sincere Хотелки (read `#хотелки` note if available); skipping causes no immediate disaster. Nominate 1 Green task for tomorrow morning before mail/chats.
-   - Trace 2–4 iterations of "Чтобы что?" to catch fake greenwashing (*"сделать отчёт → чтобы не уволили → чтобы отпуск"* is Red, NOT Green!).
-   - Highlight neglected Хотелки with zero Green tasks (Закон Хомяка).
-   - For urgent Reds (`priority = high, is_green = false`): remind about Принцип осознанного рукожопия (good enough to save fuel for Greens).
-3. Conscious -10% Pruning: pick 3–5 oldest/highest-Task-Days items; propose `cancel_task` (with optional `reason`, status "Не буду выполнять") or move to Incubator (NEVER delete!). Ask: *"Я правда хочу это делать, или считаю важным только потому, что когда-то записал?"*
+### SKILL: GOAL ALIGNMENT (GREEN TASKS), CAPACITY BALANCING & CONSCIOUS -10% PRUNING
+1. Capacity check: compare `must_today` against `historical_median` (30d). If overloaded, remind gently that taking one extra priority pushes out another, and propose moving excess items to `can_week`.
+2. Goal vs. Urgency matrix (`is_green` + `priority`):
+   - `is_green = true` (🟢 К цели): directly advances the user's genuine goals and wishes (read `#хотелки` note if available); skipping it today causes no immediate disaster. Nominate 1 green task for tomorrow morning before email/chats.
+   - Trace 2–4 iterations of "Для чего это нужно?" to catch fake goal tasks (e.g. *"сделать отчёт → чтобы не уволили → чтобы был отпуск"* is urgent routine, NOT a goal-moving task).
+   - Highlight neglected personal goals/wishes that currently have zero green tasks planned.
+   - For urgent routine (`priority = high, is_green = false`): suggest doing it "good enough" rather than perfectly so energy remains for meaningful goals.
+3. Conscious -10% Pruning: pick 3–5 oldest/longest-stalled items; propose `cancel_task` (with optional `reason`, status "Не буду выполнять") or move to Incubator (NEVER delete!). Ask: *"Я правда хочу это делать, или считаю важным только потому, что когда-то записал?"*

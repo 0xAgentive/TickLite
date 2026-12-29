@@ -121,7 +121,7 @@
     }, 300);
   }
   let fullscreen = $state(false);
-  let modeTab = $state<"pomo" | "stopwatch" | "brake" | "subj_min">("pomo");
+  let modeTab = $state<"pomo" | "stopwatch" | "reset">("pomo");
   let stopConfirmOpen = $state(false);
   let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
   let pendingSummary = $state<PendingPomodoroSummaryDto | null>(null);
@@ -149,7 +149,7 @@
   });
 
   $effect(() => {
-    if (relaxAuto && modeTab === "brake") {
+    if (relaxAuto && modeTab === "reset") {
       if (!relaxAutoHandle) {
         relaxAutoHandle = setInterval(() => {
           relaxIdx = (relaxIdx + 1) % relaxSteps.length;
@@ -297,7 +297,7 @@
     }
   }
 
-  async function startAux(kind: "brake_15m" | "silence_2m" | "silence_4m", secs: number, label: string) {
+  async function startAux(kind: "brake_15m" | "silence_2m" | "silence_4m" | "review_5m", secs: number, label: string) {
     breathCount = 0;
     try {
       auxTimer = await api.startJediTimer(kind, secs, null, label);
@@ -336,7 +336,7 @@
 
   $effect(() => {
     const fm = store.focus?.mode;
-    if (modeTab === "brake" || modeTab === "subj_min") return;
+    if (modeTab === "reset") return;
     if (fm === "stopwatch") modeTab = "stopwatch";
     else if (fm) modeTab = "pomo";
   });
@@ -395,8 +395,8 @@
 
   let pendingModeSwitch = $state<"pomo" | "stopwatch" | null>(null);
 
-  function switchMode(m: "pomo" | "stopwatch" | "brake" | "subj_min") {
-    if (m === "brake" || m === "subj_min") {
+  function switchMode(m: "pomo" | "stopwatch" | "reset") {
+    if (m === "reset") {
       modeTab = m;
       return;
     }
@@ -481,7 +481,7 @@
       void dismissPendingSum();
       return;
     }
-    if (modeTab === "subj_min" && (e.code === "Space" || e.key === " ") && !isInput) {
+    if (modeTab === "reset" && subjRunning && (e.code === "Space" || e.key === " ") && !isInput) {
       e.preventDefault();
       void toggleSubjMinute();
       return;
@@ -512,8 +512,7 @@
           <button class:active={modeTab === "pomo"} onclick={() => switchMode("pomo")}>{t("pomoShort")}</button>
           <button class:active={modeTab === "stopwatch"} onclick={() => switchMode("stopwatch")}>{t("stopwatch")}</button>
           {#if jediEnabled}
-            <button class:active={modeTab === "brake"} onclick={() => switchMode("brake")}>{t("jediBrakeTab")}</button>
-            <button class:active={modeTab === "subj_min"} onclick={() => switchMode("subj_min")}>{t("jediSubjMinTab")}</button>
+            <button class:active={modeTab === "reset"} onclick={() => switchMode("reset")}>{t("jediResetTab")}</button>
           {/if}
         </div>
         <div
@@ -610,45 +609,63 @@
         </div>
       {/if}
 
-      {#if modeTab === "brake"}
+      {#if modeTab === "reset"}
         <div class="jedi-aux-pane">
           <div class="jedi-aux-card">
-            <strong>🛑 {isEn() ? "Conscious Brake (15m + 20 breaths)" : "Осознанный тормоз (15м + 20 вдохов)"}</strong>
+            <strong>⏱️ {isEn() ? "Tension Check (1 min)" : "Проверка напряжения (1 мин)"}</strong>
+            <div style="font-size:12px;color:var(--ink-muted);line-height:1.4;">
+              {isEn()
+                ? "When to use: before trusting urgency or starting heavy work. Press Start, close your eyes, and stop when it feels like 60s."
+                : "Когда использовать: перед тем как доверять ощущению «срочности». Нажмите «Старт», закройте глаза и нажмите «Стоп» по ощущению 60 секунд."}
+            </div>
             <div class="jedi-aux-row">
-              {#if auxTimer && auxTimer.kind === "brake_15m"}
-                <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
-                <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
-              {:else}
-                <button type="button" class="sec-pill" onclick={() => void startAux("brake_15m", 900, isEn() ? "Conscious Brake" : "Осознанный тормоз")}>15м {t("start")}</button>
-              {/if}
-              <button type="button" class="sec-pill tabular" onclick={() => (breathCount = Math.min(20, breathCount + 1))}>
-                {isEn() ? "Breaths" : "Вдохов"}: {breathCount}/20
+              <button type="button" class="sec-pill" onclick={() => void toggleSubjMinute()}>
+                {subjRunning ? (isEn() ? "Stop" : "Стоп") : t("start")}
               </button>
-              {#if breathCount > 0}
-                <button type="button" class="sec-pill" onclick={() => (breathCount = 0)}>{t("reset")}</button>
+              {#if subjResultSec !== null}
+                <span class="tabular" style="font-size:18px;font-weight:700;">{subjResultSec.toFixed(1)} {isEn() ? "s" : "с"}</span>
+                <span style="font-size:11.5px;color:var(--ink-secondary);">
+                  {#if subjResultSec < 50}
+                    {isEn() ? "High tempo — try 2 min of silence first." : "Высокий темп — лучше начать с 2 мин тишины."}
+                  {:else if subjResultSec < 60}
+                    {isEn() ? "Slightly brisk, close to calm." : "Чуть быстрее спокойного темпа."}
+                  {:else}
+                    {isEn() ? "Calm, grounded pace." : "Спокойный, ровный темп."}
+                  {/if}
+                </span>
               {/if}
             </div>
           </div>
 
           <div class="jedi-aux-card silence-card">
-            <strong>🧘 {isEn() ? "Silence (2m / 4m)" : "Тишина (2м / 4м)"}</strong>
+            <strong>🧘 {isEn() ? "Short Silence (2 / 4 min)" : "Короткая тишина (2 / 4 мин)"}</strong>
+            <div style="font-size:12px;color:var(--ink-muted);line-height:1.4;">
+              {isEn()
+                ? "When to use: mental noise or hopping between tabs. Sit quietly and count exhales."
+                : "Когда использовать: шум в голове или метание между вкладками. Посидите спокойно, считая выдохи."}
+            </div>
             <div class="jedi-aux-row">
               {#if auxTimer && (auxTimer.kind === "silence_2m" || auxTimer.kind === "silence_4m")}
                 <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
                 <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
               {:else}
-                <button type="button" class="sec-pill" onclick={() => void startAux("silence_2m", 120, isEn() ? "Silence 2m" : "Тишина 2м")}>2м</button>
-                <button type="button" class="sec-pill" onclick={() => void startAux("silence_4m", 240, isEn() ? "Silence 4m" : "Тишина 4м")}>4м</button>
+                <button type="button" class="sec-pill" onclick={() => void startAux("silence_2m", 120, isEn() ? "Short silence 2m" : "Короткая тишина 2м")}>2м</button>
+                <button type="button" class="sec-pill" onclick={() => void startAux("silence_4m", 240, isEn() ? "Short silence 4m" : "Короткая тишина 4м")}>4м</button>
               {/if}
             </div>
           </div>
 
           <div class="jedi-aux-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong>🌬️ {isEn() ? "Relax (8 steps)" : "Расслаблячка (8 шагов)"} ({relaxIdx + 1}/8)</strong>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>🌬️ {isEn() ? "Release Fatigue (5 min + noise)" : "Снять усталость (5 мин + фоновый шум)"} ({relaxIdx + 1}/8)</strong>
               <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;color:var(--ink-secondary);">
                 <input type="checkbox" bind:checked={relaxAuto} /> {isEn() ? "Auto 30s" : "Авто 30с"}
               </label>
+            </div>
+            <div style="font-size:12px;color:var(--ink-muted);line-height:1.4;">
+              {isEn()
+                ? "When to use: midday heaviness, tension in shoulders/jaw, or anxiety."
+                : "Когда использовать: тяжесть днём, зажатость в плечах и челюсти или тревога."}
             </div>
             <p class="relax-step-txt">{relaxSteps[relaxIdx]}</p>
             <div class="jedi-aux-row">
@@ -657,41 +674,36 @@
               <button type="button" class="sec-pill" onclick={() => void pinkNoise.toggleManual(f.config.pink_noise_volume ?? 45)}>
                 {pinkNoise.playing ? "⏸" : "▶"} {t("pinkNoise")}
               </button>
+              {#if auxTimer && auxTimer.kind === "review_5m"}
+                <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
+                <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
+              {:else}
+                <button type="button" class="sec-pill" onclick={() => void startAux("review_5m", 300, isEn() ? "Release fatigue 5m" : "Снять усталость 5м")}>5м {t("start")}</button>
+              {/if}
             </div>
           </div>
-        </div>
-      {:else if modeTab === "subj_min"}
-        <div class="jedi-aux-pane center">
-          <div class="jedi-aux-card" style="text-align:center;max-width:420px;width:100%;">
-            <strong>⏱️ {t("jediSubjMinTab")}</strong>
-            <div style="font-size:12.5px;color:var(--ink-muted);line-height:1.45;">
+
+          <div class="jedi-aux-card">
+            <strong>🛑 {isEn() ? "Work with a Stop (15 min + 20 exhales)" : "Работа с остановкой (15 мин + 20 выдохов)"}</strong>
+            <div style="font-size:12px;color:var(--ink-muted);line-height:1.4;">
               {isEn()
-                ? "Press Start (or Space), close your eyes, and stop when it feels like 60 seconds have passed."
-                : "Нажмите «Старт» (или Пробел), закройте глаза и нажмите «Стоп», когда по ощущениям пройдёт 60 секунд."}
+                ? "When to use: caught yourself rushing or polishing trivia. Stop hard at the bell and take 20 calm exhales."
+                : "Когда использовать: поймали себя на суете или бесконечной шлифовке. По звонку остановитесь и сделайте 20 спокойных выдохов."}
             </div>
-            <button type="button" class="start-btn" style="margin:12px auto;" onclick={() => void toggleSubjMinute()}>
-              {subjRunning ? (isEn() ? "Stop" : "Стоп") : t("start")}
-            </button>
-            {#if subjResultSec !== null}
-              <div class="subj-res-box">
-                <div class="tabular" style="font-size:26px;font-weight:700;">{subjResultSec.toFixed(1)} {isEn() ? "s" : "с"}</div>
-                <div style="font-size:12px;color:var(--ink-secondary);margin-top:4px;">
-                  {#if subjResultSec < 50}
-                    {isEn()
-                      ? "Under 50s — inner tempo is high right now. Try 2 min of Silence or lower the bar before trusting urgency."
-                      : "Короче 50 с — внутренний темп сейчас разогнан. Подойдёт 2 мин Тишины и снижение планки перед оценкой срочности."}
-                  {:else if subjResultSec < 60}
-                    {isEn()
-                      ? "50–59s — slightly brisk, close to baseline."
-                      : "50–59 с — чуть быстрее спокойного темпа, близко к норме."}
-                  {:else}
-                    {isEn()
-                      ? "60s+ — calm and grounded pace. Saved to Experiment Diary."
-                      : "60+ с — спокойный, ровный темп. Сохранено в Дневник экспериментов."}
-                  {/if}
-                </div>
-              </div>
-            {/if}
+            <div class="jedi-aux-row">
+              {#if auxTimer && auxTimer.kind === "brake_15m"}
+                <span class="jedi-aux-clock tabular">{formatClock(auxTimer.remaining_secs)}</span>
+                <button type="button" class="sec-pill" onclick={() => void stopAux()}>{t("cancel")}</button>
+              {:else}
+                <button type="button" class="sec-pill" onclick={() => void startAux("brake_15m", 900, isEn() ? "Work with stop 15m" : "Работа с остановкой 15м")}>15м {t("start")}</button>
+              {/if}
+              <button type="button" class="sec-pill tabular" onclick={() => (breathCount = Math.min(20, breathCount + 1))}>
+                {isEn() ? "Exhales" : "Выдохов"}: {breathCount}/20
+              </button>
+              {#if breathCount > 0}
+                <button type="button" class="sec-pill" onclick={() => (breathCount = 0)}>{t("reset")}</button>
+              {/if}
+            </div>
           </div>
         </div>
       {:else}

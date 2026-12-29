@@ -9,9 +9,22 @@
   interface Props {
     open: boolean;
     onClose: () => void;
+    jediTodayActive?: boolean;
+    jediNoListDay?: boolean;
+    jediVacationMode?: boolean;
+    onToggleNoListDay?: () => void;
+    onToggleVacationMode?: () => void;
   }
 
-  let { open, onClose }: Props = $props();
+  let {
+    open,
+    onClose,
+    jediTodayActive = false,
+    jediNoListDay = false,
+    jediVacationMode = false,
+    onToggleNoListDay,
+    onToggleVacationMode,
+  }: Props = $props();
 
   async function saveListMarkdown() {
     const title = store.viewTitle();
@@ -110,6 +123,39 @@
     </button>
 
     <div class="pop-sep"></div>
+
+    {#if jediTodayActive && (onToggleNoListDay || onToggleVacationMode)}
+      <div class="pop-title">{isEn() ? "Daily rhythm" : "Режим дня"}</div>
+      {#if onToggleNoListDay}
+        <button
+          class="menu-row"
+          onclick={() => {
+            onToggleNoListDay();
+            onClose();
+          }}
+        >
+          <span>🌿 {isEn() ? "No-List Day (rest)" : "День без списка (отдых)"}</span>
+          <span class="chk-ind" class:on={jediNoListDay}>
+            {#if jediNoListDay}<Icon name="check" size={11} strokeWidth={2.5} />{/if}
+          </span>
+        </button>
+      {/if}
+      {#if onToggleVacationMode}
+        <button
+          class="menu-row"
+          onclick={() => {
+            onToggleVacationMode();
+            onClose();
+          }}
+        >
+          <span>🏖️ {isEn() ? "Vacation mode" : "Режим отпуска"}</span>
+          <span class="chk-ind" class:on={jediVacationMode}>
+            {#if jediVacationMode}<Icon name="check" size={11} strokeWidth={2.5} />{/if}
+          </span>
+        </button>
+      {/if}
+      <div class="pop-sep"></div>
+    {/if}
 
     <div class="pop-title">{isEn() ? "Export to Markdown (.md)" : "Экспорт в Markdown (.md)"}</div>
     <button class="menu-row accent-row" onclick={saveListMarkdown}>

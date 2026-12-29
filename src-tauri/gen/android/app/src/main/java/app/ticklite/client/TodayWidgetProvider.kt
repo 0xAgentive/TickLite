@@ -81,7 +81,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
         loadTodayTasks(context)
       }
       val titlePrefix = if (jediActive) {
-        if (isEn) "Must Today" else "Надо сегодня"
+        if (isEn) "Focus Today" else "Главные на сегодня"
       } else {
         if (isEn) "Today" else "Сегодня"
       }
@@ -338,9 +338,8 @@ class TodayWidgetProvider : AppWidgetProvider() {
             if (uid.isEmpty() || title.isEmpty()) continue
             val isHigh = prio >= 5
             val kano = when {
-              isGreen && !isHigh -> "🟢"
-              isGreen && isHigh -> "🟠"
-              !isGreen && isHigh -> "🔴"
+              isGreen -> "🟢"
+              isHigh -> "🔴"
               else -> "⚪"
             }
             val dueLabel = if (dueMs != null && !allDay) {

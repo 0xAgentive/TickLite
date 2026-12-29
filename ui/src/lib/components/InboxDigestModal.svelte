@@ -107,12 +107,12 @@
       return (
         i.status === "open" &&
         i.kind !== "note" &&
-        (lc.includes("доза мелкой фигни") || lc.includes("jedi_batch") || lc.includes("small stuff batch"))
+        (lc.includes("список мелких дел") || lc.includes("доза мелкой фигни") || lc.includes("jedi_batch") || lc.includes("small stuff batch"))
       );
     });
     if (match) return match.uid;
     const list = (store.sidebar?.lists ?? []).find((l) => l.kind !== "note" && !l.uid.startsWith("inbox"));
-    const created = await api.quickAdd(isEn() ? "Small stuff batch (20 min)" : "Доза мелкой фигни (20 мин)", {
+    const created = await api.quickAdd(isEn() ? "Small stuff batch (20 min)" : "Список мелких дел (20 мин)", {
       listUid: list?.uid ?? getInboxUid(),
       ignoreViewContext: true,
     });
@@ -178,7 +178,7 @@
       } else if (mode === "batch") {
         const batchUid = await ensureBatchTaskUid();
         await api.addChecklistItem(batchUid, title);
-        spawnedLog = [...spawnedLog, `+ Доза мелкой фигни: ${title}`];
+        spawnedLog = [...spawnedLog, `+ Список мелких дел: ${title}`];
       } else if (mode === "note") {
         const noteList = (store.sidebar?.lists ?? []).find((l) => l.kind === "note");
         const note = await api.quickAdd(title, {
@@ -229,7 +229,7 @@
       label: current.title,
       initialPrompt: isEn()
         ? `Help digest this Inbox item into 1–3 concrete physical steps or a note: "${current.title}"`
-        : `Помоги переварить эту запись из Входящих в 1–3 конкретных шага или заметку: «${current.title}»`,
+        : `Помоги разобрать эту запись из Входящих в 1–3 конкретных шага или заметку: «${current.title}»`,
     };
     store.aiPanelOpen = true;
     store.aiOpenSeq += 1;
@@ -251,7 +251,7 @@
   <div class="jedi-digest-card" role="dialog" aria-modal="true" aria-label={t("jediDigestBtn")}>
     <div class="jd-head">
       <div>
-        <div class="jd-title">🍽️ {t("jediDigestBtn")}</div>
+        <div class="jd-title">📥 {t("jediDigestBtn")}</div>
         <div class="jd-sub">
           {queue.length > 0
             ? (isEn() ? `Oldest first · remaining: ${queue.length}` : `Сначала самые старые · осталось: ${queue.length}`)
@@ -270,8 +270,8 @@
         <div class="jd-zero-title">{t("jediInboxZeroBanner")}</div>
         <div class="jd-zero-sub">
           {isEn()
-            ? "Marked in your Experiment Diary for today."
-            : "Зафиксировано в Дневнике экспериментов на сегодня."}
+            ? "Marked in your Practice Diary for today."
+            : "Зафиксировано в Дневнике практик на сегодня."}
         </div>
         <button type="button" class="btn primary sm" onclick={() => (store.jediInboxDigestOpen = false)}>
           {t("done")}
@@ -291,7 +291,7 @@
         <button type="button" class="btn sm" class:primary={activeMode === "project"} onclick={() => (activeMode = "project")}>+ {isEn() ? "Project" : "Проект"}</button>
         <button type="button" class="btn sm" class:primary={activeMode === "meeting"} onclick={() => (activeMode = "meeting")}>+ {isEn() ? "Meeting" : "Встреча"}</button>
         <button type="button" class="btn sm" class:primary={activeMode === "incubator"} onclick={() => (activeMode = "incubator")}>+ {t("jediToIncubator")}</button>
-        <button type="button" class="btn sm" class:primary={activeMode === "batch"} onclick={() => (activeMode = "batch")}>+ {isEn() ? "Small batch" : "Доза мелкой фигни"}</button>
+        <button type="button" class="btn sm" class:primary={activeMode === "batch"} onclick={() => (activeMode = "batch")}>+ {isEn() ? "Small batch" : "Мелкие дела"}</button>
         <button type="button" class="btn sm" class:primary={activeMode === "note"} onclick={() => (activeMode = "note")}>+ {isEn() ? "Note" : "Заметка"}</button>
       </div>
 
@@ -371,7 +371,7 @@
           {isEn() ? "Skip" : "Позже"}
         </button>
         <button type="button" class="btn sm primary" disabled={busy} onclick={() => void markDigested()}>
-          ✅ {isEn() ? "Digested (complete source)" : "Переварено"}
+          ✅ {isEn() ? "Processed (complete source)" : "Разобрано"}
         </button>
       </div>
     {/if}

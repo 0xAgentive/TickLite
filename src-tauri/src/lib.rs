@@ -2763,6 +2763,64 @@ fn format_windows_explorer_raw_arg(norm_path: &str, is_file: bool) -> String {
 }
 
 #[tauri::command]
+fn open_file_directly(raw_path: String) -> Result<(), String> {
+    let cleaned = raw_path
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_end_matches(&['.', ',', ';', ')'][..]);
+    if cleaned.is_empty() {
+        return Err("Пустой локальный путь".into());
+    }
+    if cleaned.chars().any(|c| c == '"' || c.is_control()) {
+        return Err("Недопустимые символы в пути".into());
+    }
+    if cleaned.starts_with(r"\\") || cleaned.starts_with("//") {
+        return Err("Сетевые UNC-пути запрещены для прямого открытия".into());
+    }
+    let p = PathBuf::from(cleaned);
+    if !p.is_file() {
+        return Err(format!("Файл не найден на диске: {cleaned}"));
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    const ALLOWED_EXTS: &[&str] = &[
+        "pdf", "md", "txt", "csv", "png", "jpg", "jpeg", "webp", "svg", "docx", "xlsx", "pptx", "json",
+    ];
+    if !ALLOWED_EXTS.contains(&ext.as_str()) {
+        return Err(format!("Недопустимый тип файла для прямого открытия: .{ext}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        open_file_shell_windows(&p)
+    }
+    #[cfg(all(desktop, target_os = "macos"))]
+    {
+        std::process::Command::new("open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(all(desktop, not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = p;
+        Err("Прямое открытие файла недоступно на мобильном устройстве".into())
+    }
+}
+
+#[tauri::command]
 fn open_local_path(raw_path: String) -> Result<String, String> {
     let cleaned = raw_path
         .trim()
@@ -4171,7 +4229,10 @@ fn delete_window_group(app: AppHandle, state: State<'_, SharedState>, id: String
         (ok, all)
     };
     #[cfg(desktop)]
-    desktop::sync_window_group_hotkeys(&app, &all_groups);
+    {
+        desktop::clear_last_active_group_id(Some(&id));
+        desktop::sync_window_group_hotkeys(&app, &all_groups);
+    }
     #[cfg(not(desktop))]
     let _ = all_groups;
     let _ = app.emit("window_groups:changed", &id);
@@ -5365,6 +5426,16 @@ fn get_jedi_reflection_cmd(
 }
 
 #[tauri::command]
+fn list_jedi_reflections_cmd(
+    state: State<'_, SharedState>,
+    limit: Option<usize>,
+) -> Result<Vec<JediDailyReflectionDto>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_jedi_reflections(limit.unwrap_or(14))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn save_jedi_reflection_cmd(
     state: State<'_, SharedState>,
     input: JediDailyReflectionDto,
@@ -5936,6 +6007,7 @@ pub fn run() {
             bulk_update_items,
             open_external_url,
             open_local_path,
+            open_file_directly,
             toggle_window_in_group,
             quick_create_group_for_window,
             export_settings_bundle,
@@ -5962,6 +6034,7 @@ pub fn run() {
             set_item_jedi_flags,
             get_jedi_metrics_cmd,
             get_jedi_reflection_cmd,
+            list_jedi_reflections_cmd,
             save_jedi_reflection_cmd,
             get_jedi_library_cmd,
             install_jedi_templates_cmd,

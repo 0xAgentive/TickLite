@@ -6614,6 +6614,33 @@ impl Database {
         }))
     }
 
+    /// Returns recent local-only daily reflections ordered by `day_key DESC`.
+    pub fn list_jedi_reflections(&self, limit: usize) -> Result<Vec<JediDailyReflectionDto>> {
+        let eff_limit = limit.clamp(1, 90) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT day_key, gratitude_yesterday, morning_freshness, subjective_minute_sec,
+                    inbox_zero_reached, no_list_day, created_at, updated_at
+             FROM jedi_daily_reflections
+             ORDER BY day_key DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([eff_limit], |r| {
+                Ok(JediDailyReflectionDto {
+                    day_key: r.get(0)?,
+                    gratitude_yesterday: r.get(1)?,
+                    morning_freshness: r.get(2)?,
+                    subjective_minute_sec: r.get(3)?,
+                    inbox_zero_reached: r.get::<_, i64>(4)? != 0,
+                    no_list_day: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Persists daily reflection strictly locally (NO `op_log` emit in Iteration 1 per Amendment #2
     /// so older Android APKs never advance past unknown reflection ops before Iteration 2).
     pub fn save_jedi_reflection(&mut self, inp: &JediDailyReflectionDto) -> Result<JediDailyReflectionDto> {
