@@ -1098,23 +1098,60 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function ruDaysDecl(n: number): string {
+    const abs = Math.abs(n) % 100;
+    const mod10 = abs % 10;
+    if (abs >= 11 && abs <= 14) return `${n} дней`;
+    if (mod10 === 1) return `${n} день`;
+    if (mod10 >= 2 && mod10 <= 4) return `${n} дня`;
+    return `${n} дней`;
+  }
+
   function formatReminderLabel(trig: string): string {
-    const clean = trig.replace(/^TRIGGER:/, "");
-    if (clean === "PT0S") return t("onTime");
-    if (clean === "PT9H") return isEn() ? "At 09:00" : "В 09:00";
-    const mMin = clean.match(/^-PT(\d+)M$/);
-    if (mMin) return isEn() ? `${mMin[1]}m before` : `За ${mMin[1]} мин`;
-    const mHour = clean.match(/^-PT(\d+)H$/);
-    if (mHour) return isEn() ? `${mHour[1]}h before` : `За ${mHour[1]} ч`;
-    const mDay = clean.match(/^-P(\d+)D$/);
-    if (mDay) {
-      const n = Number(mDay[1]);
-      if (isEn()) return n === 1 ? "1 day before" : `${n} days before`;
-      if (n === 1) return "За 1 день";
-      if (n >= 2 && n <= 4) return `За ${n} дня`;
-      return `За ${n} дней`;
+    const clean = trig.trim().replace(/^TRIGGER:/, "");
+    const m = clean.match(/^(-)?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+    if (!m) return clean;
+    const neg = Boolean(m[1]);
+    const weeks = Number(m[2] || 0);
+    const days = Number(m[3] || 0) + weeks * 7;
+    const hours = Number(m[4] || 0);
+    const mins = Number(m[5] || 0);
+    const secs = Number(m[6] || 0);
+    const totalSecs = days * 86_400 + hours * 3_600 + mins * 60 + secs;
+    if (totalSecs === 0) return t("onTime");
+    const pad = (n: number) => String(n).padStart(2, "0");
+    if (!neg && days === 0 && (hours > 0 || mins > 0)) {
+      return isEn() ? `At ${pad(hours)}:${pad(mins)}` : `В ${pad(hours)}:${pad(mins)}`;
     }
-    return clean;
+    if (neg && allDayDraft && totalSecs > 0 && totalSecs % 86_400 !== 0) {
+      const dayOffset = Math.ceil(totalSecs / 86_400);
+      const clockTotalMin = dayOffset * 1_440 - Math.round(totalSecs / 60);
+      const ch = Math.floor((((clockTotalMin % 1_440) + 1_440) % 1_440) / 60);
+      const cm = ((clockTotalMin % 60) + 60) % 60;
+      const clockStr = `${pad(ch)}:${pad(cm)}`;
+      if (isEn()) {
+        return dayOffset === 1 ? `1 day before at ${clockStr}` : `${dayOffset} days before at ${clockStr}`;
+      }
+      return `За ${ruDaysDecl(dayOffset)} в ${clockStr}`;
+    }
+    if (neg && hours === 0 && mins === 0 && secs === 0 && days > 0) {
+      return isEn()
+        ? (days === 1 ? "1 day before" : `${days} days before`)
+        : `За ${ruDaysDecl(days)}`;
+    }
+    if (neg && days === 0 && mins === 0 && secs === 0 && hours > 0) {
+      return isEn() ? `${hours}h before` : `За ${hours} ч`;
+    }
+    if (neg && days === 0 && hours === 0 && secs === 0 && mins > 0) {
+      return isEn() ? `${mins}m before` : `За ${mins} мин`;
+    }
+    const parts: string[] = [];
+    if (days > 0) parts.push(isEn() ? `${days}d` : `${days} д.`);
+    if (hours > 0) parts.push(isEn() ? `${hours}h` : `${hours} ч`);
+    if (mins > 0) parts.push(isEn() ? `${mins}m` : `${mins} мин`);
+    if (parts.length === 0 && secs > 0) parts.push(isEn() ? `${secs}s` : `${secs} с`);
+    if (neg) return isEn() ? `${parts.join(" ")} before` : `За ${parts.join(" ")}`;
+    return isEn() ? `In ${parts.join(" ")}` : `Через ${parts.join(" ")}`;
   }
 
   function computeTriggerFireDate(trig: string): Date | null {

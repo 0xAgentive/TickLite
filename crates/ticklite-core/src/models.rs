@@ -1464,6 +1464,10 @@ pub struct AppPrefsDto {
     #[serde(default = "default_jedi_ritual_morning_time")]
     pub jedi_ritual_morning_time: String,
     #[serde(default)]
+    pub jedi_ritual_evening_ping_enabled: bool,
+    #[serde(default = "default_jedi_ritual_evening_time")]
+    pub jedi_ritual_evening_time: String,
+    #[serde(default)]
     pub jedi_ritual_weekly_ping_enabled: bool,
     #[serde(default)]
     pub jedi_ritual_weekly_day: u8, // 0 = Sunday .. 6 = Saturday
@@ -1473,6 +1477,10 @@ pub struct AppPrefsDto {
 
 fn default_jedi_ritual_morning_time() -> String {
     "09:00".to_string()
+}
+
+fn default_jedi_ritual_evening_time() -> String {
+    "20:30".to_string()
 }
 
 fn default_jedi_ritual_weekly_time() -> String {
@@ -1569,6 +1577,8 @@ impl Default for AppPrefsDto {
             jedi_calendar_meetings_only: false,
             jedi_ritual_morning_ping_enabled: false,
             jedi_ritual_morning_time: default_jedi_ritual_morning_time(),
+            jedi_ritual_evening_ping_enabled: false,
+            jedi_ritual_evening_time: default_jedi_ritual_evening_time(),
             jedi_ritual_weekly_ping_enabled: false,
             jedi_ritual_weekly_day: 0,
             jedi_ritual_weekly_time: default_jedi_ritual_weekly_time(),

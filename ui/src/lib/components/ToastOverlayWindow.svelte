@@ -453,7 +453,7 @@
             {/each}
           {/if}
         {/if}
-        <button class="t-btn" disabled={busy} onclick={() => void handleOpen()} title={isEn() ? "Open task" : "Открыть задачу"}>
+        <button class="t-btn" disabled={busy} onclick={() => void handleOpen()} title={isEn() ? "Open in separate window" : "Открыть в отдельном окне"}>
           <Icon name="external-link" size={12} />
         </button>
       {:else if current.kind === "pomo"}

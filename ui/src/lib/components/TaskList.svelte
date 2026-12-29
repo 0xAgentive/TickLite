@@ -933,9 +933,12 @@
 
   $effect(() => {
     void store.currentView;
+    void store.viewPrefs.group_by;
     ignoreViewContext = false;
     qaSectionUid = null;
     qaGroupChipLabel = null;
+    scrollTop = 0;
+    if (scrollEl) scrollEl.scrollTop = 0;
   });
 
   let mergedItems = $derived(store.items);
@@ -1275,11 +1278,21 @@
   let hasHabitsSection = $derived(
     store.currentView.kind === "today" && store.habits.some((h) => h.status === "active"),
   );
-  let allGroupKeys = $derived(
-    flatRows.rows
+  let allGroupKeys = $derived.by(() => {
+    if (jediEnabled && store.currentView.kind === "projects") {
+      return store.viewPrefs.group_by !== "none"
+        ? jediProjectGroups.map((g) => `jproj:${g.key}`)
+        : [];
+    }
+    if (jediEnabled && store.currentView.kind === "later") {
+      return store.viewPrefs.group_by !== "none"
+        ? jediLaterGroups.map((g) => `jlater:${g.key}`)
+        : [];
+    }
+    return flatRows.rows
       .filter((r): r is Extract<FlatRow, { kind: "group" }> => r.kind === "group")
-      .map((r) => r.key.replace(/^grp:/, "")),
-  );
+      .map((r) => r.key.replace(/^grp:/, ""));
+  });
   let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
   let jediTodayActive = $derived(jediEnabled && store.currentView.kind === "today");
   let jediMustExpanded = $state(true);
@@ -1862,6 +1875,86 @@
     }
   }
 
+  function groupJediItems(items: ItemSummaryDto[]): Array<{ key: string; title: string; color: string | null; items: ItemSummaryDto[] }> {
+    const groupBy = store.viewPrefs.group_by;
+    if (groupBy === "none") {
+      return [{ key: "__all__", title: "", color: null, items }];
+    }
+    const groups = new Map<string, { title: string; color: string | null; items: ItemSummaryDto[] }>();
+    for (const item of items) {
+      let gKey = "other";
+      let gTitle = t("otherGroup");
+      let gColor: string | null = null;
+      if (groupBy === "list") {
+        gKey = item.list_uid;
+        gTitle = item.list_name ?? t("list");
+        gColor = store.sidebar?.lists.find((l) => l.uid === item.list_uid)?.color ?? null;
+      } else if (groupBy === "date") {
+        gTitle = dateBucket(item.due_at, item.all_day, item.status);
+        gKey = gTitle;
+      } else if (groupBy === "priority") {
+        gKey = item.priority;
+        gTitle = prioGroupLabel(item.priority);
+        gColor = item.priority === "high" ? "var(--danger)" : item.priority === "medium" ? "var(--warn)" : item.priority === "low" ? "var(--info)" : null;
+      } else if (groupBy === "tag") {
+        gTitle = item.tags[0] ? `#${item.tags[0]}` : t("noTag");
+        gKey = gTitle;
+      } else if (groupBy === "section") {
+        gTitle = item.section_name ?? t("noSection");
+        gKey = item.section_uid ?? "none";
+      }
+      const grp = groups.get(gKey) ?? { title: gTitle, color: gColor, items: [] };
+      grp.items.push(item);
+      groups.set(gKey, grp);
+    }
+    const ordered = Array.from(groups.entries());
+    const loc = localeCode();
+    if (groupBy === "date") {
+      const ovKey = t("overdueBucket");
+      const noDateLbl = t("noDate");
+      const todayLbl = t("today");
+      const tomLbl = t("tomorrow");
+      const isOverdueKey = (k: string) => k === ovKey || k === "Просрочено" || k === "Overdue";
+      ordered.sort((a, b) => {
+        const ka = a[0];
+        const kb = b[0];
+        const oa = isOverdueKey(ka);
+        const ob = isOverdueKey(kb);
+        if (oa !== ob) return oa ? -1 : 1;
+        if (ka === noDateLbl && kb !== noDateLbl) return 1;
+        if (kb === noDateLbl && ka !== noDateLbl) return -1;
+        if (ka === todayLbl && kb !== todayLbl) return -1;
+        if (kb === todayLbl && ka !== todayLbl) return 1;
+        if (ka === tomLbl && kb !== tomLbl) return -1;
+        if (kb === tomLbl && ka !== tomLbl) return 1;
+        const da = a[1].items[0]?.due_at ? Date.parse(a[1].items[0].due_at) : Number.MAX_SAFE_INTEGER;
+        const db = b[1].items[0]?.due_at ? Date.parse(b[1].items[0].due_at) : Number.MAX_SAFE_INTEGER;
+        return da - db;
+      });
+    } else if (groupBy === "priority") {
+      ordered.sort((a, b) => prioRank(b[0]) - prioRank(a[0]));
+    } else if (groupBy === "list") {
+      const listOrder = new Map<string, number>();
+      (store.sidebar?.lists ?? []).forEach((l, idx) => listOrder.set(l.uid, idx));
+      ordered.sort((a, b) => {
+        const ia = listOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER;
+        const ib = listOrder.get(b[0]) ?? Number.MAX_SAFE_INTEGER;
+        if (ia !== ib) return ia - ib;
+        return a[1].title.localeCompare(b[1].title, loc);
+      });
+    } else if (groupBy === "tag") {
+      const noTagLbl = t("noTag");
+      ordered.sort((a, b) => {
+        if (a[0] === noTagLbl && b[0] !== noTagLbl) return 1;
+        if (b[0] === noTagLbl && a[0] !== noTagLbl) return -1;
+        return a[1].title.localeCompare(b[1].title, loc);
+      });
+    } else {
+      ordered.sort((a, b) => a[1].title.localeCompare(b[1].title, loc));
+    }
+    return ordered.map(([key, g]) => ({ key, title: g.title, color: g.color, items: g.items }));
+  }
+
   let jediProjectsSplit = $derived.by(() => {
     const nowMs = Date.now();
     const active: ItemSummaryDto[] = [];
@@ -1872,6 +1965,8 @@
     }
     return { active, paused };
   });
+  let jediProjectGroups = $derived(groupJediItems(jediProjectsSplit.active));
+  let jediLaterGroups = $derived(groupJediItems(jediLaterItems));
 
   let jediProactiveGuide = $derived.by<{
     id: string;
@@ -3067,6 +3162,12 @@
                 role="button"
                 tabindex="0"
                 onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
                 onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
@@ -3133,6 +3234,12 @@
                 role="button"
                 tabindex="0"
                 onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
                 onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
@@ -3198,9 +3305,16 @@
             {#each jediBuckets.tails as item (item.uid)}
               <div
                 class="jedi-task-row tail-row"
+                class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
                 onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
                 onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
@@ -3248,10 +3362,68 @@
                 {#each doneTodayItems as dt (dt.uid)}
                   <div
                     class="jedi-task-row done-row"
+                    class:selected={store.selectedUid === dt.uid}
                     role="button"
                     tabindex="0"
                     onclick={() => store.selectItem(dt.uid)}
+                    ondblclick={(e) => {
+                      if (!platform.caps.multi_window) return;
+                      if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                      window.getSelection()?.removeAllRanges();
+                      void api.openPopoutWindow("item", dt.uid, dt.title, false);
+                    }}
                     onkeydown={(e) => e.key === "Enter" && store.selectItem(dt.uid)}
+                    oncontextmenu={async (e) => {
+                      e.preventDefault();
+                      const match = mergedItems.find((x) => x.uid === dt.uid);
+                      if (match) {
+                        store.contextMenu = { x: e.clientX, y: e.clientY, item: match };
+                        return;
+                      }
+                      try {
+                        const det = await api.getItemDetail(dt.uid);
+                        if (!det) return;
+                        store.contextMenu = {
+                          x: e.clientX,
+                          y: e.clientY,
+                          item: {
+                            uid: det.uid,
+                            kind: det.kind,
+                            status: det.status,
+                            title: det.title,
+                            list_uid: det.list_uid,
+                            list_name: det.list_name,
+                            section_uid: det.section_uid,
+                            section_name: null,
+                            parent_uid: det.parent_uid,
+                            priority: det.priority,
+                            pinned: det.pinned,
+                            tags: det.tags ?? [],
+                            start_at: det.start_at,
+                            due_at: det.due_at,
+                            all_day: det.all_day,
+                            timezone: det.timezone,
+                            repeat_rrule: det.repeat_rrule,
+                            checklist_total: det.checklist?.length ?? 0,
+                            checklist_done: (det.checklist ?? []).filter((c) => c.completed).length,
+                            subtask_total: det.subtasks?.length ?? 0,
+                            subtask_done: (det.subtasks ?? []).filter((s) => s.status === "completed").length,
+                            attachment_count: det.attachments?.length ?? 0,
+                            focus_sessions: det.focus_sessions ?? 0,
+                            sort_order: det.sort_order,
+                            created_at: det.created_at,
+                            completed_at: det.completed_at,
+                            jedi_box: det.jedi_box,
+                            is_green: det.is_green,
+                            is_project: det.is_project,
+                            defer_until: det.defer_until,
+                            last_rephrased_at: det.last_rephrased_at,
+                          },
+                        };
+                      } catch (err) {
+                        console.warn("[jedi] doneToday ctx load failed:", err);
+                      }
+                    }}
                   >
                     <button
                       type="button"
@@ -3281,59 +3453,85 @@
     </div>
   {:else if jediProjectsActive}
     <div class="jedi-monkey-scroll">
-      <section class="jedi-bucket">
-        {#each jediProjectsSplit.active as item (item.uid)}
-          {@const hasStep = projectHasWeeklyStep(item)}
-          <div
-            class="jedi-task-row"
-            class:selected={store.selectedUid === item.uid}
-            role="button"
-            tabindex="0"
-            onclick={() => store.selectItem(item.uid)}
-            onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
-            oncontextmenu={(e) => {
-              e.preventDefault();
-              store.contextMenu = { x: e.clientX, y: e.clientY, item };
-            }}
-          >
+      {#each jediProjectGroups as grp (grp.key)}
+        {@const isGrouped = store.viewPrefs.group_by !== "none"}
+        {@const isCol = isGrouped && Boolean(collapsedGroups[`jproj:${grp.key}`])}
+        <section class="jedi-bucket">
+          {#if isGrouped}
             <button
               type="button"
-              class="ui-chk chk"
-              style="border-color: {prioColor(item.priority)};"
-              onclick={(e) => { e.stopPropagation(); void store.toggleComplete(item.uid); }}
-              aria-label={t("complete")}
-            ></button>
-            <div class="jedi-row-body">
-              <div class="jedi-row-title-line">
-                <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  {#if item.subtask_total > 0}
-                    <span class="jedi-parent-crumb tabular">{item.subtask_done}/{item.subtask_total}</span>
-                  {/if}
-                  {#if !hasStep}
-                    <span class="jedi-warn-badge">⚠️ {t("jediNoStepThisWeek")}</span>
-                  {/if}
+              class="jedi-bucket-head btn-head"
+              onclick={() => (collapsedGroups = { ...collapsedGroups, [`jproj:${grp.key}`]: !isCol })}
+            >
+              <Icon name={isCol ? "chevron-right" : "chevron-down"} size={13} />
+              {#if grp.color}<span class="grp-dot" style="background:{grp.color}"></span>{/if}
+              <strong>{grp.title}</strong>
+              <span class="jedi-bucket-cnt tabular">{grp.items.length}</span>
+            </button>
+          {/if}
+          {#if !isCol}
+            {#each grp.items as item (item.uid)}
+              {@const hasStep = projectHasWeeklyStep(item)}
+              <div
+                class="jedi-task-row"
+                class:selected={store.selectedUid === item.uid}
+                role="button"
+                tabindex="0"
+                onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
+                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  store.contextMenu = { x: e.clientX, y: e.clientY, item };
+                }}
+              >
+                <button
+                  type="button"
+                  class="ui-chk chk"
+                  style="border-color: {prioColor(item.priority)};"
+                  onclick={(e) => { e.stopPropagation(); void store.toggleComplete(item.uid); }}
+                  aria-label={t("complete")}
+                ></button>
+                <div class="jedi-row-body">
+                  <div class="jedi-row-title-line">
+                    <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      {#if item.subtask_total > 0}
+                        <span class="jedi-parent-crumb tabular">{item.subtask_done}/{item.subtask_total}</span>
+                      {/if}
+                      {#if !hasStep}
+                        <span class="jedi-warn-badge">⚠️ {t("jediNoStepThisWeek")}</span>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+                <div class="jedi-row-acts">
+                  <button
+                    type="button"
+                    class="jedi-mini-act hover-show"
+                    title={isEn() ? "Pause for 2 weeks" : "Поставить на паузу (2 нед)"}
+                    onclick={async (e) => {
+                      e.stopPropagation();
+                      await api.setItemJediFlags({ uid: item.uid, deferUntilMs: Date.now() + 14 * 86_400_000 });
+                      await store.refreshAfterMutation(item.uid);
+                      store.showToast(isEn() ? "Paused for 2 weeks" : "Проект на паузе (2 нед)");
+                    }}
+                  >⏸</button>
                 </div>
               </div>
-            </div>
-            <div class="jedi-row-acts">
-              <button
-                type="button"
-                class="jedi-mini-act hover-show"
-                title={isEn() ? "Pause for 2 weeks" : "Поставить на паузу (2 нед)"}
-                onclick={async (e) => {
-                  e.stopPropagation();
-                  await api.setItemJediFlags({ uid: item.uid, deferUntilMs: Date.now() + 14 * 86_400_000 });
-                  await store.refreshAfterMutation(item.uid);
-                  store.showToast(isEn() ? "Paused for 2 weeks" : "Проект на паузе (2 нед)");
-                }}
-              >⏸</button>
-            </div>
-          </div>
-        {:else}
-          <div class="jedi-quiet-hint">{t("emptyTasks")}</div>
-        {/each}
-      </section>
+            {:else}
+              <div class="jedi-quiet-hint">{t("emptyTasks")}</div>
+            {/each}
+          {/if}
+        </section>
+      {:else}
+        <section class="jedi-bucket"><div class="jedi-quiet-hint">{t("emptyTasks")}</div></section>
+      {/each}
 
       {#if jediProjectsSplit.paused.length > 0}
         <section class="jedi-bucket">
@@ -3346,10 +3544,21 @@
             {#each jediProjectsSplit.paused as item (item.uid)}
               <div
                 class="jedi-task-row"
+                class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
                 onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
                 onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  store.contextMenu = { x: e.clientX, y: e.clientY, item };
+                }}
               >
                 <span class="truncate jedi-row-body" style="color: var(--ink-muted);">⏸ {item.title}</span>
                 <span class="jedi-bucket-cnt tabular">
@@ -3372,60 +3581,86 @@
     </div>
   {:else if jediLaterActive}
     <div class="jedi-monkey-scroll">
-      <section class="jedi-bucket">
-        {#each jediLaterItems as item (item.uid)}
-          {@const parentTitle = item.parent_uid ? jediTitleByUid.get(item.parent_uid) : null}
-          <div
-            class="jedi-task-row"
-            class:selected={store.selectedUid === item.uid}
-            role="button"
-            tabindex="0"
-            onclick={() => store.selectItem(item.uid)}
-            onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
-            oncontextmenu={(e) => {
-              e.preventDefault();
-              store.contextMenu = { x: e.clientX, y: e.clientY, item };
-            }}
-          >
+      {#each jediLaterGroups as grp (grp.key)}
+        {@const isGrouped = store.viewPrefs.group_by !== "none"}
+        {@const isCol = isGrouped && Boolean(collapsedGroups[`jlater:${grp.key}`])}
+        <section class="jedi-bucket">
+          {#if isGrouped}
             <button
               type="button"
-              class="ui-chk chk"
-              style="border-color: {prioColor(item.priority)};"
-              onclick={(e) => { e.stopPropagation(); void store.toggleComplete(item.uid); }}
-              aria-label={t("complete")}
-            ></button>
-            <div class="jedi-row-body">
-              <div class="jedi-row-title-line">
-                <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  {#if parentTitle}
-                    <span class="jedi-parent-crumb truncate">← {parentTitle}</span>
-                  {/if}
-                  {#if item.defer_until}
-                    <span class="jedi-parent-crumb tabular">
-                      {isEn() ? "Until" : "До"} {new Date(item.defer_until).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" })}
-                    </span>
-                  {/if}
+              class="jedi-bucket-head btn-head"
+              onclick={() => (collapsedGroups = { ...collapsedGroups, [`jlater:${grp.key}`]: !isCol })}
+            >
+              <Icon name={isCol ? "chevron-right" : "chevron-down"} size={13} />
+              {#if grp.color}<span class="grp-dot" style="background:{grp.color}"></span>{/if}
+              <strong>{grp.title}</strong>
+              <span class="jedi-bucket-cnt tabular">{grp.items.length}</span>
+            </button>
+          {/if}
+          {#if !isCol}
+            {#each grp.items as item (item.uid)}
+              {@const parentTitle = item.parent_uid ? jediTitleByUid.get(item.parent_uid) : null}
+              <div
+                class="jedi-task-row"
+                class:selected={store.selectedUid === item.uid}
+                role="button"
+                tabindex="0"
+                onclick={() => store.selectItem(item.uid)}
+                ondblclick={(e) => {
+                  if (!platform.caps.multi_window) return;
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+                  window.getSelection()?.removeAllRanges();
+                  void api.openPopoutWindow("item", item.uid, item.title, false);
+                }}
+                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  store.contextMenu = { x: e.clientX, y: e.clientY, item };
+                }}
+              >
+                <button
+                  type="button"
+                  class="ui-chk chk"
+                  style="border-color: {prioColor(item.priority)};"
+                  onclick={(e) => { e.stopPropagation(); void store.toggleComplete(item.uid); }}
+                  aria-label={t("complete")}
+                ></button>
+                <div class="jedi-row-body">
+                  <div class="jedi-row-title-line">
+                    <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      {#if parentTitle}
+                        <span class="jedi-parent-crumb truncate">← {parentTitle}</span>
+                      {/if}
+                      {#if item.defer_until}
+                        <span class="jedi-parent-crumb tabular">
+                          {isEn() ? "Until" : "До"} {new Date(item.defer_until).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" })}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+                <div class="jedi-row-acts">
+                  <button
+                    type="button"
+                    class="jedi-mini-act"
+                    onclick={(e) => void jediMoveBox(item.uid, "can_week", e)}
+                  >{t("jediToWeek")}</button>
+                  <button
+                    type="button"
+                    class="jedi-mini-act hover-show promote"
+                    onclick={(e) => void jediMoveBox(item.uid, "must_today", e)}
+                  >{t("jediPromoteToMust")}</button>
                 </div>
               </div>
-            </div>
-            <div class="jedi-row-acts">
-              <button
-                type="button"
-                class="jedi-mini-act"
-                onclick={(e) => void jediMoveBox(item.uid, "can_week", e)}
-              >{t("jediToWeek")}</button>
-              <button
-                type="button"
-                class="jedi-mini-act hover-show promote"
-                onclick={(e) => void jediMoveBox(item.uid, "must_today", e)}
-              >{t("jediPromoteToMust")}</button>
-            </div>
-          </div>
-        {:else}
-          <div class="jedi-quiet-hint">{isEn() ? "No deferred tasks right now." : "Отложенных задач сейчас нет."}</div>
-        {/each}
-      </section>
+            {:else}
+              <div class="jedi-quiet-hint">{isEn() ? "No deferred tasks right now." : "Отложенных задач сейчас нет."}</div>
+            {/each}
+          {/if}
+        </section>
+      {:else}
+        <section class="jedi-bucket"><div class="jedi-quiet-hint">{isEn() ? "No deferred tasks right now." : "Отложенных задач сейчас нет."}</div></section>
+      {/each}
     </div>
   {:else if isNoteListView && activeListObj && store.viewPrefs.group_by === "none"}
     <NoteFolderTree listUid={activeListObj.uid} items={sortedItems} />
@@ -3495,14 +3730,17 @@
         <div class="empty-state">{t("emptyTasks")}</div>
       {:else}
         <div class={useFlowLayout ? "flow-list" : "virtual-spacer"} style={useFlowLayout ? undefined : `height: ${flatRows.totalHeight}px;`}>
-          {#if !useFlowLayout && store.viewPrefs.group_by !== "none" && scrollTop > 4}
+          {#if !useFlowLayout && store.viewPrefs.group_by !== "none" && flatRows.totalHeight > viewportHeight && scrollTop > 4}
             {@const stickyGrp = (() => {
               let last: (typeof flatRows.rows)[number] | null = null;
               for (const r of flatRows.rows) {
                 if (r.kind === "group" && r.offsetTop <= scrollTop) last = r;
                 if (r.offsetTop > scrollTop) break;
               }
-              return last && last.kind === "group" ? last : null;
+              if (!last || last.kind !== "group") return null;
+              if (scrollTop <= last.offsetTop + 6) return null;
+              if (collapsedGroups[last.key.replace(/^grp:/, "")]) return null;
+              return last;
             })()}
             {#if stickyGrp}
               <div
@@ -4607,25 +4845,37 @@
     border-radius: 8px;
     cursor: pointer;
     border: 1px solid transparent;
+    outline: none;
   }
+  .jedi-task-row:focus { outline: none; }
+  .jedi-task-row:focus-visible { box-shadow: var(--focus-ring); }
   .jedi-task-row:hover { background: var(--bg-interactive); }
-  .jedi-task-row.selected { background: var(--accent-soft); border-color: var(--accent-border); }
+  .jedi-task-row.selected {
+    background: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent);
+    border-color: transparent;
+  }
   .jedi-row-body { flex: 1; min-width: 0; font-size: 13px; color: var(--ink-primary); }
   .jedi-row-title-line { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .jedi-parent-crumb { font-size: 11px; color: var(--ink-muted); max-width: 100%; }
   .jedi-row-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .jedi-mini-act {
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 6px;
     font-size: 11.5px;
     color: var(--ink-secondary);
-    background: var(--bg-void);
+    background: transparent;
     border: 1px solid var(--border-subtle);
   }
   .jedi-mini-act.muted { opacity: 0.7; }
-  .jedi-mini-act.hover-show { opacity: 0.35; }
+  .jedi-mini-act.hover-show { opacity: 0.38; }
   .jedi-task-row:hover .jedi-mini-act.hover-show,
-  .jedi-mini-act:hover { opacity: 1; border-color: var(--accent-border); }
+  .jedi-mini-act:hover {
+    opacity: 1;
+    background: var(--bg-interactive);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
   .jedi-warn-badge {
     font-size: 10.5px;
     padding: 1px 6px;
@@ -4638,6 +4888,7 @@
     top: 0;
     z-index: 8;
     height: 32px;
+    margin-bottom: -32px;
     background: var(--bg-canvas);
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -5773,12 +6024,13 @@
     flex-shrink: 0;
     padding: 6px 8px;
     border-radius: 8px;
-    background: var(--bg-void);
+    background: transparent;
     border: 1px solid var(--border-subtle);
     font-size: 12.5px;
     color: var(--ink-primary);
     cursor: pointer;
   }
+  .jedi-pick3-row:hover { background: var(--bg-interactive); }
   .jedi-proj-explain {
     display: flex;
     flex-direction: column;
@@ -6382,6 +6634,64 @@
     color: var(--ink-secondary);
     padding: 1px 7px;
     border-radius: 6px;
+  }
+  :global(html.is-mobile-ui) .jedi-task-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 8px 10px;
+  }
+  :global(html.is-mobile-ui) .jedi-row-body {
+    flex: 1 1 calc(100% - 34px);
+    min-width: 0;
+    overflow: hidden;
+  }
+  :global(html.is-mobile-ui) .jedi-row-title-line > span.truncate,
+  :global(html.is-mobile-ui) .jedi-row-body.truncate {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :global(html.is-mobile-ui) .jedi-row-acts {
+    flex: 1 0 100%;
+    padding-left: 26px;
+    justify-content: flex-start;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  :global(html.is-mobile-ui) .jedi-mini-act.hover-show {
+    opacity: 0.9;
+  }
+  @media (max-width: 720px) {
+    .jedi-task-row {
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 8px;
+      padding: 8px 10px;
+    }
+    .jedi-row-body {
+      flex: 1 1 calc(100% - 34px);
+      min-width: 0;
+      overflow: hidden;
+    }
+    .jedi-row-title-line > span.truncate,
+    .jedi-row-body.truncate {
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .jedi-row-acts {
+      flex: 1 0 100%;
+      padding-left: 26px;
+      justify-content: flex-start;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .jedi-mini-act.hover-show {
+      opacity: 0.9;
+    }
   }
   :global(html.is-mobile-ui) .today-habits {
     margin: 12px 10px 16px;

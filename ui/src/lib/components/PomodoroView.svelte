@@ -569,7 +569,7 @@
 <section class="focus-split" class:fullscreen class:right-collapsed={rightCollapsed} class:resizing-split={resizingSplit} bind:this={splitRootEl}>
   {#if store.focus}
     {@const f = store.focus}
-    <div class="left-timer">
+    <div class="left-timer" class:has-summary={Boolean(pendingSummary)}>
       <div class="left-top" class:pad-wc={(fullscreen || rightCollapsed) && isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
         <button
           type="button"
@@ -1394,29 +1394,70 @@
       container-type: size;
     }
     .ring-wrap {
-      width: clamp(118px, min(33cqh, 54cqw), 220px) !important;
-      height: clamp(118px, min(33cqh, 54cqw), 220px) !important;
-      margin: clamp(4px, 1.8cqh, 18px) 0 !important;
+      width: clamp(108px, min(30cqh, 50cqw), 210px) !important;
+      height: clamp(108px, min(30cqh, 50cqw), 210px) !important;
+      margin: clamp(4px, 1.4cqh, 14px) 0 !important;
       flex-shrink: 0;
     }
     .clock-display {
-      font-size: clamp(24px, 7.6cqh, 44px) !important;
+      font-size: clamp(22px, 6.8cqh, 42px) !important;
     }
     .picker-wrap {
-      margin-top: clamp(4px, 1.6cqh, 16px) !important;
+      margin-top: clamp(4px, 1.2cqh, 14px) !important;
     }
     .noise-capsule {
-      margin-top: clamp(6px, 1.4cqh, 14px) !important;
+      margin-top: clamp(6px, 1.2cqh, 12px) !important;
       padding: 5px 10px !important;
     }
-    @container (max-height: 540px) {
+    .left-timer.has-summary .ring-wrap {
+      width: clamp(88px, min(22cqh, 42cqw), 148px) !important;
+      height: clamp(88px, min(22cqh, 42cqw), 148px) !important;
+      margin: 4px 0 !important;
+    }
+    .left-timer.has-summary .clock-display {
+      font-size: clamp(20px, 5.5cqh, 30px) !important;
+      min-width: 0;
+    }
+    .left-timer.has-summary .picker-wrap {
+      margin-top: 4px !important;
+    }
+    .left-timer.has-summary .pomo-controls-stack {
+      gap: 6px;
+    }
+    .left-timer.has-summary .start-btn {
+      padding: 7px 22px;
+      font-size: 13px;
+    }
+    @container (max-height: 620px) {
       .ring-wrap {
-        width: clamp(104px, 28cqh, 152px) !important;
-        height: clamp(104px, 28cqh, 152px) !important;
+        width: clamp(88px, min(22cqh, 42cqw), 148px) !important;
+        height: clamp(88px, min(22cqh, 42cqw), 148px) !important;
         margin: 4px 0 !important;
       }
       .clock-display {
-        font-size: clamp(22px, 6.6cqh, 30px) !important;
+        font-size: clamp(20px, 5.5cqh, 30px) !important;
+        min-width: 0;
+      }
+      .picker-wrap {
+        margin-top: 4px !important;
+      }
+      .pomo-controls-stack {
+        gap: 6px;
+      }
+      .start-btn {
+        padding: 7px 22px;
+        font-size: 13px;
+      }
+    }
+    @container (max-height: 500px) {
+      .ring-wrap {
+        width: clamp(76px, 20cqh, 118px) !important;
+        height: clamp(76px, 20cqh, 118px) !important;
+        margin: 2px 0 !important;
+      }
+      .clock-display {
+        font-size: clamp(18px, 4.8cqh, 24px) !important;
+        min-width: 0;
       }
     }
   }
@@ -1448,29 +1489,33 @@
   }
   .left-top {
     width: 100%;
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    min-width: 0;
+    display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
+    flex-shrink: 0;
   }
   .left-top.pad-wc,
   .right-log.pad-wc {
     padding-top: 28px;
   }
   .seg {
-    grid-column: 2;
-    justify-self: center;
-    display: flex;
+    display: inline-flex;
+    align-items: center;
+    flex: 0 1 auto;
+    min-width: 0;
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     border-radius: 99px;
     padding: 3px;
   }
   .seg button {
-    padding: 4px 14px;
+    padding: 4px 12px;
     border-radius: 99px;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--ink-secondary);
+    white-space: nowrap;
   }
   .seg button.active {
     background: var(--accent-soft);
@@ -1479,11 +1524,20 @@
     font-weight: 600;
   }
   .left-actions {
-    grid-column: 3;
-    justify-self: end;
-    display: flex;
-    gap: 6px;
+    display: inline-flex;
+    flex-shrink: 0;
+    gap: 4px;
     position: relative;
+  }
+  @container (max-width: 440px) {
+    .seg button {
+      padding: 4px 8px;
+      font-size: 11.5px;
+    }
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+    }
   }
   .icon-btn {
     width: 28px;
@@ -2106,15 +2160,16 @@
     }
   }
   .jedi-pomo-sum-card {
-    width: min(420px, 94%);
-    margin: 8px auto 0;
-    padding: 10px 12px;
+    width: min(420px, 96%);
+    margin: 6px auto 0;
+    padding: 7px 10px;
     border-radius: 10px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
+    flex-shrink: 0;
   }
   .jps-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
   .jps-x { background: transparent; border: none; color: var(--ink-muted); cursor: pointer; font-size: 16px; }

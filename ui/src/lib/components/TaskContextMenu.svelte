@@ -352,10 +352,11 @@
                 class="strip-btn jedi-box-btn"
                 class:active={item.jedi_box === "must_today"}
                 onclick={async () => {
-                  const ref = refreshTargetUid(item.uid);
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
                   close();
                   try {
-                    await api.moveItemJediBox(item.uid, "must_today");
+                    await api.moveItemJediBox(uid, "must_today");
                     await store.refreshAfterMutation(ref);
                   } catch (err) {
                     console.warn("[jedi] ctx move must_today failed:", err);
@@ -368,10 +369,11 @@
                 class="strip-btn jedi-box-btn"
                 class:active={item.jedi_box === "can_week"}
                 onclick={async () => {
-                  const ref = refreshTargetUid(item.uid);
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
                   close();
                   try {
-                    await api.moveItemJediBox(item.uid, "can_week");
+                    await api.moveItemJediBox(uid, "can_week");
                     await store.refreshAfterMutation(ref);
                   } catch (err) {
                     console.warn("[jedi] ctx move can_week failed:", err);
@@ -384,10 +386,11 @@
                 class="strip-btn jedi-box-btn"
                 class:active={item.jedi_box === "later"}
                 onclick={async () => {
-                  const ref = refreshTargetUid(item.uid);
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
                   close();
                   try {
-                    await api.moveItemJediBox(item.uid, "later");
+                    await api.moveItemJediBox(uid, "later");
                     await store.refreshAfterMutation(ref);
                   } catch (err) {
                     console.warn("[jedi] ctx move later failed:", err);
@@ -416,10 +419,12 @@
               type="button"
               class="ctx-row"
               onclick={async () => {
-                const ref = refreshTargetUid(item.uid);
+                const uid = item.uid;
+                const nextGreen = !item.is_green;
+                const ref = refreshTargetUid(uid);
                 close();
                 try {
-                  await api.setItemJediFlags({ uid: item.uid, isGreen: !item.is_green });
+                  await api.setItemJediFlags({ uid, isGreen: nextGreen });
                   await store.refreshAfterMutation(ref);
                 } catch (err) {
                   console.warn("[jedi] ctx isGreen failed:", err);
@@ -427,7 +432,7 @@
                 }
               }}
             >
-              <span class="ctx-left"><span>{item.is_green ? "🟢" : "○"}</span><span>{t("jediGreenToggle")}</span></span>
+              <span class="ctx-left"><span class="ctx-green-dot" class:on={Boolean(item.is_green)}></span><span>{t("jediGreenToggle").replace(/^🟢\s*/, "")}</span></span>
               {#if item.is_green}<span class="acc"><Icon name="check" size={13} /></span>{/if}
             </button>
           </div>
@@ -437,10 +442,11 @@
                 type="button"
                 class="ctx-row"
                 onclick={async () => {
-                  const ref = refreshTargetUid(item.uid);
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
                   close();
                   try {
-                    const res = await api.createWaitingFollowupTask(item.uid);
+                    const res = await api.createWaitingFollowupTask(uid);
                     await store.refreshAfterMutation(ref);
                     if (res) {
                       store.showToast(isEn() ? "Follow-up added to Waiting-For" : "Контроль добавлен в «Долги»");
@@ -567,6 +573,29 @@
             </button>
           </div>
 
+          {#if platform.caps.multi_window}
+          <div class="ctx-item-wrap">
+            <button
+              class="ctx-row"
+              onclick={async () => {
+                const uid = item.uid;
+                const title = item.title;
+                close();
+                try {
+                  await api.openPopoutWindow("item", uid, title, false);
+                } catch (err) {
+                  store.showToast(String(err));
+                }
+              }}
+            >
+              <span class="ctx-left"><Icon name="external-link" size={14} /><span>{isEn() ? "Open in separate window" : "Открыть в отдельном окне"}</span></span>
+            </button>
+            <button class="pin-action-btn" class:pinned={isPinnedAction("popout")} onclick={() => togglePinnedQuickAction("popout")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
+              <Icon name="paperclip" size={12} />
+            </button>
+          </div>
+          {/if}
+
           <div class="sep"></div>
 
           <div class="ctx-item-wrap">
@@ -601,17 +630,6 @@
             </button>
           </div>
 
-          {#if platform.caps.multi_window}
-          <div class="ctx-item-wrap">
-            <button class="ctx-row" onclick={async () => { await api.openPopoutWindow("item", item.uid, item.title, false); close(); }}>
-              <span class="ctx-left"><Icon name="external-link" size={14} /><span>{isEn() ? "Open in separate window" : "Открыть в отдельном окне"}</span></span>
-            </button>
-            <button class="pin-action-btn" class:pinned={isPinnedAction("popout")} onclick={() => togglePinnedQuickAction("popout")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
-              <Icon name="paperclip" size={12} />
-            </button>
-          </div>
-          {/if}
-
           <div class="ctx-item-wrap">
             <button class="ctx-row" onclick={async () => { const nextKind = item.kind === "note" ? "task" : "note"; const ref = refreshTargetUid(item.uid); await api.convertItemKind(item.uid, nextKind); await store.refreshAfterMutation(ref); close(); }}>
               <span class="ctx-left"><Icon name="note" size={14} /><span>{item.kind === "note" ? (isEn() ? "Convert to task" : "Преобразовать в задачу") : (isEn() ? "Convert to note" : "Преобразовать в заметку")}</span></span>
@@ -640,6 +658,9 @@
               }}
             >
               <span class="ctx-left"><Icon name="file-text" size={14} /><span>{t("exportPdf")}</span></span>
+            </button>
+            <button class="pin-action-btn" class:pinned={isPinnedAction("export_pdf")} onclick={() => togglePinnedQuickAction("export_pdf")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
+              <Icon name="paperclip" size={12} />
             </button>
           </div>
         {/if}
@@ -802,10 +823,11 @@
                 type="button"
                 class="mini-cancel"
                 onclick={async () => {
-                  const ref = refreshTargetUid(item.uid);
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
                   close();
                   try {
-                    await api.moveItemJediBox(item.uid, "later", Date.now() + d * 86_400_000);
+                    await api.moveItemJediBox(uid, "later", Date.now() + d * 86_400_000);
                     await store.refreshAfterMutation(ref);
                   } catch (err) {
                     console.warn("[jedi] ctx fairy preset failed:", err);
@@ -825,10 +847,11 @@
                 if (!fairyDateInput) return;
                 const ms = new Date(`${fairyDateInput}T09:00:00`).getTime();
                 if (Number.isNaN(ms)) return;
-                const ref = refreshTargetUid(item.uid);
+                const uid = item.uid;
+                const ref = refreshTargetUid(uid);
                 close();
                 try {
-                  await api.moveItemJediBox(item.uid, "later", ms);
+                  await api.moveItemJediBox(uid, "later", ms);
                   await store.refreshAfterMutation(ref);
                 } catch (err) {
                   console.warn("[jedi] ctx fairy date failed:", err);
@@ -968,6 +991,19 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+  .ctx-green-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    border: 1.5px solid var(--ink-muted);
+    background: transparent;
+    flex-shrink: 0;
+  }
+  .ctx-green-dot.on {
+    background: #22c55e;
+    border-color: #22c55e;
+    box-shadow: 0 0 6px rgba(34, 197, 94, 0.45);
   }
   .icon-strip {
     display: grid;

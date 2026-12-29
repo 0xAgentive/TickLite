@@ -812,6 +812,11 @@ export class AppStore {
         typeof loaded.jedi_ritual_morning_time === "string" && loaded.jedi_ritual_morning_time.trim()
           ? loaded.jedi_ritual_morning_time.trim()
           : "09:00",
+      jedi_ritual_evening_ping_enabled: Boolean(loaded.jedi_ritual_evening_ping_enabled),
+      jedi_ritual_evening_time:
+        typeof loaded.jedi_ritual_evening_time === "string" && loaded.jedi_ritual_evening_time.trim()
+          ? loaded.jedi_ritual_evening_time.trim()
+          : "20:30",
       jedi_ritual_weekly_ping_enabled: Boolean(loaded.jedi_ritual_weekly_ping_enabled),
       jedi_ritual_weekly_day:
         typeof loaded.jedi_ritual_weekly_day === "number"

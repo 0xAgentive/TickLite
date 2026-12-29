@@ -148,6 +148,7 @@
           ]
         : []),
       { id: "defaults_more", section: "more", title: en ? "New task defaults (list, date, priority, checklist)" : "Умолчания новых задач (список, дата, приоритет, чек-лист)", keywords: "умолчания приоритет метка длительность напоминание чек-лист пресеты defaults priority tag duration reminder checklist presets" },
+      { id: "jedi_rituals", section: "more", title: en ? "Daily Rhythm notifications (morning, evening, weekly)" : "Уведомления о «Ритме дня» (утро, вечер, обзор недели)", keywords: "ритм дня ритуал утро вечер обзор недели уведомления джедай jedi ritual morning evening weekly ping" },
       { id: "app_lock", section: "more", title: platform.caps.is_desktop ? (en ? "Windows startup, tray, PIN / app lock" : "Автозапуск Windows, трей, PIN / блокировка") : (en ? "PIN code and app lock" : "PIN-код и блокировка приложения"), keywords: "автозапуск windows трей pin пароль блокировка lock startup tray password" },
       { id: "templates", section: "more", title: en ? "Task templates" : "Шаблоны задач", keywords: "шаблон шаблоны template templates" },
       { id: "sync_vps", section: "integrations", title: platform.caps.is_desktop ? (en ? "Server sync and Obsidian Vault" : "Синхронизация с сервером и Obsidian Vault") : (en ? "VPS sync and export" : "Синхронизация с сервером VPS и экспорт"), keywords: "синхронизация сервер vps obsidian vault backup csv импорт экспорт google outlook gmail sync server import export" },

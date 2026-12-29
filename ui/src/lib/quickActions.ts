@@ -45,6 +45,7 @@ export const QUICK_ACTIONS: QuickActionDef[] = [
   makeAction("popout", "Открыть в отдельном окне", "Open in new window", "external-link"),
   makeAction("convert_kind", "Задача ↔ Заметка", "Task ↔ Note", "note"),
   makeAction("export_md", "Экспорт в Markdown (.md)", "Export Markdown (.md)", "download"),
+  makeAction("export_pdf", "Экспортировать в PDF", "Export to PDF", "file-text"),
   makeAction("delete", "Удалить в корзину", "Move to Trash", "trash", "var(--danger)"),
 ];
 
@@ -175,6 +176,11 @@ export async function runQuickAction(actionId: string, item: ItemSummaryDto, e?:
       const md = await api.exportItemMarkdown(item.uid);
       await navigator.clipboard?.writeText(md);
       store.showToast(isEn() ? "Task Markdown copied" : "Markdown задачи скопирован");
+      return;
+    }
+    case "export_pdf": {
+      const det = await api.getItemDetail(item.uid);
+      if (det) store.openPdfExport(det);
       return;
     }
     case "delete":

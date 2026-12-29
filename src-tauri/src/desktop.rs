@@ -844,6 +844,45 @@ pub fn window_control_action(app: &AppHandle, label: &str, action: &str) -> Resu
     }
 }
 
+fn bring_window_to_front(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::AttachThreadInput;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+            GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
+            ASFW_ANY, SW_RESTORE,
+        };
+        if let Ok(raw) = win.hwnd() {
+            let hwnd = raw.0 as HWND;
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let fg = GetForegroundWindow();
+                let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+                let fg_tid = if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                let attached = target_tid != 0
+                    && fg_tid != 0
+                    && target_tid != fg_tid
+                    && AttachThreadInput(target_tid, fg_tid, 1) != 0;
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(target_tid, fg_tid, 0);
+                }
+            }
+        }
+    }
+    let _ = win.set_focus();
+}
+
 pub fn open_popout_window(
     app: &AppHandle,
     target_kind: &str,
@@ -871,7 +910,7 @@ pub fn open_popout_window_with_bounds(
         }
         resume_webview(&win);
         let _ = win.show();
-        let _ = win.set_focus();
+        bring_window_to_front(&win);
         return Ok(label);
     }
 
@@ -1028,11 +1067,11 @@ pub fn open_popout_window_with_bounds(
     if let Some(b) = bounds {
         apply_tauri_window_bounds(app, &win, b, min_w as u32, min_h as u32, always_on_top);
         apply_active_icon_to_window(&win);
-        let _ = win.set_focus();
+        bring_window_to_front(&win);
     } else {
         apply_active_icon_to_window(&win);
         let _ = win.show();
-        let _ = win.set_focus();
+        bring_window_to_front(&win);
     }
     Ok(label)
 }

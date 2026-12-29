@@ -29,9 +29,11 @@
     const structures={tables:0,code:0};
     const visit=blocks=>{for(const b of blocks||[]){if(b.type==='table')structures.tables++;if(b.type==='code')structures.code++;if(b.blocks)visit(b.blocks);}};
     for(const section of model.sections||[])visit(section.blocks);
-    const headerFields = isNote
-      ? (options.includeMetadata===false ? [] : [['LIST',String(conversation.listName||'Notes')],['DATE',exportedDate(model.exportedAt,options.timeZone)],...(conversation.tags&&conversation.tags.length?[['TAGS',conversation.tags.map(t=>'#'+t).join(' ')]]:[])])
-      : [['SOURCE',source],['EXPORTED',exportedDate(model.exportedAt,options.timeZone)],['MESSAGES',String(model.messageCount)]];
+    const headerFields = Array.isArray(conversation.headerFields)
+      ? conversation.headerFields
+      : isNote
+        ? (options.includeMetadata===false ? [] : [['LIST',String(conversation.listName||'Notes')],['DATE',exportedDate(model.exportedAt,options.timeZone)],...(conversation.tags&&conversation.tags.length?[['TAGS',conversation.tags.map(t=>'#'+t).join(' ')]]:[])])
+        : [['SOURCE',source],['EXPORTED',exportedDate(model.exportedAt,options.timeZone)],['MESSAGES',String(model.messageCount)]];
     return {theme,branded,isNote,source,turns:model.messageCount,messages:model.messageCount,exportedDate:exportedDate(model.exportedAt,options.timeZone),
       subtitle:String(conversation.subtitle||''),documentId:String(conversation.documentId||'DOC-'+fidelity.semanticHashText(model.title+'|'+model.exportedAt).slice(0,8).toUpperCase()),
       structures,template:themes.resolve(theme).neutralName,scope:model.scopeLabel,version:String(options.exportVersion||''),

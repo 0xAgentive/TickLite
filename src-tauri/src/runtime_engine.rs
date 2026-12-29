@@ -814,7 +814,7 @@ fn poll_jedi_ritual_pings(app: &AppHandle, state_db: Arc<Mutex<Database>>) {
     let now_local = Local::now();
     let now_hhmm = now_local.format("%H:%M").to_string();
     let local_weekday_sun0 = now_local.weekday().num_days_from_sunday() as u8;
-    let jobs: Vec<(&'static str, NotificationPrefsDto, String, String)> = {
+    let jobs: Vec<(&'static str, &'static str, NotificationPrefsDto, String, String)> = {
         let Ok(db) = state_db.lock() else { return };
         let ap = db.get_app_prefs().unwrap_or_default();
         if ap.jedi_mode == "off" {
@@ -831,7 +831,19 @@ fn poll_jedi_ritual_pings(app: &AppHandle, state_db: Arc<Mutex<Database>>) {
                 } else {
                     "Откройте «Ритм дня», отметьте силы и выберите 1–3 главных дела."
                 };
-                out.push(("jedi_last_morning_ping_day", ap.notifications.clone(), title.into(), body.into()));
+                out.push(("jedi_last_morning_ping_day", "jedi_ritual_morning", ap.notifications.clone(), title.into(), body.into()));
+            }
+        }
+        if ap.jedi_ritual_evening_ping_enabled && hhmm_reached(&now_hhmm, &ap.jedi_ritual_evening_time) {
+            let sent = db.get_setting("jedi_last_evening_ping_day").ok().flatten().unwrap_or_default();
+            if sent != today_key {
+                let title = if is_en { "Evening wrap-up (3 min)" } else { "Вечернее закрытие (3 мин)" };
+                let body = if is_en {
+                    "Unload thoughts in 90s and close the day calmly in Daily Rhythm."
+                } else {
+                    "Выгрузите мысли за 90 сек и спокойно закройте день в «Ритме дня»."
+                };
+                out.push(("jedi_last_evening_ping_day", "jedi_ritual_evening", ap.notifications.clone(), title.into(), body.into()));
             }
         }
         if ap.jedi_ritual_weekly_ping_enabled
@@ -846,12 +858,12 @@ fn poll_jedi_ritual_pings(app: &AppHandle, state_db: Arc<Mutex<Database>>) {
                 } else {
                     "Спокойная ревизия недели: разберите Входящие и выберите шаги по проектам."
                 };
-                out.push(("jedi_last_weekly_ping_day", ap.notifications.clone(), title.into(), body.into()));
+                out.push(("jedi_last_weekly_ping_day", "jedi_ritual_weekly", ap.notifications.clone(), title.into(), body.into()));
             }
         }
         out
     };
-    for (setting_key, notif_prefs, title, body) in jobs {
+    for (setting_key, kind, notif_prefs, title, body) in jobs {
         let _ = dispatch_platform_notification(
             app,
             &notif_prefs,
@@ -859,7 +871,7 @@ fn poll_jedi_ritual_pings(app: &AppHandle, state_db: Arc<Mutex<Database>>) {
             &body,
             None,
             None,
-            "jedi_ritual",
+            kind,
             None,
             None,
         );

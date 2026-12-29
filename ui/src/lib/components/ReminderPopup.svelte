@@ -5,6 +5,7 @@
   import { formatDateTimeByPrefs, formatTimeByPrefs } from "../dateFormat";
   import { isEn } from "../i18n.svelte";
   import { store } from "../store.svelte";
+  import { platform } from "../platform.svelte";
   import { playNotificationRingtone } from "../sound";
   import Icon from "./Icon.svelte";
 
@@ -111,6 +112,15 @@
     dismiss(rem.id);
   }
 
+  async function openInPopout(rem: DueReminderDto) {
+    try {
+      await api.openPopoutWindow("item", rem.item_uid, rem.title, false);
+      dismiss(rem.id);
+    } catch (err) {
+      store.showToast(String(err));
+    }
+  }
+
   async function runAction(rem: DueReminderDto, id: NotifQuickActionId) {
     if (id === "complete") {
       await complete(rem);
@@ -157,6 +167,11 @@
             {/if}
           </span>
           <div class="rem-top-btns">
+            {#if platform.caps.multi_window}
+              <button class="rem-x" onclick={() => void openInPopout(rem)} title={isEn() ? "Open in separate window" : "Открыть в отдельном окне"} aria-label={isEn() ? "Open in separate window" : "Открыть в отдельном окне"}>
+                <Icon name="external-link" size={13} />
+              </button>
+            {/if}
             <button class="rem-x" onclick={() => startFocus(rem)} title={isEn() ? "Focus" : "Фокус"}>
               <Icon name="pomodoro" size={14} color="var(--accent-text)" />
             </button>

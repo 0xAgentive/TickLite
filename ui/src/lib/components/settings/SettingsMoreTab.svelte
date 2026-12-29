@@ -252,15 +252,36 @@
   }
 
   function formatReminderPresetLabel(preset: string): string {
-    const clean = preset.replace(/^TRIGGER:/, "");
-    if (clean === "PT0S") return t("onTime");
-    const mMin = clean.match(/^-PT(\d+)M$/);
-    if (mMin) return isEn() ? `${mMin[1]}m before` : `За ${mMin[1]} мин`;
-    const mHour = clean.match(/^-PT(\d+)H$/);
-    if (mHour) return isEn() ? `${mHour[1]}h before` : `За ${mHour[1]} ч`;
-    const mDay = clean.match(/^-P(\d+)D$/);
-    if (mDay) return isEn() ? `${mDay[1]}d before` : `За ${mDay[1]} д`;
-    return clean;
+    const clean = preset.trim().replace(/^TRIGGER:/, "");
+    const m = clean.match(/^(-)?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+    if (!m) return clean;
+    const neg = Boolean(m[1]);
+    const weeks = Number(m[2] || 0);
+    const days = Number(m[3] || 0) + weeks * 7;
+    const hours = Number(m[4] || 0);
+    const mins = Number(m[5] || 0);
+    const secs = Number(m[6] || 0);
+    const totalSecs = days * 86_400 + hours * 3_600 + mins * 60 + secs;
+    if (totalSecs === 0) return t("onTime");
+    const pad = (n: number) => String(n).padStart(2, "0");
+    if (!neg && days === 0 && (hours > 0 || mins > 0)) {
+      return isEn() ? `At ${pad(hours)}:${pad(mins)}` : `В ${pad(hours)}:${pad(mins)}`;
+    }
+    if (neg && hours === 0 && mins === 0 && secs === 0 && days > 0) {
+      return isEn() ? `${days}d before` : `За ${days} д`;
+    }
+    if (neg && days === 0 && mins === 0 && secs === 0 && hours > 0) {
+      return isEn() ? `${hours}h before` : `За ${hours} ч`;
+    }
+    if (neg && days === 0 && hours === 0 && secs === 0 && mins > 0) {
+      return isEn() ? `${mins}m before` : `За ${mins} мин`;
+    }
+    const parts: string[] = [];
+    if (days > 0) parts.push(isEn() ? `${days}d` : `${days} д.`);
+    if (hours > 0) parts.push(isEn() ? `${hours}h` : `${hours} ч`);
+    if (mins > 0) parts.push(isEn() ? `${mins}m` : `${mins} мин`);
+    if (parts.length === 0 && secs > 0) parts.push(isEn() ? `${secs}s` : `${secs} с`);
+    return neg ? (isEn() ? `${parts.join(" ")} before` : `За ${parts.join(" ")}`) : parts.join(" ");
   }
 
   function addCustomReminderPreset() {
@@ -574,56 +595,119 @@
         {t("create")}
       </button>
     </div>
-    <div class="st-subhead" style="margin-top:8px;">{isEn() ? "Gentle ritual reminders (optional)" : "Мягкие напоминания о планировании (опционально)"}</div>
-    <div class="st-row">
-      <label class="st-check">
-        <input
-          type="checkbox"
-          class="p5-switch sm"
-          checked={Boolean(store.appPrefs.jedi_ritual_morning_ping_enabled)}
-          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_morning_ping_enabled: (e.currentTarget as HTMLInputElement).checked })}
-        />
-        <span>{isEn() ? "Morning start (2 min)" : "Утренний старт (2 мин)"}</span>
-      </label>
-      <input
-        class="st-num"
-        style="width:76px"
-        type="text"
-        value={store.appPrefs.jedi_ritual_morning_time ?? "09:00"}
-        onchange={(e) => void store.saveAppPrefs({ jedi_ritual_morning_time: (e.currentTarget as HTMLInputElement).value.trim() || "09:00" })}
-      />
+    <div class="st-subhead" data-setting-id="jedi_rituals" class:setting-pulse={highlightedSettingId === "jedi_rituals"} style="margin-top:8px;">
+      {isEn() ? "Daily Rhythm notifications" : "Уведомления о «Ритме дня»"}
     </div>
-    <div class="st-row">
-      <label class="st-check">
-        <input
-          type="checkbox"
-          class="p5-switch sm"
-          checked={Boolean(store.appPrefs.jedi_ritual_weekly_ping_enabled)}
-          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_ping_enabled: (e.currentTarget as HTMLInputElement).checked })}
-        />
-        <span>{isEn() ? "Weekly review (15 min)" : "Обзор недели (15 мин)"}</span>
-      </label>
-      <div style="display:flex;gap:6px;align-items:center;">
-        <select
-          class="st-select"
-          value={String(store.appPrefs.jedi_ritual_weekly_day ?? 0)}
-          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_day: Number((e.currentTarget as HTMLSelectElement).value) || 0 })}
-        >
-          <option value="0">{isEn() ? "Sun" : "Вс"}</option>
-          <option value="1">{isEn() ? "Mon" : "Пн"}</option>
-          <option value="2">{isEn() ? "Tue" : "Вт"}</option>
-          <option value="3">{isEn() ? "Wed" : "Ср"}</option>
-          <option value="4">{isEn() ? "Thu" : "Чт"}</option>
-          <option value="5">{isEn() ? "Fri" : "Пт"}</option>
-          <option value="6">{isEn() ? "Sat" : "Сб"}</option>
-        </select>
-        <input
-          class="st-num"
-          style="width:76px"
-          type="text"
-          value={store.appPrefs.jedi_ritual_weekly_time ?? "19:00"}
-          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_time: (e.currentTarget as HTMLInputElement).value.trim() || "19:00" })}
-        />
+    <div class="st-card" style="padding:4px 12px;">
+      <div class="st-row">
+        <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+          <span style="color:var(--accent-text);margin-top:2px;flex-shrink:0;"><Icon name="sun" size={15} /></span>
+          <div style="min-width:0;">
+            <div class="st-row-lbl">{isEn() ? "Morning start (2 min)" : "Утренний старт (2 мин)"}</div>
+            <div class="st-note">{isEn() ? "Check energy and pick 1–3 priorities." : "Отметить силы и выбрать 1–3 главных дела."}</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          <input
+            class="st-num tabular"
+            style="width:68px;padding:3px 6px;text-align:center;"
+            type="text"
+            inputmode="numeric"
+            maxlength="5"
+            placeholder="09:00"
+            aria-label={isEn() ? "Morning time (24h HH:MM)" : "Утреннее время (ЧЧ:ММ)"}
+            value={store.appPrefs.jedi_ritual_morning_time ?? "09:00"}
+            onchange={(e) => {
+              const raw = (e.currentTarget as HTMLInputElement).value.trim();
+              const ok = /^([01]\d|2[0-3]):[0-5]\d$/.test(raw);
+              void store.saveAppPrefs({ jedi_ritual_morning_time: ok ? raw : "09:00" });
+            }}
+          />
+          <input
+            type="checkbox"
+            class="p5-switch sm"
+            checked={Boolean(store.appPrefs.jedi_ritual_morning_ping_enabled)}
+            onchange={(e) => void store.saveAppPrefs({ jedi_ritual_morning_ping_enabled: (e.currentTarget as HTMLInputElement).checked })}
+          />
+        </div>
+      </div>
+      <div class="st-row">
+        <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+          <span style="color:var(--accent-text);margin-top:2px;flex-shrink:0;"><Icon name="moon" size={15} /></span>
+          <div style="min-width:0;">
+            <div class="st-row-lbl">{isEn() ? "Evening wrap-up (3 min)" : "Вечернее закрытие (3 мин)"}</div>
+            <div class="st-note">{isEn() ? "Unload thoughts and review what you finished." : "Выгрузить мысли и отметить сделанное за день."}</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          <input
+            class="st-num tabular"
+            style="width:68px;padding:3px 6px;text-align:center;"
+            type="text"
+            inputmode="numeric"
+            maxlength="5"
+            placeholder="20:30"
+            aria-label={isEn() ? "Evening time (24h HH:MM)" : "Вечернее время (ЧЧ:ММ)"}
+            value={store.appPrefs.jedi_ritual_evening_time ?? "20:30"}
+            onchange={(e) => {
+              const raw = (e.currentTarget as HTMLInputElement).value.trim();
+              const ok = /^([01]\d|2[0-3]):[0-5]\d$/.test(raw);
+              void store.saveAppPrefs({ jedi_ritual_evening_time: ok ? raw : "20:30" });
+            }}
+          />
+          <input
+            type="checkbox"
+            class="p5-switch sm"
+            checked={Boolean(store.appPrefs.jedi_ritual_evening_ping_enabled)}
+            onchange={(e) => void store.saveAppPrefs({ jedi_ritual_evening_ping_enabled: (e.currentTarget as HTMLInputElement).checked })}
+          />
+        </div>
+      </div>
+      <div class="st-row">
+        <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+          <span style="color:var(--accent-text);margin-top:2px;flex-shrink:0;"><Icon name="calendar" size={15} /></span>
+          <div style="min-width:0;">
+            <div class="st-row-lbl">{isEn() ? "Weekly review (15 min)" : "Обзор недели (15 мин)"}</div>
+            <div class="st-note">{isEn() ? "Clear Inbox and check active projects once a week." : "Разобрать Входящие и проекты раз в неделю."}</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
+          <select
+            class="st-select"
+            style="min-width:64px;"
+            value={String(store.appPrefs.jedi_ritual_weekly_day ?? 0)}
+            onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_day: Number((e.currentTarget as HTMLSelectElement).value) || 0 })}
+          >
+            <option value="0">{isEn() ? "Sun" : "Вс"}</option>
+            <option value="1">{isEn() ? "Mon" : "Пн"}</option>
+            <option value="2">{isEn() ? "Tue" : "Вт"}</option>
+            <option value="3">{isEn() ? "Wed" : "Ср"}</option>
+            <option value="4">{isEn() ? "Thu" : "Чт"}</option>
+            <option value="5">{isEn() ? "Fri" : "Пт"}</option>
+            <option value="6">{isEn() ? "Sat" : "Сб"}</option>
+          </select>
+          <input
+            class="st-num tabular"
+            style="width:68px;padding:3px 6px;text-align:center;"
+            type="text"
+            inputmode="numeric"
+            maxlength="5"
+            placeholder="19:00"
+            aria-label={isEn() ? "Weekly review time (24h HH:MM)" : "Время обзора недели (ЧЧ:ММ)"}
+            value={store.appPrefs.jedi_ritual_weekly_time ?? "19:00"}
+            onchange={(e) => {
+              const raw = (e.currentTarget as HTMLInputElement).value.trim();
+              const ok = /^([01]\d|2[0-3]):[0-5]\d$/.test(raw);
+              void store.saveAppPrefs({ jedi_ritual_weekly_time: ok ? raw : "19:00" });
+            }}
+          />
+          <input
+            type="checkbox"
+            class="p5-switch sm"
+            checked={Boolean(store.appPrefs.jedi_ritual_weekly_ping_enabled)}
+            onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_ping_enabled: (e.currentTarget as HTMLInputElement).checked })}
+          />
+        </div>
       </div>
     </div>
   {/if}

@@ -1383,6 +1383,8 @@ export interface AppPrefsDto {
   jedi_calendar_meetings_only?: boolean;
   jedi_ritual_morning_ping_enabled?: boolean;
   jedi_ritual_morning_time?: string;
+  jedi_ritual_evening_ping_enabled?: boolean;
+  jedi_ritual_evening_time?: string;
   jedi_ritual_weekly_ping_enabled?: boolean;
   jedi_ritual_weekly_day?: number;
   jedi_ritual_weekly_time?: string;
@@ -1821,6 +1823,8 @@ export function defaultAppPrefs(): AppPrefsDto {
     jedi_calendar_meetings_only: false,
     jedi_ritual_morning_ping_enabled: false,
     jedi_ritual_morning_time: "09:00",
+    jedi_ritual_evening_ping_enabled: false,
+    jedi_ritual_evening_time: "20:30",
     jedi_ritual_weekly_ping_enabled: false,
     jedi_ritual_weekly_day: 0,
     jedi_ritual_weekly_time: "19:00",

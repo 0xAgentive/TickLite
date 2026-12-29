@@ -15,6 +15,10 @@ export interface PdfNoteInput {
   listName?: string;
   tags?: string[];
   checklist?: Array<{ title: string; completed: boolean }>;
+  subtasks?: Array<{ title: string; status: string; dueAt?: string; priority?: string }>;
+  dueAt?: string;
+  priority?: string;
+  kind?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -75,17 +79,99 @@ async function loadPdfCore(): Promise<any> {
   return loadCorePromise;
 }
 
-function buildMarkdownWithChecklist(note: PdfNoteInput): string {
+function formatShortDate(raw: string | undefined, timeZone: string): string {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (!Number.isFinite(d.getTime())) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(d);
+    const p = Object.fromEntries(parts.map((i) => [i.type, i.value]));
+    return `${p.year}-${p.month}-${p.day}`;
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+function formatPriorityLabel(priority: string | undefined, lang: "ru" | "en"): string {
+  if (!priority || priority === "none") return "";
+  if (lang === "ru") {
+    if (priority === "high") return "Высокий";
+    if (priority === "medium") return "Средний";
+    if (priority === "low") return "Низкий";
+    return "";
+  }
+  if (priority === "high") return "High";
+  if (priority === "medium") return "Medium";
+  if (priority === "low") return "Low";
+  return "";
+}
+
+function buildMarkdownWithChecklist(note: PdfNoteInput, lang: "ru" | "en", timeZone: string): string {
   const parts: string[] = [];
   const body = String(note.content || "").trim();
-  if (body) parts.push(body);
-  if (note.checklist && note.checklist.length > 0) {
-    const lines = note.checklist.map(
-      (c) => `- [${c.completed ? "x" : " "}] ${String(c.title || "").trim()}`
+  const hasChecklist = Boolean(note.checklist && note.checklist.length > 0);
+  const hasSubtasks = Boolean(note.subtasks && note.subtasks.length > 0);
+
+  if (body) {
+    if (hasChecklist || hasSubtasks) {
+      parts.push(`## ${lang === "ru" ? "Описание" : "Notes"}\n\n${body}`);
+    } else {
+      parts.push(body);
+    }
+  }
+  if (hasChecklist) {
+    if (parts.length > 0) parts.push("---");
+    const list = note.checklist!;
+    const doneCount = list.filter((c) => c.completed).length;
+    const lines = list.map(
+      (c) => `${c.completed ? "☑" : "☐"} ${String(c.title || "").trim()}`
     );
-    parts.push(`## Чек-лист\n\n${lines.join("\n")}`);
+    const head = lang === "ru" ? `Чек-лист (${doneCount}/${list.length})` : `Checklist (${doneCount}/${list.length})`;
+    parts.push(`## ${head}\n\n${lines.join("\n\n")}`);
+  }
+  if (hasSubtasks) {
+    if (parts.length > 0) parts.push("---");
+    const subs = note.subtasks!;
+    const doneCount = subs.filter((s) => s.status === "completed").length;
+    const lines = subs.map((s) => {
+      const done = s.status === "completed";
+      const due = formatShortDate(s.dueAt, timeZone);
+      const prio = formatPriorityLabel(s.priority, lang);
+      const meta = [due, prio].filter(Boolean).join(" · ");
+      return `${done ? "☑" : "☐"} ${String(s.title || "").trim()}${meta ? ` (${meta})` : ""}`;
+    });
+    const head = lang === "ru" ? `Подзадачи (${doneCount}/${subs.length})` : `Subtasks (${doneCount}/${subs.length})`;
+    parts.push(`## ${head}\n\n${lines.join("\n\n")}`);
   }
   return parts.join("\n\n").trim() || " ";
+}
+
+function buildHeaderFields(note: PdfNoteInput, lang: "ru" | "en", timeZone: string, exportedAt: string): Array<[string, string]> {
+  const fields: Array<[string, string]> = [];
+  if (note.listName) {
+    fields.push([lang === "ru" ? "СПИСОК" : "LIST", String(note.listName)]);
+  }
+  const dueStr = formatShortDate(note.dueAt, timeZone);
+  if (dueStr) {
+    fields.push([lang === "ru" ? "СРОК" : "DUE", dueStr]);
+  }
+  const prioStr = formatPriorityLabel(note.priority, lang);
+  if (prioStr) {
+    fields.push([lang === "ru" ? "ПРИОРИТЕТ" : "PRIORITY", prioStr]);
+  }
+  if (Array.isArray(note.tags) && note.tags.length > 0) {
+    fields.push([lang === "ru" ? "МЕТКИ" : "TAGS", note.tags.map((tg) => `#${tg}`).join(" ")]);
+  }
+  const dateStr = formatShortDate(exportedAt, timeZone);
+  if (dateStr) {
+    fields.push([lang === "ru" ? "ДАТА" : "DATE", dateStr]);
+  }
+  return fields;
 }
 
 export async function exportNoteToPdf(
@@ -93,15 +179,19 @@ export async function exportNoteToPdf(
   options: PdfExportOptions
 ): Promise<PdfExportResult> {
   const textPdf = await loadPdfCore();
+  const lang: "ru" | "en" = options.language === "en" ? "en" : "ru";
+  const timeZone = options.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const title = String(note.title || "Untitled").trim() || "Untitled";
-  const markdown = buildMarkdownWithChecklist(note);
+  const markdown = buildMarkdownWithChecklist(note, lang, timeZone);
   const exportedAt = note.updatedAt || note.createdAt || new Date().toISOString();
+  const includeMeta = options.includeMetadata !== false;
   const conversation = {
     isNote: true,
     title,
-    site: note.listName || "Notes",
-    listName: note.listName || "Notes",
+    site: note.listName || (lang === "ru" ? "Заметки" : "Notes"),
+    listName: note.listName || (lang === "ru" ? "Заметки" : "Notes"),
     tags: Array.isArray(note.tags) ? note.tags : [],
+    headerFields: includeMeta ? buildHeaderFields(note, lang, timeZone, exportedAt) : [],
     exportedAt,
     messages: [
       {
@@ -117,15 +207,15 @@ export async function exportNoteToPdf(
   const res = await textPdf.buildTextPdf(conversation, {
     isNote: true,
     template: options.theme || "light",
-    includeMetadata: options.includeMetadata !== false,
+    includeMetadata: includeMeta,
     includeBranding: false,
     watermark: false,
     isPro: true,
     pageSize: options.pageSize || "A4",
     orientation: options.orientation || "portrait",
-    language: options.language || "ru",
-    timeZone: options.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-    toc: "auto",
+    language: lang,
+    timeZone,
+    toc: "off",
     pageNumbers: true,
     runningHeader: true,
     pdfDetailsAppendix: "off",
