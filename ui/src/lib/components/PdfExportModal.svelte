@@ -147,7 +147,7 @@
               onClick: () => void api.openLocalPath(savedPath).catch((err) => store.showToast(String(err))),
             },
           ],
-          8000,
+          10000,
         );
       } else {
         const blob = new Blob([new Uint8Array(res.bytes)], { type: "application/pdf" });

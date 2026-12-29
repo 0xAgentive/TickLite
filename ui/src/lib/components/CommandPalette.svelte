@@ -359,15 +359,6 @@
     if (platform.caps.is_desktop) {
       list.push(
         { id: "review2", label: `🧭 ${t("jediReview2Windows")}`, icon: "layers", run: async () => { await api.applyJediReview2Windows(); } },
-        {
-          id: "tunnel",
-          label: `🍅 ${t("jediFocusTunnel")}`,
-          icon: "pomodoro",
-          run: async () => {
-            const next = !store.jediFocusTunnelActive;
-            store.jediFocusTunnelActive = await api.toggleJediFocusTunnel(next);
-          },
-        },
       );
     }
     return list;

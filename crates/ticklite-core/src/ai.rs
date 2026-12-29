@@ -867,6 +867,39 @@ fn check_protection(
     None
 }
 
+fn format_jedi_box_ru(val: Option<&str>) -> &'static str {
+    match val.map(|s| s.trim()) {
+        Some("must_today") => "Главные на сегодня",
+        Some("can_week") => "На этой неделе",
+        Some("later") => "Позже",
+        _ => "Авто",
+    }
+}
+
+fn format_priority_ru(val: &str) -> &'static str {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "high" => "Высокий",
+        "medium" => "Средний",
+        "low" => "Низкий",
+        _ => "Нет",
+    }
+}
+
+fn format_status_ru(val: &str) -> &'static str {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "completed" => "Выполнена",
+        "cancelled" => "Отменена (не буду)",
+        "trashed" => "В корзине",
+        _ => "В работе",
+    }
+}
+
+fn format_epoch_ms_date(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%d.%m.%Y").to_string())
+        .unwrap_or_else(|| "указанная дата".into())
+}
+
 pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<AiDiffPreviewDto> {
     let mut ops_diff = Vec::with_capacity(changeset.ops.len());
     let mut allowed_count = 0usize;
@@ -942,17 +975,24 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
 
         if requires_item && detail.is_none() {
             blocked_count += 1;
+            let raw_uid = op.uid.as_deref().unwrap_or("").trim();
             ops_diff.push(AiDiffOpDto {
                 index: idx,
                 op: op.op.clone(),
                 target_uid: op.uid.clone(),
                 target_title: op
                     .title
-                    .clone()
-                    .unwrap_or_else(|| op.uid.clone().unwrap_or_else(|| "Неизвестная задача".into())),
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "Задача не найдена".into()),
                 risk: "blocked".into(),
                 allowed: false,
-                block_reason: Some("Целевая задача не найдена в базе данных.".into()),
+                block_reason: Some(if raw_uid.is_empty() {
+                    "Целевая задача не найдена в базе данных.".into()
+                } else {
+                    format!("Целевая задача не найдена в базе данных (id: {raw_uid}).")
+                }),
                 before: String::new(),
                 after: String::new(),
                 changed_fields: Vec::new(),
@@ -1523,8 +1563,8 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                 }
                 if let Some(prio) = &op.priority {
                     if !prio.eq_ignore_ascii_case(&d.priority) {
-                        before_parts.push(format!("Приоритет: {}", d.priority));
-                        after_parts.push(format!("Приоритет: {prio}"));
+                        before_parts.push(format!("Приоритет: {}", format_priority_ru(&d.priority)));
+                        after_parts.push(format!("Приоритет: {}", format_priority_ru(prio)));
                         fields.push("priority".into());
                     }
                 }
@@ -1593,33 +1633,38 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                 }
                 if let Some(jb) = &op.jedi_box {
                     if d.jedi_box.as_deref() != Some(jb.as_str()) {
-                        before_parts.push(format!("Коробочка: {}", d.jedi_box.as_deref().unwrap_or("auto")));
-                        after_parts.push(format!("Коробочка: {jb}"));
+                        before_parts.push(format!("Раздел: {}", format_jedi_box_ru(d.jedi_box.as_deref())));
+                        after_parts.push(format!("Раздел: {}", format_jedi_box_ru(Some(jb.as_str()))));
                         fields.push("jedi_box".into());
                     }
                 }
                 if let Some(ig) = op.is_green {
                     if ig != d.is_green {
-                        before_parts.push(format!("Зелёная: {}", d.is_green));
-                        after_parts.push(format!("Зелёная: {ig}"));
+                        before_parts.push(format!("Цель: {}", if d.is_green { "🟢 К цели" } else { "Обычная задача" }));
+                        after_parts.push(format!("Цель: {}", if ig { "🟢 К цели" } else { "Обычная задача" }));
                         fields.push("is_green".into());
                     }
                 }
                 if let Some(ip) = op.is_project {
                     if ip != d.is_project {
-                        before_parts.push(format!("Проект: {}", d.is_project));
-                        after_parts.push(format!("Проект: {ip}"));
+                        before_parts.push(format!("Тип: {}", if d.is_project { "Проект" } else { "Обычная задача" }));
+                        after_parts.push(format!("Тип: {}", if ip { "Проект" } else { "Обычная задача" }));
                         fields.push("is_project".into());
                     }
                 }
                 if let Some(du) = op.defer_until {
                     if d.defer_until != Some(du) {
-                        before_parts.push(format!("Скрыто до: {:?}", d.defer_until));
-                        after_parts.push(format!("Скрыто до: {du}"));
+                        let prev_str = d
+                            .defer_until
+                            .map(format_epoch_ms_date)
+                            .unwrap_or_else(|| "не отложена".into());
+                        let next_str = format_epoch_ms_date(du);
+                        before_parts.push(format!("Отложено до: {prev_str}"));
+                        after_parts.push(format!("Отложено до: {next_str}"));
                         fields.push("defer_until".into());
                     }
                 }
-                if op.mark_rephrased == Some(true) {
+                if op.mark_rephrased == Some(true) && !fields.is_empty() {
                     fields.push("last_rephrased_at".into());
                 }
                 if matches!(op_norm.as_str(), "complete_task" | "reopen_task" | "cancel_task") {
@@ -1631,8 +1676,8 @@ pub fn preview_changeset(db: &Database, changeset: &AiChangeSetDto) -> Result<Ai
                     if let Some(reason) = op.reason.as_deref().filter(|s| !s.trim().is_empty()) {
                         detail_lines.push(format!("Причина: {}", reason.trim()));
                     }
-                    before_parts.push(format!("Статус: {}", d.status));
-                    after_parts.push(format!("Статус: {next_st}"));
+                    before_parts.push(format!("Статус: {}", format_status_ru(&d.status)));
+                    after_parts.push(format!("Статус: {}", format_status_ru(next_st)));
                     fields.push("status".into());
                 }
                 let risk = if matches!(op_norm.as_str(), "complete_task" | "cancel_task" | "reopen_task") {
@@ -3862,5 +3907,63 @@ mod tests {
         assert_eq!(f_runs.len(), 1);
         assert_eq!(f_runs[0].id, "sync_run_1");
         assert_eq!(f_runs[0].status, "applied");
+    }
+
+    #[test]
+    fn preview_changeset_humanizes_jedi_fields_without_raw_codes() {
+        let mut db = Database::open_in_memory("test_ai_jedi_human").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let lst = db.create_list("Work", None, Some("task")).unwrap();
+        let it = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("item_abc123".into()),
+                kind: Some("task".into()),
+                title: "Подготовить отчёт".into(),
+                desc: None,
+                content: None,
+                list_uid: lst.uid,
+                section_uid: None,
+                parent_uid: None,
+                priority: Some("high".into()),
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let cs = AiChangeSetDto {
+            summary: "Перенос в неделю".into(),
+            ops: vec![
+                AiProposalOpDto {
+                    op: "update_task".into(),
+                    uid: Some(it.uid.clone()),
+                    jedi_box: Some("can_week".into()),
+                    is_green: Some(true),
+                    priority: Some("low".into()),
+                    ..Default::default()
+                },
+                AiProposalOpDto {
+                    op: "update_task".into(),
+                    uid: Some(it.uid),
+                    mark_rephrased: Some(true),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let diff = preview_changeset(&db, &cs).unwrap();
+        assert_eq!(diff.ops.len(), 1, "mark_rephrased-only no-op must be dropped");
+        let op0 = &diff.ops[0];
+        assert_eq!(op0.target_title, "Подготовить отчёт");
+        assert!(op0.after.contains("На этой неделе"));
+        assert!(op0.after.contains("🟢 К цели"));
+        assert!(op0.after.contains("Низкий"));
+        assert!(!op0.after.contains("can_week"));
+        assert!(!op0.after.contains("update_task"));
+        assert!(!op0.after.contains("is_green"));
     }
 }

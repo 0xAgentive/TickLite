@@ -387,8 +387,22 @@ impl FocusStateMachine {
         item_title: Option<String>,
         min_save_secs: u32,
     ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
+        self.start_focus_with_duration(item_uid, item_title, min_save_secs, None)
+    }
+
+    pub fn start_focus_with_duration(
+        &mut self,
+        item_uid: Option<String>,
+        item_title: Option<String>,
+        min_save_secs: u32,
+        duration_secs_override: Option<u32>,
+    ) -> (Option<FocusCompletionEvent>, Vec<FocusTransition>) {
         let changing_task = item_uid.is_some() && self.linked_item_uid != item_uid;
-        let saved = if changing_task && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch) && (self.running || self.elapsed_secs > 0) {
+        let leaving_stopwatch = self.phase == FocusPhase::Stopwatch;
+        let saved = if (changing_task || leaving_stopwatch)
+            && matches!(self.phase, FocusPhase::Focus | FocusPhase::Stopwatch)
+            && (self.running || self.elapsed_secs > 0)
+        {
             if self.segment_elapsed_secs >= min_save_secs {
                 self.take_segment_if_meaningful(min_save_secs)
             } else {
@@ -399,11 +413,28 @@ impl FocusStateMachine {
         } else {
             None
         };
-        let transitions = self.start_focus(item_uid, item_title);
+        if leaving_stopwatch {
+            self.phase = FocusPhase::Idle;
+            self.mode = FocusMode::Pomodoro;
+            self.elapsed_secs = 0;
+            self.segment_elapsed_secs = 0;
+            self.running = false;
+        }
+        let clamped_override = duration_secs_override.map(|s| s.clamp(60, 10_800));
+        let transitions = self.start_focus_inner(item_uid, item_title, clamped_override);
         (saved, transitions)
     }
 
     pub fn start_focus(&mut self, item_uid: Option<String>, item_title: Option<String>) -> Vec<FocusTransition> {
+        self.start_focus_inner(item_uid, item_title, None)
+    }
+
+    fn start_focus_inner(
+        &mut self,
+        item_uid: Option<String>,
+        item_title: Option<String>,
+        duration_override: Option<u32>,
+    ) -> Vec<FocusTransition> {
         if item_uid.is_some() {
             self.linked_item_uid = item_uid;
             self.linked_item_title = item_title;
@@ -429,7 +460,7 @@ impl FocusStateMachine {
             self.segment_seq = 0;
             self.origin_device_id = None;
             self.origin_device_name = None;
-            self.target_secs = self.config.pomo_minutes.max(1) * 60;
+            self.target_secs = duration_override.unwrap_or_else(|| self.config.pomo_minutes.max(1) * 60);
             transitions.push(FocusTransition {
                 signal: FocusSignal::PomoStart,
                 item_uid: self.linked_item_uid.clone(),
@@ -439,6 +470,11 @@ impl FocusStateMachine {
             });
         } else {
             self.ensure_session_uid();
+            if let Some(secs) = duration_override {
+                if matches!(self.phase, FocusPhase::Focus) && self.elapsed_secs == 0 {
+                    self.target_secs = secs;
+                }
+            }
             if !self.running && self.elapsed_secs == 0 {
                 self.emit_phase_start_transition(&mut transitions);
             }
@@ -772,8 +808,8 @@ impl FocusStateMachine {
     }
 
     /// Rehydrates timer state from a peer's `focus_runtime` transition op (BL-186).
-    /// Returns `true` when transitioning from active Focus to Idle (remote Stop), so the desktop
-    /// shell can restore `FOCUS_TUNNEL_SNAPSHOT` without spawning a duplicate Pomodoro Summary.
+    /// Returns `true` when transitioning from active Focus to Idle (remote Stop), without
+    /// spawning a duplicate Pomodoro Summary.
     pub fn apply_remote_runtime_sync(
         &mut self,
         payload: &FocusRuntimeSyncPayload,
@@ -1578,6 +1614,35 @@ mod tests {
         assert_eq!(sm.mode, FocusMode::Stopwatch);
         assert_eq!(sm.phase, FocusPhase::Idle);
         assert_eq!(sm.elapsed_secs, 0);
+    }
+
+    #[test]
+    fn start_focus_with_duration_overrides_target_without_mutating_config() {
+        let mut cfg = FocusConfig::default();
+        cfg.pomo_minutes = 25;
+        let mut sm = FocusStateMachine::new(cfg);
+        let (_, tr) = sm.start_focus_with_duration(Some("t15".into()), Some("15m sprint".into()), 60, Some(900));
+        assert!(sm.running);
+        assert_eq!(sm.phase, FocusPhase::Focus);
+        assert_eq!(sm.remaining_secs_for_test(), 900);
+        assert_eq!(sm.config.pomo_minutes, 25);
+        assert!(tr.iter().any(|t| t.signal == FocusSignal::PomoStart && t.duration_secs == 900));
+
+        // Transitioning out of an active Stopwatch into a 15m Focus sprint saves stopwatch segment & honors override
+        sm.start_stopwatch(Some("tsw".into()), Some("SW".into()));
+        for _ in 0..75 {
+            sm.tick_one_sec();
+        }
+        let (saved_sw, tr_sw) = sm.start_focus_with_duration(Some("t15b".into()), Some("15m sprint 2".into()), 60, Some(900));
+        let seg = saved_sw.expect("expected prior stopwatch segment to be saved");
+        assert_eq!(seg.phase_finished, FocusPhase::Stopwatch);
+        assert_eq!(seg.duration_secs, 75);
+        assert_eq!(sm.phase, FocusPhase::Focus);
+        assert_eq!(sm.mode, FocusMode::Pomodoro);
+        assert!(sm.running);
+        assert_eq!(sm.remaining_secs_for_test(), 900);
+        assert_eq!(sm.config.pomo_minutes, 25);
+        assert!(tr_sw.iter().any(|t| t.signal == FocusSignal::PomoStart && t.duration_secs == 900));
     }
 }
 

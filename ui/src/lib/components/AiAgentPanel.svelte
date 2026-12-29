@@ -25,7 +25,7 @@
   let { overlayMode = false }: Props = $props();
 
   let tab = $state<"assist" | "audit">("assist");
-  let historyBucket = $state<"pending" | "processed">("pending");
+  let historyBucket = $state<"all" | "pending" | "processed">("all");
   let composerExpanded = $state(false);
   let elapsedSec = $state(0);
   let promptText = $state("");
@@ -62,6 +62,7 @@
     blockedCount: number;
     firstUid: string | null;
     summary: string;
+    changes: Array<{ uid: string | null; title: string; delta: string }>;
   } | null>(null);
   // BL-104 shield modal + multi-select follow-ups refine
   let shieldModalOpen = $state(false);
@@ -101,9 +102,18 @@
   let isGeoError = $derived(
     Boolean(errorMsg && /GEO_HINT|User location is not supported|FAILED_PRECONDITION.*location/i.test(errorMsg)),
   );
-  let pendingRuns = $derived(runsHistory.filter((r) => r.status === "proposed"));
-  let processedRuns = $derived(runsHistory.filter((r) => r.status !== "proposed"));
-  let visibleRuns = $derived(historyBucket === "pending" ? pendingRuns : processedRuns);
+  let sortedRunsHistory = $derived(
+    [...runsHistory].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)),
+  );
+  let pendingRuns = $derived(sortedRunsHistory.filter((r) => r.status === "proposed"));
+  let processedRuns = $derived(sortedRunsHistory.filter((r) => r.status !== "proposed"));
+  let visibleRuns = $derived(
+    historyBucket === "all"
+      ? sortedRunsHistory
+      : historyBucket === "pending"
+        ? pendingRuns
+        : processedRuns,
+  );
   let restoredScopeSkip: string | null = null;
 
   let providerLabels = $derived<Record<string, string>>({
@@ -274,10 +284,20 @@
     return (en ? mapEn : mapRu)[k] ?? op.op.replace(/_/g, " ");
   }
 
+  function scrubRawKeys(text: string): string {
+    return text
+      .replace(/\bcan_week\b/gi, isEn() ? "This Week" : "На этой неделе")
+      .replace(/\bmust_today\b/gi, isEn() ? "Focus Today" : "Главные на сегодня")
+      .replace(/\bis_green\b/gi, isEn() ? "Goal marker" : "К цели")
+      .replace(/\bjedi_box\b/gi, isEn() ? "section" : "раздел")
+      .replace(/\bupdate_task\b/gi, isEn() ? "update" : "обновление")
+      .replace(/\bcancel_task\b/gi, isEn() ? "cancel" : "отмена");
+  }
+
   function formatOpChipText(op: { op: string; before: string; after: string }): string {
     const lbl = formatOpLabel(op);
     const k = (op.op || "").toLowerCase();
-    const afterClean = (op.after || "").trim();
+    const afterClean = scrubRawKeys((op.after || "").trim());
     if (k === "pin_task") {
       return afterClean.toLowerCase().includes("false")
         ? (isEn() ? "Unpin" : "Открепить")
@@ -291,6 +311,9 @@
       return pv ? `Приоритет: ${pru[pv] ?? pv}` : lbl;
     }
     if (!afterClean || afterClean === k) return lbl;
+    if (k === "update_task") {
+      return afterClean.replace(/^Приоритет:\s*/i, "Приоритет: ").replace(/^Закреп:\s*/i, "Закреп: ");
+    }
     return `${lbl}: ${afterClean.replace(/^Приоритет:\s*/i, "").replace(/^Закреп:\s*/i, "")}`;
   }
 
@@ -400,28 +423,28 @@
                     ? `Unload Focus Today (${mustCnt} → ${mustLim})`
                     : "Build calm daily plan (1–3 priorities)",
                 sub: "Keep only what matters today and move the rest to This Week",
-                prompt: `Review Today's list: keep at most ${mustLim} main priorities (including 1 🟢 goal-moving task for the morning) and move secondary items to can_week. Never delete tasks.`,
+                prompt: `Review Today's list: keep at most ${mustLim} main priorities (including 1 🟢 goal-moving task for the morning) and move secondary items to "This Week". Never delete tasks. Do not mention internal JSON keys in text.`,
               },
               {
                 icon: "sparkles",
                 label: "Pick 1 goal-moving task for morning",
-                sub: "Choose one 🟢 meaningful task before email and chats",
+                sub: "Mark ONLY 1 meaningful task (no bulk reshuffling)",
                 prompt:
-                  "Read my wishlist/goals note if present and recommend 1 genuine 🟢 goal-moving task for the first 15–30 minutes of the morning (distinguish true goals from urgent routine).",
+                  "Read my wishlist/goals note if present and choose EXACTLY 1 genuine 🟢 goal-moving task for the first 15–30 minutes of the morning. Propose AT MOST 1–2 operations (ONLY mark that single chosen task as goal-moving and place it in Focus Today). Do NOT modify, move, or rephrase any other tasks.",
               },
               {
                 icon: "edit",
                 label: "Simplify stuck tasks (first step)",
                 sub: "Rewrite vague wording into easy 10–15 min physical actions",
                 prompt:
-                  "Find vague or carried-over tasks in Today and rewrite them into concrete 10–15 minute physical first steps with fresh wording (update_task, mark_rephrased: true).",
+                  "Find up to 3 vague or carried-over tasks in Today and rewrite them into concrete 10–15 minute physical first steps with fresh wording. Do not mention internal field names.",
               },
               {
                 icon: "ban",
                 label: "Prune old tails (-10%)",
-                sub: "Suggest safe cancel_task (with reason) or Incubator moves",
+                sub: "Suggest safe Won't Do (with reason) or Incubator moves",
                 prompt:
-                  "Identify stale, low-value tasks and propose cancel_task with a short reason or moving them to Incubator (never delete!).",
+                  "Identify stale, low-value tasks and propose cancelling them with a short reason or moving them to Incubator (never delete!).",
               },
             ]
           : [
@@ -432,28 +455,28 @@
                     ? `Разгрузить «Главные на сегодня» (${mustCnt} → ${mustLim})`
                     : "Собрать спокойный план дня (1–3 главных)",
                 sub: "Оставить действительно важное, остальное перенести на неделю",
-                prompt: `Разгрузи «Главные на сегодня» до ${mustLim} задач (включая 1 дело «🟢 К цели» на утро). Остальное перенеси в can_week. Ничего не удаляй.`,
+                prompt: `Разгрузи «Главные на сегодня» до ${mustLim} задач (включая 1 дело «🟢 К цели» на утро). Остальное перенеси в раздел «На этой неделе». Ничего не удаляй и не пиши технические ключи в тексте.`,
               },
               {
                 icon: "sparkles",
                 label: "Выбрать 1 дело «К цели» на утро",
-                sub: "Один осмысленный шаг на 15–30 мин до почты и чатов",
+                sub: "Отметит ТОЛЬКО 1 задачу (без массовой перетасовки списка)",
                 prompt:
-                  "Сверься с заметкой целей/желаний (если есть) и предложи 1 задачу «🟢 К цели» на первые 15–30 минут утра (отделяя важные цели от срочной рутины).",
+                  "Сверься с заметкой целей/желаний (если есть) и выбери РОВНО 1 задачу «🟢 К цели» на первые 15–30 минут утра. Предложи СТРОГО 1–2 операции (только отметить эту одну выбранную задачу флагом цели и поставить в «Главные на сегодня»). НЕ трогай и НЕ переноси остальные задачи.",
               },
               {
                 icon: "edit",
                 label: "Упростить зависшие задачи (первый шаг)",
                 sub: "Переписать размытые дела в понятное действие на 10–15 мин",
                 prompt:
-                  "Найди размытые или застоявшиеся задачи и перепиши их другими словами в простой физический первый шаг на 10–15 мин (update_task, mark_rephrased: true).",
+                  "Найди до 3 размытых или застоявшихся задач и перепиши их другими словами в простой физический первый шаг на 10–15 мин. Не используй технические имена полей в тексте.",
               },
               {
                 icon: "ban",
                 label: "Проредить старые хвосты (-10%)",
-                sub: "Предложить cancel_task с причиной или перенос в Инкубатор",
+                sub: "Предложить отмену («Не буду») с причиной или перенос в Инкубатор",
                 prompt:
-                  "Выдели устаревшие или потерявшие ценность задачи и предложи cancel_task с короткой причиной или перенос в Инкубатор (без удалений!).",
+                  "Выдели устаревшие или потерявшие ценность задачи и предложи мягко отменить их с короткой причиной или перенести в Инкубатор (без удалений!).",
               },
             ];
       }
@@ -465,7 +488,7 @@
                 label: "Extract 1 immediate next step",
                 sub: "Pick a concrete 10–20 min action for this week",
                 prompt:
-                  "Extract 1–2 concrete, unblocked physical next steps (10–20 min) for this week via create_subtask or update_task.",
+                  "Extract 1–2 concrete, unblocked physical next steps (10–20 min) for this week as subtasks or updated task wording.",
               },
               {
                 icon: "shield",
@@ -488,7 +511,7 @@
                 label: "Вытащить 1 ближайший шаг",
                 sub: "Конкретное простое действие на 10–20 мин на эту неделю",
                 prompt:
-                  "Выдели 1–2 простых конкретных ближайших шага (на 10–20 мин) на эту неделю через create_subtask или update_task.",
+                  "Выдели 1–2 простых конкретных ближайших шага (на 10–20 мин) на эту неделю — в виде подзадач или понятной формулировки задачи.",
               },
               {
                 icon: "shield",
@@ -521,7 +544,7 @@
                 label: "Sort into buckets & tags",
                 sub: "Assign realistic boxes without overloading Today",
                 prompt:
-                  "Organize Inbox items across must_today (max 3 total), can_week, later, and Incubator with clean tags. Never delete items; use cancel_task with reason if obsolete.",
+                  "Organize Inbox items across Focus Today (max 3 total), This Week, Later, and Incubator with clean tags. Never delete items; mark obsolete ones as Won't Do with a short reason.",
               },
             ]
           : [
@@ -537,7 +560,7 @@
                 label: "Разложить по шагам и убрать идеи в Инкубатор",
                 sub: "Не перегружать «Главные на сегодня» и ничего не удалять",
                 prompt:
-                  "Распредели записи Входящих между can_week, later и Инкубатором (must_today — только до 3 дел всего). Ничего не удаляй, устаревшее отмечай cancel_task с причиной.",
+                  "Распредели записи Входящих между «На этой неделе», «Позже» и Инкубатором (в «Главные на сегодня» — не больше 3 дел всего). Ничего не удаляй, устаревшее отмечай как «Не буду» с короткой причиной.",
               },
             ];
       }
@@ -556,7 +579,7 @@
                 label: "Extract 1–2 concrete steps",
                 sub: "Only real actions — preserve all links and facts",
                 prompt:
-                  "Read carefully, preserve every link/path, summarize the core idea in advisory_markdown, and extract only 1–2 concrete actionable next steps.",
+                  "Read carefully, preserve every link/path, summarize the core idea in plain Markdown, and extract only 1–2 concrete actionable next steps.",
               },
               {
                 icon: "shield",
@@ -579,7 +602,7 @@
                 label: "Выделить 1–2 конкретных шага из заметки",
                 sub: "Сохранить все ссылки и факты, вытянув только реальные действия",
                 prompt:
-                  "Сохрани все ссылки и пути, подведи суть в advisory_markdown и предложи 1–2 конкретных первых шага только там, где нужно действие.",
+                  "Сохрани все ссылки и пути, подведи суть в коротком разборе и предложи 1–2 конкретных первых шага только там, где нужно действие.",
               },
               {
                 icon: "shield",
@@ -617,9 +640,9 @@
               {
                 icon: "ban",
                 label: "Prune 10% oldest tasks",
-                sub: "Safely drop stale backlog via cancel_task or Incubator",
+                sub: "Safely mark stale backlog as Won't Do or move to Incubator",
                 prompt:
-                  "Propose a calm -10% pruning plan for my oldest tasks (cancel_task with reason or move to Incubator, never delete).",
+                  "Propose a calm -10% pruning plan for my oldest tasks (mark as Won't Do with a short reason or move to Incubator, never delete).",
               },
               {
                 icon: "bar-chart",
@@ -633,9 +656,9 @@
               {
                 icon: "ban",
                 label: "Проредить 10% самых старых задач",
-                sub: "Бережно убрать балласт через cancel_task или Инкубатор",
+                sub: "Бережно убрать балласт в «Не буду» или Инкубатор",
                 prompt:
-                  "Предложи спокойный план прореживания 10% самых старых задач (cancel_task с причиной или перенос в Инкубатор, без удалений).",
+                  "Предложи спокойный план прореживания 10% самых старых задач (отметить как «Не буду» с причиной или перенести в Инкубатор, без удалений).",
               },
               {
                 icon: "bar-chart",
@@ -1842,9 +1865,17 @@
     });
     if (chosenOps.length === 0) return;
 
+    const appliedChangeLines = (proposal.diff.ops ?? [])
+      .filter((d) => d.allowed && selectedOps[d.index] !== false)
+      .map((d) => ({
+        uid: d.target_uid ?? null,
+        title: d.target_title,
+        delta: formatOpChipText(d),
+      }));
+
     applying = true;
     const curRunId = proposal.run_id;
-    const curSummary = proposal.diff.summary;
+    const curSummary = scrubRawKeys(proposal.diff.summary || "");
     try {
       const res = await api.aiApplyProposal(
         curRunId,
@@ -1864,6 +1895,7 @@
         blockedCount: res.blocked_count,
         firstUid,
         summary: curSummary,
+        changes: appliedChangeLines,
       };
       store.showToast(
         isEn()
@@ -1977,7 +2009,7 @@
           onclick={async () => {
             tab = "audit";
             await loadAuditRuns();
-            historyBucket = pendingRuns.length > 0 ? "pending" : "processed";
+            historyBucket = "all";
           }}
         >
           {t("historyTab")} ({runsHistory.length})
@@ -2140,6 +2172,28 @@
             {#if lastAppliedSummary.summary}
               <div class="applied-sub">{lastAppliedSummary.summary}</div>
             {/if}
+            {#if lastAppliedSummary.changes.length > 0}
+              <div class="applied-changes">
+                {#each lastAppliedSummary.changes.slice(0, 6) as ch, ci (`${ci}-${ch.title}`)}
+                  <button
+                    type="button"
+                    class="applied-ch-row"
+                    onclick={async () => {
+                      if (!ch.uid) return;
+                      if (platform.caps.is_mobile) await store.openDetailOverlay(ch.uid);
+                      else await store.selectItem(ch.uid);
+                      store.highlightItemBriefly(ch.uid);
+                    }}
+                  >
+                    <strong class="truncate">{ch.title}</strong>
+                    <span class="truncate">{ch.delta}</span>
+                  </button>
+                {/each}
+                {#if lastAppliedSummary.changes.length > 6}
+                  <div class="applied-sub">… {isEn() ? `and ${lastAppliedSummary.changes.length - 6} more` : `и ещё ${lastAppliedSummary.changes.length - 6}`}</div>
+                {/if}
+              </div>
+            {/if}
             <div class="applied-btns">
               {#if lastAppliedSummary.firstUid}
                 <button
@@ -2209,7 +2263,7 @@
                 {proposal.model_id}{proposal.est_input_tokens ? ` · ${proposal.est_input_tokens} ${isEn() ? "tok" : "т."}` : ""}
               </span>
             </div>
-            <div class="diff-summary">{proposal.diff.summary}</div>
+            <div class="diff-summary">{scrubRawKeys(proposal.diff.summary || "")}</div>
             {#if proposal.diff.reasoning}
               <div class="diff-reason-wrap">
                 <button
@@ -2571,17 +2625,24 @@
         <div class="hist-seg">
           <button
             type="button"
+            class:active={historyBucket === "all"}
+            onclick={() => (historyBucket = "all")}
+          >
+            {isEn() ? `All (${sortedRunsHistory.length})` : `Все (${sortedRunsHistory.length})`}
+          </button>
+          <button
+            type="button"
             class:active={historyBucket === "pending"}
             onclick={() => (historyBucket = "pending")}
           >
-            {isEn() ? `Pending (${pendingRuns.length})` : `Неотработанные (${pendingRuns.length})`}
+            {isEn() ? `Pending (${pendingRuns.length})` : `Ждут (${pendingRuns.length})`}
           </button>
           <button
             type="button"
             class:active={historyBucket === "processed"}
             onclick={() => (historyBucket = "processed")}
           >
-            {isEn() ? `Processed (${processedRuns.length})` : `Отработанные (${processedRuns.length})`}
+            {isEn() ? `Done (${processedRuns.length})` : `Отработанные (${processedRuns.length})`}
           </button>
         </div>
 
@@ -2589,7 +2650,9 @@
           <div class="ai-empty">
             {historyBucket === "pending"
               ? (isEn() ? "No pending proposals" : "Неотработанных запросов нет")
-              : (isEn() ? "No processed runs yet" : "Отработанных запросов пока не было")}
+              : historyBucket === "processed"
+                ? (isEn() ? "No processed runs yet" : "Отработанных запросов пока не было")
+                : (isEn() ? "History is empty" : "История пуста")}
           </div>
         {:else}
           <div class="audit-list">
@@ -2632,14 +2695,14 @@
                       {#each run.diff.ops as dop (dop.index)}
                         <div class="audit-diff-item">
                           <div class="op-top">
-                            <span class="op-badge">{dop.op}</span>
+                            <span class="op-badge">{formatOpLabel(dop)}</span>
                             <span class="op-title truncate">{dop.target_title}</span>
                           </div>
                           {#if dop.before || dop.after}
                             <div class="op-delta">
-                              <span class="delta-before">{dop.before}</span>
+                              <span class="delta-before">{scrubRawKeys(dop.before)}</span>
                               <span class="delta-arrow">→</span>
-                              <span class="delta-after">{dop.after}</span>
+                              <span class="delta-after">{scrubRawKeys(dop.after)}</span>
                             </div>
                           {/if}
                           {#if (dop.detail_lines?.length ?? 0) > 0}
@@ -2808,6 +2871,34 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+  .applied-changes {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 168px;
+    overflow-y: auto;
+  }
+  .applied-ch-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    text-align: left;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+  .applied-ch-row strong {
+    color: var(--ink-primary);
+    width: 100%;
+  }
+  .applied-ch-row:hover {
+    border-color: var(--accent-border);
   }
   .applied-head {
     display: flex;

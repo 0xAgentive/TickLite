@@ -1456,6 +1456,24 @@ pub struct AppPrefsDto {
     pub jedi_migration_prompt_dismissed: bool,
     #[serde(default)]
     pub jedi_calendar_meetings_only: bool,
+    #[serde(default)]
+    pub jedi_ritual_morning_ping_enabled: bool,
+    #[serde(default = "default_jedi_ritual_morning_time")]
+    pub jedi_ritual_morning_time: String,
+    #[serde(default)]
+    pub jedi_ritual_weekly_ping_enabled: bool,
+    #[serde(default)]
+    pub jedi_ritual_weekly_day: u8, // 0 = Sunday .. 6 = Saturday
+    #[serde(default = "default_jedi_ritual_weekly_time")]
+    pub jedi_ritual_weekly_time: String,
+}
+
+fn default_jedi_ritual_morning_time() -> String {
+    "09:00".to_string()
+}
+
+fn default_jedi_ritual_weekly_time() -> String {
+    "18:00".to_string()
 }
 
 impl Default for AppPrefsDto {
@@ -1546,6 +1564,11 @@ impl Default for AppPrefsDto {
             jedi_hide_achievement_score: true,
             jedi_migration_prompt_dismissed: false,
             jedi_calendar_meetings_only: false,
+            jedi_ritual_morning_ping_enabled: false,
+            jedi_ritual_morning_time: default_jedi_ritual_morning_time(),
+            jedi_ritual_weekly_ping_enabled: false,
+            jedi_ritual_weekly_day: 0,
+            jedi_ritual_weekly_time: default_jedi_ritual_weekly_time(),
         }
     }
 }

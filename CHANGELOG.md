@@ -3,6 +3,19 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-29
+
+### Added
+- **Zero-Jargon Guided UX & Unified Model (Iteration 3):** renamed productivity experience back to **Jedi Mode** / **Режим джедая** with a dedicated 1-click toggle in the left vertical rail (RMB opens Settings → More), 60s onboarding wizard (`JediOnboardingWizard`), unified **Daily Rhythm** / **Ритм дня** ritual modal (Morning 2m / Evening 3m / Weekly 15m), manual-first **`+ Add step for this week`** + `(i)` hint popover on Projects without a weekly step, pause/resume projects (`defer_until`), unified **Reset** tab in Pomodoro, and optional gentle ritual reminder pings (`Settings → More`, zero SQLite migrations).
+- **Sticky Group & Bucket Headers:** sticky headers across Jedi `Today` buckets, grouped `NOTES`, virtual-scroll desktop lists (`height: 32px`, synced collapse chevron), and mobile flow layout.
+
+### Fixed
+- **WebView2 RAM Leak on Close All Windows:** popout windows and stale `toast_overlay` now truly `destroy()` (fallback `close()`), clear popout tracking maps, and safely trim working sets strictly for `ticklite.exe` and descendant `msedgewebview2.exe` processes.
+- **Removed Focus Tunnel:** eliminated the Focus Tunnel mode that disrupted multi-window layouts.
+- **Cross-View Pomodoro Task Search & 15-Min Sprint Start:** Pomodoro task picker now searches `all_open` + debounced `searchFts` with request-sequence race guards; `start_focus_with_duration` overrides `target_secs` and emitted `PomoStart.duration_secs` (including transitioning out of `Stopwatch`) without mutating `pomo_minutes`.
+- **Clean Human-Readable AI Diff & History:** humanized `jedi_box`/`is_green`/`is_project`/`defer_until`/`priority`/`status` in `preview_changeset`, dropped `mark_rephrased`-only no-ops, scrubbed raw internal keys from Jedi prompts/subtitles/notifications (`StatisticsView`, `AiAgentPanel`, `runtime_engine.rs`), fixed `select_jedi_skill` keyword priority so pruning prompts select `kano_pruning`, defaulted AI History to `"all"` newest-first, and surfaced changed-item details after applying.
+- **Jedi Ritual, Notes, Window Groups & PDF Polish:** `→ На неделю` removes tasks immediately in `JediRitualModal`, `🟢 Goal-moving` floats strictly first with aligned tie-breakers, Top-3 strip restricted strictly to `Inbox`, inactive `Window Groups` rows lose gray fill/border, `+ Add step for this week` tags new subtasks into `"can_week"`, and PDF saved toast lasts 10s.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added

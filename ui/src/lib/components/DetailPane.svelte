@@ -155,6 +155,14 @@
   let jediReviewTimer = $state<JediTimerSnapshotDto | null>(null);
   let jediReviewDoneSummary = $state<PendingPomodoroSummaryDto | null>(null);
   let jediReviewBusy = $state(false);
+  let projHintOpen = $state(false);
+  let pendingSubtaskForWeek = $state(false);
+
+  $effect(() => {
+    void store.selectedDetail?.uid;
+    projHintOpen = false;
+    pendingSubtaskForWeek = false;
+  });
   let unlistenJediTick: UnlistenFn | null = null;
   let unlistenJediDone: UnlistenFn | null = null;
   let jediDisposed = false;
@@ -2009,8 +2017,13 @@
     const det = store.selectedDetail;
     const t = newSubTitle.trim();
     if (!det || !t) return;
+    const assignWeek = pendingSubtaskForWeek;
+    pendingSubtaskForWeek = false;
     newSubTitle = "";
-    await api.createSubtask(det.uid, t);
+    const created = await api.createSubtask(det.uid, t);
+    if (assignWeek && created?.uid) {
+      await api.moveItemJediBox(created.uid, "can_week");
+    }
     await store.refreshAfterMutation(det.uid);
   }
 
@@ -2095,6 +2108,11 @@
     else if (e.button === 4 && canGoForward()) { e.preventDefault(); goHistory(1); }
   }}
   onkeydown={(e) => {
+    if (e.key === "Escape" && projHintOpen) {
+      e.preventDefault();
+      projHintOpen = false;
+      return;
+    }
     if (e.key === "Escape" && lightboxAtt) {
       e.preventDefault();
       lightboxAtt = null;
@@ -3465,28 +3483,40 @@
               >{t("jediResumeProject")}</button>
             </div>
           {:else if jediEnabled && isProjectLike && det.kind !== "note" && !hasStepThisWeek}
-            <div class="jedi-proj-action-box">
-              <div class="jedi-proj-act-txt">
-                {isEn()
-                  ? "Nothing is planned for this project this week — pick 1–2 simple next steps below or pause it."
-                  : "По проекту ничего не запланировано на эту неделю — выберите 1–2 простых ближайших шага ниже или поставьте проект на паузу."}
+            <div class="jedi-proj-action-box" use:popoverScope={{ id: "jedi-proj-hint", open: projHintOpen, close: () => { projHintOpen = false; } }}>
+              <div class="jedi-proj-act-head">
+                <div class="jedi-proj-act-txt">
+                  {isEn()
+                    ? "No concrete step planned this week — add 1 simple step or pause the project."
+                    : "По проекту нет шага на эту неделю — добавьте 1 простой шаг или поставьте проект на паузу."}
+                </div>
+                <button
+                  type="button"
+                  class="jedi-info-btn"
+                  onclick={() => (projHintOpen = !projHintOpen)}
+                  aria-label={isEn() ? "Why this helps" : "Зачем это нужно"}
+                  title={isEn() ? "Why every active project needs 1 weekly step" : "Зачем активному проекту нужен 1 шаг на неделю"}
+                ><Icon name="info" size={13} /></button>
               </div>
+              {#if projHintOpen}
+                <div class="jedi-proj-info-pop">
+                  {isEn()
+                    ? "An active project without a clear next step sits in the back of your mind and creates quiet stress. Keep 3–5 active projects, each with 1 small step this week — pause everything else."
+                    : "Активный проект без понятного ближайшего шага создаёт фоновое напряжение. Держите 3–5 активных проектов, в каждом — 1 простой шаг на эту неделю; остальные спокойно ставьте на паузу."}
+                </div>
+              {/if}
               <div class="jedi-proj-act-btns">
-                {#if aiReady}
-                  <button
-                    type="button"
-                    class="jedi-pill-btn active"
-                    onclick={() =>
-                      store.openAiPanel(
-                        "task",
-                        det.uid,
-                        det.title,
-                        isEn()
-                          ? "Extract 1–2 concrete next physical steps (10–20 min) for this week from this project."
-                          : "Вытащи из этого проекта 1–2 простых ближайших шага (на 10–20 мин) на эту неделю.",
-                      )}
-                  >{isEn() ? "✨ Suggest step with AI" : "✨ Предложить шаг с ИИ"}</button>
-                {/if}
+                <button
+                  type="button"
+                  class="jedi-pill-btn active"
+                  onclick={async () => {
+                    pendingSubtaskForWeek = true;
+                    subtasksCollapsed = false;
+                    await tick();
+                    subtaskInputEl?.focus();
+                    subtaskInputEl?.scrollIntoView({ block: "nearest" });
+                  }}
+                >+ {isEn() ? "Add step for this week" : "Добавить шаг на неделю"}</button>
                 <button
                   type="button"
                   class="jedi-pill-btn"
@@ -3517,6 +3547,21 @@
                       store.showToast(isEn() ? "Moved to Incubator" : "Перенесено в Инкубатор");
                     }}
                   >{t("jediToIncubator")}</button>
+                {/if}
+                {#if aiReady}
+                  <button
+                    type="button"
+                    class="jedi-pill-btn ai-subtle"
+                    onclick={() =>
+                      store.openAiPanel(
+                        "task",
+                        det.uid,
+                        det.title,
+                        isEn()
+                          ? "Extract 1–2 concrete next physical steps (10–20 min) for this week from this project."
+                          : "Вытащи из этого проекта 1–2 простых ближайших шага (на 10–20 мин) на эту неделю.",
+                      )}
+                  ><Icon name="sparkles" size={11} /> <span>{isEn() ? "Suggest step" : "Подсказать шаг"}</span></button>
                 {/if}
               </div>
             </div>
@@ -6732,6 +6777,49 @@
     justify-content: space-between;
     flex-wrap: wrap;
     border-style: dashed;
+  }
+  .jedi-proj-act-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .jedi-info-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-muted);
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .jedi-info-btn:hover {
+    color: var(--ink-primary);
+    border-color: var(--border-default);
+  }
+  .jedi-proj-info-pop {
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--ink-secondary);
+  }
+  .jedi-pill-btn.ai-subtle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: transparent;
+    border: 1px solid var(--border-default);
+    color: var(--ink-secondary);
+  }
+  .jedi-pill-btn.ai-subtle:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
   }
   .jedi-proj-act-txt {
     line-height: 1.4;

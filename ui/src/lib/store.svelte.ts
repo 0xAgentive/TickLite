@@ -115,7 +115,6 @@ export class AppStore {
   jediRitualTab = $state<"morning" | "evening" | "weekly" | null>(null);
   jediPomoTargetTab = $state<"pomo" | "stopwatch" | "reset" | null>(null);
   jediStatsOpenPrune = $state(false);
-  jediFocusTunnelActive = $state(false);
   noteFolders = $state.raw<NoteFolderDto[]>([]);
   pdfExportTarget = $state.raw<ItemDetailDto | null>(null);
   noteImportModal = $state<{ open: boolean; listUid?: string | null; folderUid?: string | null } | null>(null);
@@ -805,6 +804,20 @@ export class AppStore {
           : true,
       jedi_migration_prompt_dismissed: Boolean(loaded.jedi_migration_prompt_dismissed),
       jedi_calendar_meetings_only: Boolean(loaded.jedi_calendar_meetings_only),
+      jedi_ritual_morning_ping_enabled: Boolean(loaded.jedi_ritual_morning_ping_enabled),
+      jedi_ritual_morning_time:
+        typeof loaded.jedi_ritual_morning_time === "string" && loaded.jedi_ritual_morning_time.trim()
+          ? loaded.jedi_ritual_morning_time.trim()
+          : "09:00",
+      jedi_ritual_weekly_ping_enabled: Boolean(loaded.jedi_ritual_weekly_ping_enabled),
+      jedi_ritual_weekly_day:
+        typeof loaded.jedi_ritual_weekly_day === "number"
+          ? Math.max(0, Math.min(6, Math.round(loaded.jedi_ritual_weekly_day)))
+          : 0,
+      jedi_ritual_weekly_time:
+        typeof loaded.jedi_ritual_weekly_time === "string" && loaded.jedi_ritual_weekly_time.trim()
+          ? loaded.jedi_ritual_weekly_time.trim()
+          : "18:00",
     };
     this.applyTheme(this.appPrefs.theme);
     if (this.appPrefs.jedi_mode !== "off") {

@@ -578,7 +578,6 @@
     let unlistenOpenPanel: (() => void) | null = null;
     let unlistenAiReady: (() => void) | null = null;
     let unlistenFocusSync: (() => void) | null = null;
-    let unlistenTunnelChanged: (() => void) | null = null;
     let itemsDebounce: ReturnType<typeof setTimeout> | undefined;
     let pendingPrefs = false;
     let pendingItems = false;
@@ -745,11 +744,6 @@
         }).then((fn) => {
           unlistenFocusSync = fn;
         }).catch(() => {});
-        listen<boolean>("jedi:focus_tunnel_changed", (e) => {
-          store.jediFocusTunnelActive = Boolean(e.payload);
-        }).then((fn) => {
-          unlistenTunnelChanged = fn;
-        }).catch(() => {});
       }
       // Quick-Doze-safe sync when mobile/desktop app returns to foreground or goes background
       document.addEventListener("visibilitychange", onVisibilityChange);
@@ -767,7 +761,6 @@
       unlistenOpenPanel?.();
       unlistenAiReady?.();
       unlistenFocusSync?.();
-      unlistenTunnelChanged?.();
       window.visualViewport?.removeEventListener("resize", syncImeState);
       document.removeEventListener("focusin", onVvFocus);
       document.removeEventListener("focusout", onVvFocus);

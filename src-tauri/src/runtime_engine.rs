@@ -606,15 +606,15 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                     .unwrap_or_else(|| (NotificationPrefsDto::default(), false));
                 let (t_title, t_body) = match done_summary.kind.as_str() {
                     "crowbar_90s" => (
-                        if is_en { "Crowbar (90s)" } else { "Гвоздодёр (90с)" },
+                        if is_en { "Brain Dump (90s)" } else { "Выгрузка мыслей (90с)" },
                         if is_en { "90 seconds up — mental offload done." } else { "90 секунд вышло — выгрузка завершена." },
                     ),
                     "review_5m" | "review_15m" => (
                         if is_en { "Review Timer" } else { "Таймер обзора" },
-                        if is_en { "Time is up! Unchecked items can go to Can Week." } else { "Время вышло! Оставшиеся пункты можно перенести в «Можно сегодня»." },
+                        if is_en { "Time is up! Unchecked items can go to This Week." } else { "Время вышло! Оставшиеся пункты можно перенести в «На этой неделе»." },
                     ),
                     "brake_15m" => (
-                        if is_en { "Conscious Brake" } else { "Осознанный тормоз" },
+                        if is_en { "15-min Pause" } else { "Пауза после 15 мин" },
                         if is_en { "15 minutes up — pause for 20 calm breaths." } else { "15 минут вышло — стоп и 20 спокойных вдохов." },
                     ),
                     "silence_2m" | "silence_4m" => (
@@ -765,12 +765,13 @@ pub fn spawn_background_engine(app: AppHandle, tray_id: Option<String>) {
                 crate::desktop::poll_obsidian_sync_tick(&app_bg, &state);
             }
 
-            // Jedi Telegram Morning Anchor / Evening Crowbar digests (desktop only, every 60s, deduplicated by local_today_key)
+            // Jedi Telegram Morning Anchor / Evening Crowbar digests & gentle desktop ritual pings (desktop only, every 60s)
             #[cfg(desktop)]
             if tick_counter % 60 == 0
                 && !state.demo_mode.load(std::sync::atomic::Ordering::SeqCst)
             {
                 poll_jedi_telegram_digests(Arc::clone(&state.db));
+                poll_jedi_ritual_pings(&app_bg, Arc::clone(&state.db));
             }
 
             // Jedi Telegram opt-in inbound getUpdates (`Спасибо:` / `Inbox`, desktop only, every 15s, 409 backoff)
@@ -793,11 +794,78 @@ static TG_INBOUND_BUSY: AtomicBool = AtomicBool::new(false);
 fn hhmm_reached(now_hhmm: &str, target_hhmm: &str) -> bool {
     let parse = |s: &str| -> Option<u32> {
         let (h, m) = s.trim().split_once(':')?;
-        Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+        let hh = h.parse::<u32>().ok()?;
+        let mm = m.parse::<u32>().ok()?;
+        if hh >= 24 || mm >= 60 {
+            return None;
+        }
+        Some(hh * 60 + mm)
     };
     match (parse(now_hhmm), parse(target_hhmm)) {
         (Some(n), Some(t)) => n >= t,
         _ => false,
+    }
+}
+
+#[cfg(desktop)]
+fn poll_jedi_ritual_pings(app: &AppHandle, state_db: Arc<Mutex<Database>>) {
+    use chrono::Datelike;
+    let today_key = ticklite_core::jedi::local_today_key(None);
+    let now_local = Local::now();
+    let now_hhmm = now_local.format("%H:%M").to_string();
+    let local_weekday_sun0 = now_local.weekday().num_days_from_sunday() as u8;
+    let jobs: Vec<(&'static str, NotificationPrefsDto, String, String)> = {
+        let Ok(db) = state_db.lock() else { return };
+        let ap = db.get_app_prefs().unwrap_or_default();
+        if ap.jedi_mode == "off" {
+            return;
+        }
+        let is_en = ap.language == "en";
+        let mut out = Vec::new();
+        if ap.jedi_ritual_morning_ping_enabled && hhmm_reached(&now_hhmm, &ap.jedi_ritual_morning_time) {
+            let sent = db.get_setting("jedi_last_morning_ping_day").ok().flatten().unwrap_or_default();
+            if sent != today_key {
+                let title = if is_en { "Morning plan (2 min)" } else { "Утренний старт (2 мин)" };
+                let body = if is_en {
+                    "Open Daily Rhythm to check energy and pick 1–3 priorities."
+                } else {
+                    "Откройте «Ритм дня», отметьте силы и выберите 1–3 главных дела."
+                };
+                out.push(("jedi_last_morning_ping_day", ap.notifications.clone(), title.into(), body.into()));
+            }
+        }
+        if ap.jedi_ritual_weekly_ping_enabled
+            && local_weekday_sun0 == (ap.jedi_ritual_weekly_day % 7)
+            && hhmm_reached(&now_hhmm, &ap.jedi_ritual_weekly_time)
+        {
+            let sent = db.get_setting("jedi_last_weekly_ping_day").ok().flatten().unwrap_or_default();
+            if sent != today_key {
+                let title = if is_en { "Weekly review (15 min)" } else { "Обзор недели (15 мин)" };
+                let body = if is_en {
+                    "A calm weekly check-in: clear Inbox and pick next steps for active projects."
+                } else {
+                    "Спокойная ревизия недели: разберите Входящие и выберите шаги по проектам."
+                };
+                out.push(("jedi_last_weekly_ping_day", ap.notifications.clone(), title.into(), body.into()));
+            }
+        }
+        out
+    };
+    for (setting_key, notif_prefs, title, body) in jobs {
+        let _ = dispatch_platform_notification(
+            app,
+            &notif_prefs,
+            &title,
+            &body,
+            None,
+            None,
+            "jedi_ritual",
+            None,
+            None,
+        );
+        if let Ok(db) = state_db.lock() {
+            let _ = db.set_setting(setting_key, &today_key);
+        }
     }
 }
 

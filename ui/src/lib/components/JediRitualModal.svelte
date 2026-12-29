@@ -31,6 +31,7 @@
   let gratitudeDraft = $state(store.jediTodayReflection?.gratitude_yesterday ?? "");
   let selectedEnergy = $state<number | null>(store.jediTodayReflection?.morning_freshness ?? null);
   let selectedGreenUid = $state<string | null>(null);
+  let keepSelection = $state<Record<string, boolean>>({});
   let mustItems = $state<ItemSummaryDto[]>([]);
   let inboxItems = $state<ItemSummaryDto[]>([]);
   let projectsItems = $state<ItemSummaryDto[]>([]);
@@ -51,13 +52,76 @@
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
+  function filterAndSortMustToday(rows: ItemSummaryDto[]): ItemSummaryDto[] {
+    const now = new Date();
+    const startOfTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const todayEndMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+    const hideParents = store.appPrefs.jedi_hide_parents_in_monkey_view !== false;
+    const vac = Boolean(store.appPrefs.jedi_vacation_mode);
+    const listMap = new Map(
+      (store.sidebar?.lists ?? []).map((l) => [
+        l.uid,
+        { hidden: l.smart_list_visibility === "hide", isWork: Boolean(l.is_work_scope) },
+      ]),
+    );
+    const out = rows.filter((i) => {
+      if (i.status !== "open" || i.kind === "note") return false;
+      if (i.list_uid === "inbox" || i.list_uid.startsWith("inbox")) return false;
+      const lm = listMap.get(i.list_uid);
+      if (lm?.hidden) return false;
+      if (vac && lm?.isWork) return false;
+      if (i.defer_until && i.defer_until > todayEndMs) return false;
+      if (hideParents && (i.is_project || (i.subtask_active ?? Math.max(0, i.subtask_total - i.subtask_done)) > 0)) return false;
+      if (i.jedi_box === "can_week" || i.jedi_box === "later") return false;
+      if (i.jedi_box === "must_today") return true;
+      if (i.due_at) {
+        const ms = Date.parse(i.due_at);
+        if (!Number.isNaN(ms)) {
+          const d = new Date(ms);
+          const dayMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+          return dayMs === startOfTodayMs;
+        }
+      }
+      return false;
+    });
+    const prioRank = (p?: string | null) =>
+      p === "high" ? 3 : p === "medium" ? 2 : p === "low" ? 1 : 0;
+    out.sort((a, b) => {
+      const gDiff = Number(Boolean(b.is_green)) - Number(Boolean(a.is_green));
+      if (gDiff !== 0) return gDiff;
+      const pDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pDiff !== 0) return pDiff;
+      const sDiff = (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0);
+      if (sDiff !== 0) return sDiff;
+      const rDiff = prioRank(b.priority) - prioRank(a.priority);
+      if (rDiff !== 0) return rDiff;
+      return (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0);
+    });
+    return out;
+  }
+
+  async function applyRitualTrimToWeek() {
+    const toMove = mustItems.filter((it) => !keepSelection[it.uid]);
+    if (toMove.length === 0) return;
+    mustItems = mustItems.filter((it) => keepSelection[it.uid]);
+    for (const it of toMove) {
+      await api.moveItemJediBox(it.uid, "can_week");
+    }
+    await store.refreshAfterMutation(store.selectedUid, false, true);
+    store.showToast(
+      isEn()
+        ? `Moved ${toMove.length} task(s) to This Week`
+        : `Перенесено на эту неделю: ${toMove.length}`,
+    );
+  }
+
   async function hydrate() {
     busy = true;
     try {
       const nowMs = Date.now();
       const end14Ms = nowMs + 14 * 86_400_000;
       const [todayRows, inboxRows, projRows, calItems, extCal, ref, snap] = await Promise.all([
-        api.querySmartView({ kind: "today" }, 120, 0).catch(() => [] as ItemSummaryDto[]),
+        api.querySmartView({ kind: "today" }, 200, 0).catch(() => [] as ItemSummaryDto[]),
         api.querySmartView({ kind: "inbox" }, 40, 0).catch(() => [] as ItemSummaryDto[]),
         api.querySmartView({ kind: "projects" }, 60, 0).catch(() => [] as ItemSummaryDto[]),
         api.queryCalendarRange(nowMs, end14Ms, false).catch(() => [] as ItemSummaryDto[]),
@@ -65,7 +129,10 @@
         api.getJediReflection(store.todayKey).catch(() => null),
         isTauriRuntime() ? api.getJediTimer().catch(() => null) : Promise.resolve(null),
       ]);
-      mustItems = todayRows.filter((i) => i.status === "open" && i.kind !== "note" && !i.is_project && !i.list_uid.startsWith("inbox"));
+      mustItems = filterAndSortMustToday(todayRows);
+      const nextKeep: Record<string, boolean> = {};
+      for (const it of mustItems.slice(0, effectiveLimit)) nextKeep[it.uid] = true;
+      keepSelection = nextKeep;
       inboxItems = inboxRows
         .filter((i) => i.status === "open" && i.kind !== "note")
         .sort((a, b) => (a.created_at ?? "").localeCompare(b.created_at ?? ""));
@@ -325,30 +392,57 @@
         </section>
 
         <section class="jrm-sec">
-          <h4>{isEn() ? `2. Focus Today (${mustItems.length} · rec. up to ${effectiveLimit})` : `2. Главные на сегодня (${mustItems.length} · рек. до ${effectiveLimit})`}</h4>
+          <div class="jrm-sec-head">
+            <h4>{isEn() ? `2. Focus Today (${mustItems.length} · rec. up to ${effectiveLimit})` : `2. Главные на сегодня (${mustItems.length} · рек. до ${effectiveLimit})`}</h4>
+            {#if mustItems.length > effectiveLimit}
+              <button type="button" class="jrm-mini" onclick={() => void applyRitualTrimToWeek()}>
+                {isEn() ? "Move unchecked → Week" : "Остальные → На неделю"}
+              </button>
+            {/if}
+          </div>
+          {#if mustItems.length > effectiveLimit}
+            <div class="jrm-muted">
+              {isEn()
+                ? `Check up to ${effectiveLimit} tasks to keep for today. The "Goal" pill marks 1 meaningful morning task separately.`
+                : `Отметьте галочками до ${effectiveLimit} дел на сегодня. Кнопка «К цели» отдельно помечает 1 важное дело на утро.`}
+            </div>
+          {/if}
           <div class="jrm-list">
             {#each mustItems.slice(0, 12) as it (it.uid)}
               <div class="jrm-row">
-                <button
-                  type="button"
-                  class="jrm-green-dot"
-                  class:on={Boolean(it.is_green || selectedGreenUid === it.uid)}
-                  onclick={async () => {
-                    await api.setItemJediFlags({ uid: it.uid, isGreen: !it.is_green });
-                    selectedGreenUid = !it.is_green ? it.uid : null;
-                    await hydrate();
-                    await store.refreshAfterMutation(it.uid);
-                  }}
-                  title={t("jediGreenHint")}
-                >{it.is_green ? "🟢" : "○"}</button>
+                {#if mustItems.length > effectiveLimit}
+                  <input
+                    type="checkbox"
+                    checked={Boolean(keepSelection[it.uid])}
+                    aria-label={isEn() ? "Keep for today" : "Оставить на сегодня"}
+                    onchange={(e) => {
+                      keepSelection = { ...keepSelection, [it.uid]: (e.currentTarget as HTMLInputElement).checked };
+                    }}
+                  />
+                {/if}
                 <span class="truncate jrm-row-title">{it.title}</span>
                 <button
                   type="button"
                   class="jrm-mini"
+                  class:goal-on={Boolean(it.is_green)}
                   onclick={async () => {
+                    const nextGreen = !it.is_green;
+                    mustItems = mustItems
+                      .map((x) => (x.uid === it.uid ? { ...x, is_green: nextGreen } : x))
+                      .sort((a, b) => Number(Boolean(b.is_green)) - Number(Boolean(a.is_green)));
+                    selectedGreenUid = nextGreen ? it.uid : null;
+                    await api.setItemJediFlags({ uid: it.uid, isGreen: nextGreen });
+                    await store.refreshAfterMutation(it.uid, false, true);
+                  }}
+                  title={t("jediGreenHint")}
+                >{it.is_green ? (isEn() ? "🟢 Goal" : "🟢 К цели") : (isEn() ? "+ Goal" : "+ К цели")}</button>
+                <button
+                  type="button"
+                  class="jrm-mini"
+                  onclick={async () => {
+                    mustItems = mustItems.filter((x) => x.uid !== it.uid);
                     await api.moveItemJediBox(it.uid, "can_week");
-                    await hydrate();
-                    await store.refreshAfterMutation(it.uid);
+                    await store.refreshAfterMutation(it.uid, false, true);
                   }}
                 >→ {isEn() ? "Week" : "На неделю"}</button>
               </div>
@@ -387,7 +481,15 @@
               <div class="jrm-row">
                 <span class="truncate jrm-row-title">{it.title}</span>
                 <button type="button" class="jrm-mini" onclick={async () => { await store.toggleComplete(it.uid); await hydrate(); }}>✓</button>
-                <button type="button" class="jrm-mini" onclick={async () => { await api.moveItemJediBox(it.uid, "can_week"); await hydrate(); await store.refreshAfterMutation(it.uid); }}>→ {isEn() ? "Wk" : "Нед"}</button>
+                <button
+                  type="button"
+                  class="jrm-mini"
+                  onclick={async () => {
+                    mustItems = mustItems.filter((x) => x.uid !== it.uid);
+                    await api.moveItemJediBox(it.uid, "can_week");
+                    await store.refreshAfterMutation(it.uid, false, true);
+                  }}
+                >→ {isEn() ? "Wk" : "Нед"}</button>
                 <button type="button" class="jrm-mini" onclick={async () => { await api.moveItemJediBox(it.uid, "later", Date.now() + 7 * 86_400_000); await hydrate(); await store.refreshAfterMutation(it.uid); }}>+7д</button>
                 <button type="button" class="jrm-mini" onclick={async () => { await api.setItemStatus(it.uid, "cancelled"); await hydrate(); await store.refreshAfterMutation(it.uid); }} title={t("jediForgiveWontDo")}>🕊️</button>
               </div>
@@ -665,16 +767,6 @@
     font-size: 12.5px;
   }
   .jrm-row-title { flex: 1; min-width: 0; color: var(--ink-primary); }
-  .jrm-green-dot {
-    width: 24px;
-    height: 24px;
-    display: grid;
-    place-items: center;
-    border-radius: 6px;
-    color: var(--ink-muted);
-    flex-shrink: 0;
-  }
-  .jrm-green-dot.on { color: #22c55e; }
   .jrm-mini {
     padding: 3px 8px;
     border-radius: 6px;
@@ -686,6 +778,7 @@
     cursor: pointer;
   }
   .jrm-mini:hover { border-color: var(--accent-border); color: var(--ink-primary); }
+  .jrm-mini.goal-on { border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.14); color: #22c55e; font-weight: 600; }
   .jrm-inline-form { display: flex; gap: 6px; flex-wrap: wrap; }
   .jrm-inline-form input {
     flex: 1;

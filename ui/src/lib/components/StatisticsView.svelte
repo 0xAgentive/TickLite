@@ -1071,8 +1071,8 @@
                       null,
                       t("statistics"),
                       isEn()
-                        ? "Suggest a gentle 10% pruning plan for my oldest tasks (cancel_task with reason or Incubator, never delete) and summarize inflow/outflow balance."
-                        : "Предложи бережное прореживание 10% самых старых задач (cancel_task с причиной или Инкубатор, без удалений) и короткий вывод по балансу недели.",
+                        ? "Suggest a gentle 10% pruning plan for my oldest tasks (mark as Won't Do with a reason or move to Incubator, never delete) and summarize inflow/outflow balance."
+                        : "Предложи бережное прореживание 10% самых старых задач (отметить как «Не буду» с причиной или перенести в Инкубатор, без удалений) и короткий вывод по балансу недели.",
                     )}
                 >{t("jediWithAiBtn")}</button>
               {/if}

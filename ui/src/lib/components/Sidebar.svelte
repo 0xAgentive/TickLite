@@ -920,6 +920,29 @@
         <Icon name="sparkles" size={18} />
       </button>
     {/if}
+    <button
+      class="rail-btn"
+      class:active={(store.appPrefs.jedi_mode ?? "off") !== "off"}
+      onclick={() => {
+        const cur = store.appPrefs.jedi_mode ?? "off";
+        if (cur === "off") {
+          void store.applyJediPreset("full");
+        } else {
+          void store.applyJediPreset("off");
+        }
+      }}
+      oncontextmenu={(e) => {
+        e.preventDefault();
+        store.settingsSection = "more";
+        store.settingsDirectOpen = true;
+        store.settingsModalOpen = true;
+      }}
+      aria-label={t("jediEdition")}
+      aria-pressed={(store.appPrefs.jedi_mode ?? "off") !== "off"}
+      title={`${t("jediEdition")}: ${(store.appPrefs.jedi_mode ?? "off") !== "off" ? (isEn() ? "ON (click to turn off · right-click: settings)" : "ВКЛ (клик — выключить · ПКМ — настройки)") : (isEn() ? "OFF (click to enable · right-click: settings)" : "ВЫКЛ (клик — включить · ПКМ — настройки)")}`}
+    >
+      <Icon name="sun" size={18} />
+    </button>
 
     <div class="rail-spacer"></div>
 
@@ -2397,6 +2420,7 @@
   /* Full-button group state fill (BL-117) */
   .nav-item.wg-row {
     border: 1px solid transparent;
+    background: transparent;
     transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
   .nav-item.wg-row.active {
@@ -2406,13 +2430,13 @@
     font-weight: 600;
   }
   .nav-item.wg-row.wg-hidden {
-    background: color-mix(in srgb, var(--ink-secondary) 10%, transparent);
-    border-color: rgba(255, 255, 255, 0.14);
+    background: transparent;
+    border-color: transparent;
     color: var(--ink-secondary);
   }
   .nav-item.wg-row:not(.active):not(.wg-hidden) {
     background: transparent;
-    border-color: rgba(255, 255, 255, 0.05);
+    border-color: transparent;
     color: var(--ink-muted);
   }
   .nav-item.wg-row:hover {

@@ -402,30 +402,9 @@ pub fn select_jedi_skill(scope: &str, user_prompt: &str) -> (&'static str, &'sta
     {
         return ("inbox_digester", PROMPT_SKILL_INBOX_DIGESTER);
     }
-    if scope == "notes"
-        || p_lc.contains("улитк")
-        || p_lc.contains("душн")
-        || p_lc.contains("ach")
-        || p_lc.contains("челпанов")
-        || p_lc.contains("цру")
-        || p_lc.contains("сопротивлен")
-        || p_lc.contains("плюс")
-        || p_lc.contains("риск")
-        || p_lc.contains("решени")
-        || p_lc.contains("логик")
-        || p_lc.contains("причин")
-        || p_lc.contains("не хочется")
-        || p_lc.contains("допущ")
-        || p_lc.contains("resistance")
-        || p_lc.contains("pros")
-        || p_lc.contains("decision")
-        || p_lc.contains("logic")
-        || p_lc.contains("hesitation")
-    {
-        return ("thinking_note", PROMPT_SKILL_THINKING_NOTE);
-    }
     if scope == "statistics"
         || p_lc.contains("проред")
+        || p_lc.contains("прореж")
         || p_lc.contains("-10%")
         || p_lc.contains("зеле")
         || p_lc.contains("зелё")
@@ -444,9 +423,29 @@ pub fn select_jedi_skill(scope: &str, user_prompt: &str) -> (&'static str, &'sta
         || p_lc.contains("приток")
         || p_lc.contains("отток")
         || p_lc.contains("разгруз")
-        || p_lc.contains("прореж")
     {
         return ("kano_pruning", PROMPT_SKILL_KANO_PRUNING);
+    }
+    if scope == "notes"
+        || p_lc.contains("улитк")
+        || p_lc.contains("душн")
+        || p_lc.contains("ach")
+        || p_lc.contains("челпанов")
+        || p_lc.contains("цру")
+        || p_lc.contains("сопротивлен")
+        || p_lc.contains("плюс")
+        || p_lc.contains("риск")
+        || p_lc.contains("решени")
+        || p_lc.contains("логик")
+        || p_lc.contains("не хочется")
+        || p_lc.contains("допущ")
+        || p_lc.contains("resistance")
+        || p_lc.contains("pros")
+        || p_lc.contains("decision")
+        || p_lc.contains("logic")
+        || p_lc.contains("hesitation")
+    {
+        return ("thinking_note", PROMPT_SKILL_THINKING_NOTE);
     }
     if p_lc.contains("инкубатор") || p_lc.contains("incubator") {
         return ("inbox_digester", PROMPT_SKILL_INBOX_DIGESTER);

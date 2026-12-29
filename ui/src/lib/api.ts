@@ -1380,6 +1380,11 @@ export interface AppPrefsDto {
   jedi_hide_achievement_score?: boolean;
   jedi_migration_prompt_dismissed?: boolean;
   jedi_calendar_meetings_only?: boolean;
+  jedi_ritual_morning_ping_enabled?: boolean;
+  jedi_ritual_morning_time?: string;
+  jedi_ritual_weekly_ping_enabled?: boolean;
+  jedi_ritual_weekly_day?: number;
+  jedi_ritual_weekly_time?: string;
 }
 
 export const DEFAULT_POPOUT_TOOLBAR_ACTIONS: string[] = [
@@ -1812,6 +1817,11 @@ export function defaultAppPrefs(): AppPrefsDto {
     jedi_hide_achievement_score: true,
     jedi_migration_prompt_dismissed: false,
     jedi_calendar_meetings_only: false,
+    jedi_ritual_morning_ping_enabled: false,
+    jedi_ritual_morning_time: "09:00",
+    jedi_ritual_weekly_ping_enabled: false,
+    jedi_ritual_weekly_day: 0,
+    jedi_ritual_weekly_time: "18:00",
   };
 }
 
@@ -2120,6 +2130,8 @@ export interface QuickAddOptions {
   existingCreatedUid?: string | null;
 }
 
+let previewFocusCache: FocusSnapshot | null = null;
+
 export const api = {
   async getSidebarCounts(): Promise<SidebarCountsDto> {
     if (!isTauriRuntime()) return previewSidebar;
@@ -2423,45 +2435,64 @@ export const api = {
   },
   async getFocusSnapshot(): Promise<FocusSnapshot> {
     if (!isTauriRuntime()) {
-      return {
-        mode: "pomodoro",
-        phase: "idle",
-        running: false,
-        elapsed_secs: 0,
-        target_secs: 1500,
-        remaining_secs: 1500,
-        completed_in_cycle: 0,
-        linked_item_uid: previewItems[0].uid,
-        linked_item_title: previewItems[0].title,
-        config: {
-          pomo_minutes: 25,
-          short_break_minutes: 5,
-          long_break_minutes: 10,
-          long_break_interval: 10,
-          daily_goal: 4,
-          sounds_on: true,
-          pomo_sound: "chime",
-          break_sound: "bell",
-          mini_style: "orb",
-          auto_break: false,
-          auto_pomo: false,
-          sync_across_devices: false,
-          pink_noise_auto: false,
-          pink_noise_pause_on_break: true,
-          pink_noise_volume: 45,
-          pause_external_media_on_noise: true,
-          resume_external_media_on_break: false,
-        },
-        total_sessions_all_time: 16373,
-        total_minutes_all_time: 410691,
-        today_sessions: 2,
-        today_minutes: 50,
-      };
+      if (!previewFocusCache) {
+        previewFocusCache = {
+          mode: "pomodoro",
+          phase: "idle",
+          running: false,
+          elapsed_secs: 0,
+          target_secs: 1500,
+          remaining_secs: 1500,
+          completed_in_cycle: 0,
+          linked_item_uid: previewItems[0].uid,
+          linked_item_title: previewItems[0].title,
+          config: {
+            pomo_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 10,
+            long_break_interval: 10,
+            daily_goal: 4,
+            sounds_on: true,
+            pomo_sound: "chime",
+            break_sound: "bell",
+            mini_style: "orb",
+            auto_break: false,
+            auto_pomo: false,
+            sync_across_devices: false,
+            pink_noise_auto: false,
+            pink_noise_pause_on_break: true,
+            pink_noise_volume: 45,
+            pause_external_media_on_noise: true,
+            resume_external_media_on_break: false,
+          },
+          total_sessions_all_time: 16373,
+          total_minutes_all_time: 410691,
+          today_sessions: 2,
+          today_minutes: 50,
+        };
+      }
+      return { ...previewFocusCache, config: { ...previewFocusCache.config } };
     }
     return invoke("get_focus_snapshot");
   },
   async focusAction(action: string, itemUid?: string, itemTitle?: string, deltaSecs?: number): Promise<FocusSnapshot> {
-    if (!isTauriRuntime()) return this.getFocusSnapshot();
+    if (!isTauriRuntime()) {
+      const base = await this.getFocusSnapshot();
+      if (action === "start_focus" && deltaSecs && deltaSecs >= 60) {
+        previewFocusCache = {
+          ...base,
+          phase: "focus",
+          running: true,
+          target_secs: deltaSecs,
+          remaining_secs: deltaSecs,
+          elapsed_secs: 0,
+          linked_item_uid: itemUid ?? base.linked_item_uid,
+          linked_item_title: itemTitle ?? base.linked_item_title,
+        };
+        return { ...previewFocusCache, config: { ...previewFocusCache.config } };
+      }
+      return base;
+    }
     return invoke("focus_action", { action, itemUid: itemUid ?? null, itemTitle: itemTitle ?? null, deltaSecs: deltaSecs ?? null });
   },
   async listFocusLog(limit = 100): Promise<FocusLogEntryDto[]> {
@@ -2484,7 +2515,17 @@ export const api = {
     return invoke("delete_focus_record", { id });
   },
   async updateFocusConfig(config: FocusConfig): Promise<FocusSnapshot> {
-    if (!isTauriRuntime()) return { ...(await this.getFocusSnapshot()), config };
+    if (!isTauriRuntime()) {
+      const base = await this.getFocusSnapshot();
+      const targetSecs = Math.max(1, config.pomo_minutes) * 60;
+      previewFocusCache = {
+        ...base,
+        config,
+        target_secs: base.phase === "idle" ? targetSecs : base.target_secs,
+        remaining_secs: base.phase === "idle" ? targetSecs : base.remaining_secs,
+      };
+      return { ...previewFocusCache, config: { ...previewFocusCache.config } };
+    }
     return invoke("update_focus_config", { config });
   },
   async queryCalendarRange(startEpochMs: number, endEpochMs: number, includeCompleted = true): Promise<ItemSummaryDto[]> {
@@ -3804,8 +3845,6 @@ export const api = {
   getPendingPomodoroSummary,
   dismissPendingPomodoroSummary,
   applyJediReview2Windows,
-  toggleJediFocusTunnel,
-  getJediFocusTunnelState,
   getJediGmailMailDays,
   moveTag,
   listNoteFolders,
@@ -4516,16 +4555,6 @@ export async function dismissPendingPomodoroSummary(): Promise<boolean> {
 export async function applyJediReview2Windows(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return await invoke<boolean>("apply_jedi_review_2windows_cmd");
-}
-
-export async function toggleJediFocusTunnel(active: boolean): Promise<boolean> {
-  if (!isTauriRuntime()) return active;
-  return await invoke<boolean>("toggle_jedi_focus_tunnel_cmd", { active });
-}
-
-export async function getJediFocusTunnelState(): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
-  return await invoke<boolean>("get_jedi_focus_tunnel_state_cmd");
 }
 
 export async function getJediGmailMailDays(forceRefresh = false): Promise<GmailMailDaysDto> {

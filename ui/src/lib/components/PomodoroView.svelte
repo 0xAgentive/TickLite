@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { api, isTauriRuntime, type FocusLogEntryDto, type JediTimerSnapshotDto, type PendingPomodoroSummaryDto } from "../api";
+  import { api, isTauriRuntime, type FocusLogEntryDto, type ItemSummaryDto, type JediTimerSnapshotDto, type PendingPomodoroSummaryDto, type SearchResultItem } from "../api";
   import { formatDateByPrefs, formatTimeByPrefs, localDateTimeInput } from "../dateFormat";
   import { popoverScope } from "../popover.svelte";
   import { pinkNoise } from "../pinkNoise.svelte";
@@ -21,6 +21,47 @@
   let menuOpen = $state(false);
   let pickerOpen = $state(false);
   let pickerQuery = $state("");
+  let allOpenPickerTasks = $state<ItemSummaryDto[]>([]);
+  let ftsPickerTasks = $state<SearchResultItem[]>([]);
+  let pickerLoading = $state(false);
+  let pickerFtsTimer: ReturnType<typeof setTimeout> | undefined;
+  let pickerFtsSeq = 0;
+
+  async function loadAllOpenPickerTasks() {
+    pickerLoading = true;
+    try {
+      const rows = await api.querySmartView({ kind: "all_open" }, 500, 0, { includeCompleted: false });
+      allOpenPickerTasks = rows.filter((it) => it.status === "open" && it.kind !== "note");
+    } catch {
+      // ignore — fallback to store.items
+    } finally {
+      pickerLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const q = pickerQuery.trim();
+    const isOpen = pickerOpen;
+    const seq = ++pickerFtsSeq;
+    clearTimeout(pickerFtsTimer);
+    if (!isOpen || q.length < 2) {
+      ftsPickerTasks = [];
+      return;
+    }
+    pickerFtsTimer = setTimeout(async () => {
+      try {
+        if (seq !== pickerFtsSeq || !pickerOpen) return;
+        const res = await api.searchFts(q, false, 40);
+        if (seq !== pickerFtsSeq || !pickerOpen) return;
+        ftsPickerTasks = (res.items ?? []).filter((it) => it.status === "open" && it.kind !== "note");
+      } catch {
+        if (seq === pickerFtsSeq) ftsPickerTasks = [];
+      }
+    }, 180);
+    return () => {
+      clearTimeout(pickerFtsTimer);
+    };
+  });
   let statsOpen = $state(false);
   let addModalOpen = $state(false);
   let noiseSaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -90,9 +131,41 @@
 
   let pickerTasks = $derived.by(() => {
     const q = pickerQuery.trim().toLowerCase();
-    const base = store.items.filter((it) => it.status === "open" && it.kind !== "note");
-    const filtered = q ? base.filter((it) => it.title.toLowerCase().includes(q) || (it.list_name ?? "").toLowerCase().includes(q)) : base;
-    return filtered.slice(0, 40);
+    const byUid = new Map<string, { uid: string; title: string; list_uid: string; list_name?: string | null; due_at?: string | null }>();
+    for (const src of [allOpenPickerTasks, store.items]) {
+      for (const it of src) {
+        if (it.status === "open" && it.kind !== "note" && !byUid.has(it.uid)) {
+          byUid.set(it.uid, {
+            uid: it.uid,
+            title: it.title,
+            list_uid: it.list_uid,
+            list_name: it.list_name,
+            due_at: it.due_at,
+          });
+        }
+      }
+    }
+    for (const hit of ftsPickerTasks) {
+      if (hit.status === "open" && hit.kind !== "note" && !byUid.has(hit.uid)) {
+        byUid.set(hit.uid, {
+          uid: hit.uid,
+          title: hit.title,
+          list_uid: hit.list_uid,
+          list_name: hit.list_name,
+          due_at: hit.due_at,
+        });
+      }
+    }
+    const base = Array.from(byUid.values());
+    const filtered = q
+      ? base.filter((it) => {
+          const titleMatch = it.title.toLowerCase().includes(q);
+          const listMatch = (it.list_name ?? "").toLowerCase().includes(q);
+          const ftsHit = ftsPickerTasks.some((f) => f.uid === it.uid);
+          return titleMatch || listMatch || ftsHit;
+        })
+      : base;
+    return filtered.slice(0, 50);
   });
 
   function listColorFor(uid: string): string {
@@ -205,10 +278,9 @@
   async function hydrateJediPomoState() {
     if (!isTauriRuntime()) return;
     try {
-      const [pSum, tSnap, tun] = await Promise.all([
+      const [pSum, tSnap] = await Promise.all([
         api.getPendingPomodoroSummary(),
         api.getJediTimer(),
-        api.getJediFocusTunnelState(),
       ]);
       if (pSum && (pSum.kind === "pomo_focus" || pSum.kind === "brake_15m" || pSum.kind === "silence_2m" || pSum.kind === "silence_4m")) {
         pendingSummary = pSum;
@@ -216,7 +288,6 @@
       if (tSnap && tSnap.running && (tSnap.kind === "brake_15m" || tSnap.kind === "silence_2m" || tSnap.kind === "silence_4m")) {
         auxTimer = tSnap;
       }
-      store.jediFocusTunnelActive = Boolean(tun);
     } catch {
       // ignore
     }
@@ -258,6 +329,7 @@
 
   onDestroy(() => {
     jediPomoDisposed = true;
+    clearTimeout(pickerFtsTimer);
     if (relaxAutoHandle) clearInterval(relaxAutoHandle);
     unlistenJediTick?.();
     unlistenJediDone?.();
@@ -277,15 +349,6 @@
   async function setPomoDurationMins(mins: number) {
     if (!store.focus) return;
     store.focus = await api.updateFocusConfig({ ...store.focus.config, pomo_minutes: mins });
-  }
-
-  async function toggleFocusTunnel() {
-    const next = !store.jediFocusTunnelActive;
-    try {
-      store.jediFocusTunnelActive = await api.toggleJediFocusTunnel(next);
-    } catch (err) {
-      store.showToast(String(err));
-    }
   }
 
   async function dismissPendingSum() {
@@ -713,7 +776,7 @@
         use:popoverScope={{ id: "pomo-picker", open: pickerOpen, close: () => (pickerOpen = false) }}
         onclick={(e) => e.stopPropagation()}
       >
-        <button class="focus-target-btn" onclick={() => { pickerQuery = ""; pickerOpen = !pickerOpen; }}>
+        <button class="focus-target-btn" onclick={() => { pickerQuery = ""; ftsPickerTasks = []; pickerOpen = !pickerOpen; if (pickerOpen) void loadAllOpenPickerTasks(); }}>
           <span>{f.linked_item_title ? f.linked_item_title : t("pomodoro")}</span>
           <Icon name="chevron-right" size={14} />
         </button>
@@ -768,7 +831,9 @@
                   {#if f.linked_item_uid === it.uid}<Icon name="check" size={15} color="var(--accent-text)" />{/if}
                 </button>
               {/each}
-              {#if pickerTasks.length === 0}
+              {#if pickerLoading && pickerTasks.length === 0}
+                <div class="tp-empty">{isEn() ? "Searching..." : "Поиск..."}</div>
+              {:else if pickerTasks.length === 0}
                 <div class="tp-empty">{t("noResults")}</div>
               {/if}
             </div>
@@ -908,19 +973,6 @@
                 : `До «${nextMeetingHint.title}» ${nextMeetingHint.minsAway}м — ${nextMeetingHint.recMins}м Помо?`}
             </button>
           {/if}
-        </div>
-      {/if}
-
-      {#if jediEnabled && platform.caps.is_desktop && f.mode === "pomodoro"}
-        <div style="display:flex;justify-content:center;margin-top:6px;">
-          <button
-            type="button"
-            class="jdc-btn"
-            class:active={store.jediFocusTunnelActive}
-            onclick={() => void toggleFocusTunnel()}
-          >
-            🍅 {t("jediFocusTunnel")}{store.jediFocusTunnelActive ? (isEn() ? " (On)" : " (вкл.)") : ""}
-          </button>
         </div>
       {/if}
 
@@ -1126,7 +1178,6 @@
               modeTab = nextM;
               void act("set_mode", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
             } else {
-              if (store.jediFocusTunnelActive) void toggleFocusTunnel();
               void act("stop_discard");
             }
           }}
@@ -1144,7 +1195,6 @@
               modeTab = nextM;
               void act("set_mode_save", undefined, nextM === "stopwatch" ? "stopwatch" : "pomodoro");
             } else {
-              if (store.jediFocusTunnelActive) void toggleFocusTunnel();
               void act("stop_save");
             }
           }}

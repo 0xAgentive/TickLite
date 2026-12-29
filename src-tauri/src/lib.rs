@@ -1929,7 +1929,8 @@ fn focus_action(
         match action.as_str() {
             "start_focus" => {
                 let prev_title = focus.linked_item_title.clone();
-                let (saved_opt, tr) = focus.start_focus_with_segment(item_uid, item_title, 60);
+                let dur_override = delta_secs.filter(|&s| s >= 60).map(|s| s as u32);
+                let (saved_opt, tr) = focus.start_focus_with_duration(item_uid, item_title, 60, dur_override);
                 if let Some(evt) = saved_opt {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
                     let _ = db.record_focus_session_with_id(evt.session_id.as_deref(), evt.item_uid.as_deref(), evt.duration_secs, mode_s);
@@ -1977,7 +1978,7 @@ fn focus_action(
                 should_emit_runtime_sync = true;
             }
             "switch_task" => {
-                // BL-185: Do NOT touch FOCUS_TUNNEL_SNAPSHOT or create pending_summary on task switch!
+                // BL-185: Do NOT create pending_summary on task switch.
                 let prev_title = focus.linked_item_title.clone();
                 if let Some(evt) = focus.switch_task_with_segment(item_uid, item_title, 60) {
                     let mode_s = if evt.mode == ticklite_core::FocusMode::Stopwatch { "stopwatch" } else { "pomo" };
@@ -4099,7 +4100,7 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
     if report.applied_ops > 0 {
         let next_remote_rt = sync_db.get_remote_focus_runtime_sync().ok().flatten();
         let remote_rt_changed = next_remote_rt.is_some() && next_remote_rt != prev_remote_rt;
-        let mut should_restore_tunnel = false;
+        let mut _should_restore_tunnel = false;
         // Reload synced focus_config and apply remote focus_runtime into the live FocusStateMachine (strict lock order: focus -> db).
         let updated_snap = if let (Ok(mut focus), Ok(mut db)) = (state.focus.lock(), state.db.lock()) {
             if let Ok(cfg) = db.load_focus_config() {
@@ -4116,7 +4117,7 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
                 if let Some(ref rt_payload) = next_remote_rt {
                     if rt_payload.origin_device_id != dev_id {
                         let now_ms = Utc::now().timestamp_millis();
-                        should_restore_tunnel = focus.apply_remote_runtime_sync(rt_payload, now_ms);
+                        _should_restore_tunnel = focus.apply_remote_runtime_sync(rt_payload, now_ms);
                         let _ = db.save_focus_runtime_state(&focus.export_runtime_state(Utc::now().timestamp()));
                     }
                 }
@@ -4126,14 +4127,6 @@ async fn trigger_sync_now(app: AppHandle, state: State<'_, SharedState>) -> Resu
         } else {
             None
         };
-        // BL-186: Remote active Focus -> Idle Stop restores Focus Tunnel WITHOUT spawning pending_summary.
-        #[cfg(desktop)]
-        if should_restore_tunnel {
-            let _ = desktop::toggle_jedi_focus_tunnel(&app, false);
-            let _ = app.emit("jedi:focus_tunnel_changed", false);
-        }
-        #[cfg(not(desktop))]
-        let _ = should_restore_tunnel;
         if let Some(snap) = updated_snap {
             runtime_engine::mark_focus_totals_dirty();
             let _ = app.emit("pomo:tick", &snap);
@@ -5579,31 +5572,6 @@ fn apply_jedi_review_2windows_cmd(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn toggle_jedi_focus_tunnel_cmd(app: AppHandle, active: bool) -> Result<bool, String> {
-    #[cfg(desktop)]
-    {
-        desktop::toggle_jedi_focus_tunnel(&app, active)
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (app, active);
-        Ok(false)
-    }
-}
-
-#[tauri::command]
-fn get_jedi_focus_tunnel_state_cmd() -> bool {
-    #[cfg(desktop)]
-    {
-        desktop::is_focus_tunnel_active()
-    }
-    #[cfg(not(desktop))]
-    {
-        false
-    }
-}
-
-#[tauri::command]
 async fn get_jedi_gmail_mail_days_cmd(
     state: State<'_, SharedState>,
     force_refresh: Option<bool>,
@@ -6048,8 +6016,6 @@ pub fn run() {
             get_pending_pomodoro_summary_cmd,
             dismiss_pending_pomodoro_summary_cmd,
             apply_jedi_review_2windows_cmd,
-            toggle_jedi_focus_tunnel_cmd,
-            get_jedi_focus_tunnel_state_cmd,
             get_jedi_gmail_mail_days_cmd
         ])
         .build(tauri::generate_context!())

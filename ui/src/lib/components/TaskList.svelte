@@ -2028,7 +2028,7 @@
         return (Number.isFinite(na) ? na : 0) - (Number.isFinite(nb) ? nb : 0);
       }
     };
-    mustToday.sort((a, b) => {
+    const bucketSort = (a: ItemSummaryDto, b: ItemSummaryDto) => {
       const gDiff = Number(Boolean(b.is_green)) - Number(Boolean(a.is_green));
       if (gDiff !== 0) return gDiff;
       const pDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
@@ -2036,7 +2036,10 @@
       const soDiff = cmpSortOrder(a.sort_order, b.sort_order);
       if (soDiff !== 0) return soDiff;
       return prioRank(b.priority) - prioRank(a.priority) || (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0);
-    });
+    };
+    mustToday.sort(bucketSort);
+    canWeek.sort(bucketSort);
+    tails.sort(bucketSort);
     const top3 = mustToday.slice(0, jediMustLimit);
     return { mustToday, canWeek, tails, top3 };
   });
@@ -2163,9 +2166,26 @@
 
   async function jediToggleGreen(item: ItemSummaryDto, e?: MouseEvent) {
     e?.stopPropagation();
+    const nextGreen = !item.is_green;
+    // Optimistically update subtaskTreeMap so subtask items float immediately in Monkey View
+    let touchedSub = false;
+    const nextMap: Record<string, ItemSummaryDto[]> = {};
+    for (const [k, arr] of Object.entries(subtaskTreeMap)) {
+      let changed = false;
+      const updatedArr = arr.map((s) => {
+        if (s.uid === item.uid) {
+          changed = true;
+          touchedSub = true;
+          return { ...s, is_green: nextGreen };
+        }
+        return s;
+      });
+      nextMap[k] = changed ? updatedArr : arr;
+    }
+    if (touchedSub) subtaskTreeMap = nextMap;
     try {
-      await api.setItemJediFlags({ uid: item.uid, isGreen: !item.is_green });
-      await store.refreshAfterMutation(item.uid);
+      await api.setItemJediFlags({ uid: item.uid, isGreen: nextGreen });
+      await store.refreshAfterMutation(item.uid, false, true);
     } catch (err) {
       console.warn("[jedi] toggleGreen failed:", err);
       store.showToast(String(err));
@@ -2894,7 +2914,7 @@
     </div>
   {/if}
 
-  {#if jediEnabled && store.currentView.kind !== "today" && (store.jediTodayAnchor?.tasks?.length ?? 0) > 0}
+  {#if jediEnabled && store.currentView.kind === "inbox" && (store.jediTodayAnchor?.tasks?.length ?? 0) > 0}
     <div class="jedi-already-top3">
       <span class="jedi-quiet-hint">{t("jediAlreadyTop3Label")}</span>
       {#each store.jediTodayAnchor?.tasks ?? [] as t3 (t3.id)}
@@ -3385,6 +3405,34 @@
         <div class="empty-state">{t("emptyTasks")}</div>
       {:else}
         <div class={useFlowLayout ? "flow-list" : "virtual-spacer"} style={useFlowLayout ? undefined : `height: ${flatRows.totalHeight}px;`}>
+          {#if !useFlowLayout && store.viewPrefs.group_by !== "none" && scrollTop > 4}
+            {@const stickyGrp = (() => {
+              let last: (typeof flatRows.rows)[number] | null = null;
+              for (const r of flatRows.rows) {
+                if (r.kind === "group" && r.offsetTop <= scrollTop) last = r;
+                if (r.offsetTop > scrollTop) break;
+              }
+              return last && last.kind === "group" ? last : null;
+            })()}
+            {#if stickyGrp}
+              <div
+                class="group-row virtual-sticky-group"
+                role="button"
+                tabindex="0"
+                onclick={() => toggleGroup(stickyGrp.key)}
+                onkeydown={(e) => e.key === "Enter" && toggleGroup(stickyGrp.key)}
+              >
+                <span class="grp-left">
+                  <span class="grp-arrow">
+                    <Icon name={collapsedGroups[stickyGrp.key.replace(/^grp:/, "")] ? "chevron-right" : "chevron-down"} size={14} strokeWidth={2.2} />
+                  </span>
+                  {#if stickyGrp.color}<span class="grp-dot" style="background:{stickyGrp.color}"></span>{/if}
+                  <span>{stickyGrp.title}</span>
+                  <span class="grp-cnt tabular">{stickyGrp.count}</span>
+                </span>
+              </div>
+            {/if}
+          {/if}
           {#each useFlowLayout ? flatRows.rows : visibleRows as row (row.key)}
             {#if row.kind === "group"}
               {@const gState = groupCheckState(row.itemUids)}
@@ -4387,16 +4435,25 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 8px 10px;
+    padding: 0 10px 8px;
     border-radius: 10px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
+    overflow: visible;
   }
   .jedi-bucket.tails {
     background: color-mix(in srgb, var(--warn) 6%, var(--bg-elevated));
     border-color: color-mix(in srgb, var(--warn) 22%, var(--border-subtle));
   }
   .jedi-bucket-head {
+    position: sticky;
+    top: -6px;
+    z-index: 6;
+    margin: 0 -10px;
+    padding: 8px 10px;
+    border-radius: 10px 10px 0 0;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -4405,9 +4462,12 @@
     font-size: 12.5px;
     color: var(--ink-primary);
   }
+  .jedi-bucket.tails .jedi-bucket-head {
+    background: color-mix(in srgb, var(--warn) 8%, var(--bg-elevated));
+  }
   .jedi-bucket-head.btn-head {
     justify-content: flex-start;
-    width: 100%;
+    width: calc(100% + 20px);
     text-align: left;
     flex-wrap: nowrap;
   }
@@ -4457,14 +4517,29 @@
     background: rgba(245, 158, 11, 0.14);
     color: var(--warn);
   }
+  .virtual-sticky-group {
+    position: sticky !important;
+    top: 0;
+    z-index: 8;
+    height: 32px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-subtle);
+  }
   .jedi-triage-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     padding: 4px 10px;
     border-radius: 7px;
     font-size: 11.5px;
     white-space: nowrap;
     flex-shrink: 0;
-    background: var(--bg-void);
+    background: transparent;
     border: 1px solid var(--border-default);
+    color: var(--ink-secondary);
+  }
+  .jedi-triage-btn:hover {
+    background: var(--bg-interactive);
     color: var(--ink-primary);
   }
   .jedi-triage-btn.pri {
@@ -4553,7 +4628,11 @@
     width: 100%;
   }
   .task-pane.wrap-rows .group-row {
-    position: relative;
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-subtle);
     height: auto;
     min-height: 30px;
     padding: 5px 12px;
@@ -6106,12 +6185,14 @@
     margin: 0;
   }
   :global(html.is-mobile-ui) .flow-list .group-row {
-    position: relative;
-    top: auto;
+    position: sticky;
+    top: 0;
     left: auto;
     right: auto;
+    z-index: 6;
     height: auto;
     padding: 10px 4px 2px;
+    background: var(--bg-canvas);
   }
   :global(html.is-mobile-ui) .task-row {
     transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.14s ease;
