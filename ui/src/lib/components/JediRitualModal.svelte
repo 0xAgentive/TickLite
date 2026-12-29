@@ -407,40 +407,42 @@
       <div class="jrm-seg">
         <button type="button" class:active={activeTab === "morning"} onclick={() => (activeTab = "morning")}>
           <Icon name="sun" size={13} />
-          <span>{isEn() ? "Morning · 2m" : "Утро · 2м"}</span>
+          <span>{isEn() ? "Morning" : "Утро"}</span>
         </button>
         <button type="button" class:active={activeTab === "evening"} onclick={() => (activeTab = "evening")}>
           <Icon name="moon" size={13} />
-          <span>{isEn() ? "Evening · 3m" : "Вечер · 3м"}</span>
+          <span>{isEn() ? "Evening" : "Вечер"}</span>
         </button>
         <button type="button" class:active={activeTab === "weekly"} onclick={() => (activeTab = "weekly")}>
           <Icon name="calendar" size={13} />
-          <span>{isEn() ? "Weekly · 15m" : "Обзор · 15м"}</span>
+          <span>{isEn() ? "Week (15m)" : "Неделя (15м)"}</span>
         </button>
       </div>
       <div class="jrm-head-acts">
         <button
           type="button"
-          class="jrm-x"
+          class="jrm-rem-btn"
           title={isEn() ? "Daily Rhythm notification settings" : "Настроить уведомления о «Ритме дня»"}
-          aria-label={isEn() ? "Notification settings" : "Настройки уведомлений"}
+          aria-label={isEn() ? "Reminders" : "Напоминания"}
           onclick={() => {
             closeModal();
             store.settingsSection = "more";
+            store.settingsDirectOpen = true;
             store.settingsModalOpen = true;
             let attempts = 0;
             const tryScroll = () => {
               const el = document.querySelector('[data-setting-id="jedi_rituals"]');
               if (el) {
                 el.scrollIntoView({ behavior: "smooth", block: "center" });
-              } else if (++attempts < 10) {
+              } else if (++attempts < 12) {
                 setTimeout(tryScroll, 100);
               }
             };
             setTimeout(tryScroll, 80);
           }}
         >
-          <Icon name="settings" size={14} />
+          <Icon name="settings" size={13} />
+          <span class="jrm-rem-lbl">{isEn() ? "Reminders" : "Напоминания"}</span>
         </button>
         <button type="button" class="jrm-x" onclick={closeModal} aria-label={t("close")}>
           <Icon name="close" size={16} />
@@ -965,6 +967,27 @@
     color: var(--accent-text);
     font-weight: 600;
   }
+  .jrm-rem-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .jrm-rem-btn:hover {
+    background: var(--bg-interactive);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
   .jrm-x {
     width: 28px;
     height: 28px;
@@ -1193,6 +1216,10 @@
       font-size: 11px;
       gap: 3px;
       flex: 0 0 auto;
+    }
+    .jrm-rem-btn {
+      padding: 0 7px;
+      font-size: 11px;
     }
     .jrm-row {
       flex-wrap: wrap;

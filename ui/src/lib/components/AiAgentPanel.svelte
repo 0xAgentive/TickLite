@@ -1963,6 +1963,7 @@
   <aside
     class="ai-drawer"
     class:overlay={overlayMode}
+    class:replace-detail={replaceDetailMode && !overlayMode}
     aria-label={t("aiAgent")}
     style={platform.caps.is_mobile && sheetOffset > 0 ? `transform: translateY(${sheetOffset}px);` : undefined}
   >
@@ -3107,7 +3108,7 @@
     border-color: rgba(255, 77, 109, 0.45);
   }
   .ai-drawer {
-    width: min(440px, calc(100vw - 16px));
+    width: min(420px, calc(100vw - 16px));
     max-width: 100vw;
     box-sizing: border-box;
     flex-shrink: 0;
@@ -3117,8 +3118,13 @@
     box-shadow: none;
     display: flex;
     flex-direction: column;
-    flex-shrink: 0;
     z-index: 35;
+  }
+  .ai-drawer.replace-detail {
+    width: auto;
+    flex: 1 1 0%;
+    min-width: 380px;
+    max-width: none;
   }
   .ai-drawer.overlay {
     position: fixed;

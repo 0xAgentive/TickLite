@@ -105,7 +105,8 @@ pub fn resolve_bucket(
     if item.kind == "note" || list.kind == "note" || item.status != "open" {
         return TaskBucket::Excluded;
     }
-    if list.uid == "inbox" || list.uid.starts_with("inbox") {
+    let is_inbox = list.uid == "inbox" || list.uid.starts_with("inbox");
+    if is_inbox && item.jedi_box.is_none() && item.due_date.is_none() {
         return TaskBucket::InboxRaw;
     }
     if list.smart_list_visibility == "hide" {
@@ -2548,11 +2549,12 @@ mod tests {
         let today = resolve_today_date(None);
         let due_today = civil_to_utc_rfc3339(today, NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
         let due_old = civil_to_utc_rfc3339(today - Duration::days(3), NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
-        // 1 inbox item (excluded), 1 tail (excluded), 1 must_today (counted)
+        // 1 undated inbox item (excluded), 1 dated inbox item (counted), 1 tail (excluded), 1 must_today (counted)
         for (uid, luid, due) in [
-            ("sb_inb", "inbox", &due_today),
-            ("sb_tail", lst.uid.as_str(), &due_old),
-            ("sb_must", lst.uid.as_str(), &due_today),
+            ("sb_inb_raw", "inbox", None),
+            ("sb_inb_dated", "inbox", Some(due_today.clone())),
+            ("sb_tail", lst.uid.as_str(), Some(due_old)),
+            ("sb_must", lst.uid.as_str(), Some(due_today)),
         ] {
             db.upsert_item(UpsertItemInput {
                 uid: Some(uid.into()),
@@ -2567,7 +2569,7 @@ mod tests {
                 pinned: None,
                 tags: vec![],
                 start_at: None,
-                due_at: Some(due.clone()),
+                due_at: due,
                 all_day: Some(true),
                 timezone: None,
                 repeat_rrule: None,
@@ -2577,7 +2579,140 @@ mod tests {
         }
         let sb = db.get_sidebar_counts(None).unwrap();
         let jm = compute_jedi_metrics(&db, None).unwrap();
+        assert_eq!(sb.today, 2);
+        assert_eq!(sb.today, jm.must_today_count);
+    }
+
+    #[test]
+    fn resolve_bucket_dated_inbox_items_surface_like_classic() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let inbox_list = JediBucketListInput {
+            uid: "inbox",
+            kind: "task",
+            smart_list_visibility: "all",
+            is_work_scope: false,
+        };
+        assert_eq!(
+            resolve_bucket(
+                &JediBucketItemInput {
+                    kind: "task",
+                    status: "open",
+                    jedi_box: None,
+                    is_project: false,
+                    defer_until_date: None,
+                    due_date: None,
+                },
+                &inbox_list,
+                false,
+                today,
+                false,
+            ),
+            TaskBucket::InboxRaw
+        );
+        assert_eq!(
+            resolve_bucket(
+                &JediBucketItemInput {
+                    kind: "task",
+                    status: "open",
+                    jedi_box: None,
+                    is_project: false,
+                    defer_until_date: None,
+                    due_date: Some(today),
+                },
+                &inbox_list,
+                false,
+                today,
+                false,
+            ),
+            TaskBucket::MustToday
+        );
+        assert_eq!(
+            resolve_bucket(
+                &JediBucketItemInput {
+                    kind: "task",
+                    status: "open",
+                    jedi_box: None,
+                    is_project: false,
+                    defer_until_date: None,
+                    due_date: Some(today + Duration::days(3)),
+                },
+                &inbox_list,
+                false,
+                today,
+                false,
+            ),
+            TaskBucket::CanWeek
+        );
+        assert_eq!(
+            resolve_bucket(
+                &JediBucketItemInput {
+                    kind: "task",
+                    status: "open",
+                    jedi_box: None,
+                    is_project: false,
+                    defer_until_date: None,
+                    due_date: Some(today - Duration::days(1)),
+                },
+                &inbox_list,
+                false,
+                today,
+                false,
+            ),
+            TaskBucket::Tails
+        );
+    }
+
+    #[test]
+    fn jedi_today_query_and_sidebar_include_dated_inbox_tasks() {
+        let mut db = Database::open_in_memory("jedi-dated-inbox").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let mut prefs = db.get_app_prefs().unwrap();
+        prefs.jedi_mode = "full".into();
+        db.save_app_prefs(&prefs).unwrap();
+
+        let today = resolve_today_date(None);
+        let due_today = civil_to_utc_rfc3339(today, NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
+        let due_plus2 = civil_to_utc_rfc3339(today + Duration::days(2), NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
+
+        for (uid, due) in [
+            ("inb_raw", None),
+            ("inb_today", Some(due_today)),
+            ("inb_week", Some(due_plus2)),
+        ] {
+            db.upsert_item(UpsertItemInput {
+                uid: Some(uid.into()),
+                kind: Some("task".into()),
+                title: uid.into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: due,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        }
+
+        let today_items = db
+            .query_smart_view(&crate::models::SmartView::Today, 100, 0, None)
+            .unwrap();
+        let uids: Vec<&str> = today_items.iter().map(|x| x.uid.as_str()).collect();
+        assert!(!uids.contains(&"inb_raw"), "undated Inbox item must stay out of Today");
+        assert!(uids.contains(&"inb_today"), "Inbox item due today must appear in Today");
+        assert!(uids.contains(&"inb_week"), "Inbox item due +2d must appear in Today week bucket");
+
+        let sb = db.get_sidebar_counts(None).unwrap();
+        let jm = compute_jedi_metrics(&db, None).unwrap();
         assert_eq!(sb.today, 1);
         assert_eq!(sb.today, jm.must_today_count);
+        assert_eq!(jm.inbox_days.count, 1);
     }
 }

@@ -13,6 +13,7 @@
   import ResizeHandle from "./lib/components/ResizeHandle.svelte";
   import ReminderPopup from "./lib/components/ReminderPopup.svelte";
   import WindowControls from "./lib/components/WindowControls.svelte";
+  import JediHelpPopover from "./lib/components/JediHelpPopover.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import { platform } from "./lib/platform.svelte";
   import { pinkNoise } from "./lib/pinkNoise.svelte";
@@ -112,7 +113,7 @@
   );
   let isMobileUi = $derived(platform.caps.is_mobile || (windowWidth <= 768 && coarsePointer));
   let navIconsOnly = $derived(store.appPrefs.mobile_bottom_nav_labels === false);
-  let isAiOverlay = $derived(windowWidth < 1380 || isMobileUi);
+  let isAiOverlay = $derived(windowWidth < 1024 || isMobileUi);
   let pomoRunning = $derived(Boolean(store.focus?.running));
   let pomoRemainMin = $derived(store.focus ? Math.max(1, Math.ceil((store.focus.remaining_secs ?? 0) / 60)) : 0);
   let pomoFrac = $derived(
@@ -139,19 +140,30 @@
     return "wide";
   });
   let isCompactLayout = $derived(layoutTier === "drawer");
-  let aiReplaceDetail = $derived(
-    store.aiPanelOpen && !isAiOverlay && !isCompactLayout && store.activeTab === "tasks",
-  );
   let navCollapsed = $derived(
     navCollapsedManual !== null ? navCollapsedManual : layoutTier !== "wide",
   );
   let sidebarOccupiedW = $derived(navCollapsed ? RAIL_W : effectiveSidebarWidth);
+  let aiBesideDetail = $derived(
+    store.aiPanelOpen &&
+      !isCompactLayout &&
+      !isMobileUi &&
+      store.activeTab === "tasks" &&
+      !store.detailDismissed &&
+      Boolean(store.selectedDetail) &&
+      windowWidth >= Math.max(1480, sidebarOccupiedW + LIST_MIN + 380 + 420 + 20),
+  );
+  let aiReplaceDetail = $derived(
+    store.aiPanelOpen && !isAiOverlay && !aiBesideDetail && !isCompactLayout && store.activeTab === "tasks",
+  );
   let hasInlineDetail = $derived(
     !isCompactLayout && !aiReplaceDetail && !store.detailDismissed && Boolean(store.selectedDetail),
   );
+  let hasRightPane = $derived(hasInlineDetail || aiReplaceDetail);
   let effectiveListWidth = $derived.by(() => {
-    if (!hasInlineDetail) return listWidth;
-    const maxAllowed = Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - DETAIL_MIN - 8);
+    if (!hasRightPane) return listWidth;
+    const reservedRight = aiBesideDetail ? 380 + 420 : aiReplaceDetail ? 400 : DETAIL_MIN;
+    const maxAllowed = Math.min(720, Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - reservedRight - 12));
     return Math.max(LIST_MIN, Math.min(listWidth, maxAllowed));
   });
 
@@ -194,10 +206,11 @@
   }
 
   function updateListWidth(dx: number) {
-    const maxByWindow = hasInlineDetail
-      ? Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - DETAIL_MIN - 8)
-      : 760;
-    listWidth = Math.max(LIST_MIN, Math.min(Math.min(760, maxByWindow), Math.round(effectiveListWidth + dx)));
+    const reservedRight = aiBesideDetail ? 380 + 420 : aiReplaceDetail ? 400 : DETAIL_MIN;
+    const maxByWindow = hasRightPane
+      ? Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - reservedRight - 12)
+      : 720;
+    listWidth = Math.max(LIST_MIN, Math.min(Math.min(720, maxByWindow), Math.round(effectiveListWidth + dx)));
     if (typeof localStorage !== "undefined") localStorage.setItem("ticklite_list_w", String(listWidth));
   }
 
@@ -890,8 +903,8 @@
     <div class="tasks-stage" class:hidden={store.activeTab !== "tasks"}>
       {#if !(detailExpanded && hasInlineDetail)}
         <TaskList
-          width={isCompactLayout || !hasInlineDetail ? undefined : effectiveListWidth}
-          fluid={isCompactLayout || !hasInlineDetail}
+          width={isCompactLayout || !hasRightPane ? undefined : effectiveListWidth}
+          fluid={isCompactLayout || !hasRightPane}
           compactDrawerMode={isCompactLayout}
           {navCollapsed}
           onExpandNav={toggleNavCollapsed}
@@ -906,9 +919,18 @@
           {/if}
           <DetailPane
             isExpanded={detailExpanded}
+            compactBesideAi={aiBesideDetail}
             onToggleExpand={() => (detailExpanded = !detailExpanded)}
           />
         {/if}
+      {:else if aiReplaceDetail && lazyComps.AiAgentPanel}
+        {@const AiInlineComp = lazyComps.AiAgentPanel}
+        <ResizeHandle onDelta={updateListWidth} onReset={resetListWidth} label={store.appPrefs.language === "en" ? "Task list width" : "Ширина списка задач"} />
+        <AiInlineComp
+          overlayMode={false}
+          replaceDetailMode={true}
+          onSwitchToDetail={() => (store.aiPanelOpen = false)}
+        />
       {/if}
     </div>
     {#if visitedTabs.calendar}
@@ -935,11 +957,11 @@
         {#if StatsComp}<StatsComp active={store.activeTab === "statistics"} />{/if}
       </div>
     {/if}
-    {#if store.aiPanelOpen && lazyComps.AiAgentPanel}
+    {#if store.aiPanelOpen && !aiReplaceDetail && lazyComps.AiAgentPanel}
       {@const AiComp = lazyComps.AiAgentPanel}
       <AiComp
         overlayMode={isAiOverlay}
-        replaceDetailMode={aiReplaceDetail}
+        replaceDetailMode={false}
         onSwitchToDetail={() => (store.aiPanelOpen = false)}
       />
     {/if}
@@ -1071,6 +1093,7 @@
   {/if}
   <ReminderPopup />
   <WindowControls />
+  <JediHelpPopover />
   {#if store.appLocked}
     <div
       class="app-lock-backdrop"

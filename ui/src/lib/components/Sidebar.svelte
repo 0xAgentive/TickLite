@@ -15,6 +15,7 @@
   import { isEn, t } from "../i18n.svelte";
   import { triggerHaptic } from "../haptics";
   import { platform } from "../platform.svelte";
+  import { jediHelpAction } from "../jediHelp.svelte";
   import { clampFixedMenu, popoverMgr, popoverScope } from "../popover.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
@@ -54,16 +55,17 @@
   let hideSidebarCounts = $derived(jediEnabled && Boolean(store.appPrefs.jedi_hide_sidebar_counts));
 
   async function toggleJediFromSidebar() {
-    if (store.jediSwitching) return;
     const enable = (store.appPrefs.jedi_mode ?? "off") === "off";
     triggerHaptic("tap");
     try {
-      await store.applyJediPreset(enable ? "full" : "off");
-      store.showToast(
-        enable
-          ? (isEn() ? "Jedi Mode enabled" : "Режим джедая включён")
-          : (isEn() ? "Jedi Mode disabled" : "Режим джедая выключен"),
-      );
+      const applied = await store.applyJediPreset(enable ? "full" : "off");
+      if (applied) {
+        store.showToast(
+          enable
+            ? (isEn() ? "Jedi Mode enabled" : "Режим джедая включён")
+            : (isEn() ? "Jedi Mode disabled" : "Режим джедая выключен"),
+        );
+      }
     } catch (err) {
       console.warn("[jedi] toggle failed:", err);
       store.showToast(
@@ -945,7 +947,6 @@
     <button
       class="rail-btn"
       class:active={jediEnabled}
-      disabled={store.jediSwitching}
       onclick={() => void toggleJediFromSidebar()}
       oncontextmenu={(e) => {
         e.preventDefault();
@@ -954,8 +955,8 @@
         store.settingsModalOpen = true;
       }}
       aria-label={t("jediEdition")}
-      aria-pressed={(store.appPrefs.jedi_mode ?? "off") !== "off"}
-      title={`${t("jediEdition")}: ${(store.appPrefs.jedi_mode ?? "off") !== "off" ? (isEn() ? "ON (click to turn off · right-click: settings)" : "ВКЛ (клик — выключить · ПКМ — настройки)") : (isEn() ? "OFF (click to enable · right-click: settings)" : "ВЫКЛ (клик — включить · ПКМ — настройки)")}`}
+      aria-pressed={jediEnabled}
+      title={`${t("jediEdition")}: ${jediEnabled ? (isEn() ? "ON (click to turn off · right-click: settings)" : "ВКЛ (клик — выключить · ПКМ — настройки)") : (isEn() ? "OFF (click to enable · right-click: settings)" : "ВЫКЛ (клик — включить · ПКМ — настройки)")}`}
     >
       <Icon name="jedi" size={18} />
     </button>
@@ -1140,7 +1141,6 @@
           class="mdq-card mdq-jedi"
           class:active={jediEnabled}
           class:span-full={store.appPrefs.enabled_modules.statistics === false}
-          disabled={store.jediSwitching}
           onclick={() => void toggleJediFromSidebar()}
         >
           <Icon name="jedi" size={16} color={jediEnabled ? "var(--accent-text)" : "var(--ink-secondary)"} />
@@ -1149,6 +1149,21 @@
             <span class="mdq-knob"></span>
           </span>
         </button>
+        {#if jediEnabled}
+          <button
+            type="button"
+            class="mdq-card mdq-rhythm span-full"
+            onclick={() => {
+              store.mobileDrawerOpen = false;
+              store.openJediRitual(null);
+            }}
+          >
+            <Icon name="sun" size={16} color="var(--accent-text)" />
+            <span class="mdq-label truncate">{isEn() ? "Daily Rhythm" : "Ритм дня"}</span>
+            <span class="mdq-rhythm-sub">{isEn() ? "Morning · Evening · Week" : "Утро · Вечер · Неделя"}</span>
+            <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
+          </button>
+        {/if}
       </div>
       {#if pinnedTags.length > 0}
         <div class="pinned-tags-block">
@@ -1236,6 +1251,7 @@
                 class:active={isViewActive({ kind: "projects" })}
                 onclick={() => openTasksView({ kind: "projects" })}
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "projects" }, token: "projects", label: t("jediProjects") })}
+                use:jediHelpAction={{ key: "project", contextMenu: false }}
               >
                 <span class="nav-label"><Icon name="folder" size={15} /> <span>{t("jediProjects")}</span></span>
                 {#if !hideSidebarCounts}<span class="count tabular">{store.jediMetrics?.active_projects_count ?? 0}</span>{/if}
@@ -1247,7 +1263,7 @@
                 class:active={isViewActive({ kind: "later" })}
                 onclick={() => openTasksView({ kind: "later" })}
                 oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "later" }, token: "later", label: t("jediLaterView") })}
-                title={t("jediLaterViewHint")}
+                use:jediHelpAction={{ key: "later", contextMenu: false }}
               >
                 <span class="nav-label"><Icon name="archive" size={15} /> <span>{t("jediLaterView")}</span></span>
                 {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.later ?? 0}</span>{/if}
@@ -2680,6 +2696,19 @@
   }
   .mdq-card.span-full {
     grid-column: 1 / -1;
+  }
+  .mdq-rhythm {
+    min-height: 44px;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+  }
+  .mdq-rhythm-sub {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .mdq-card:disabled {
     opacity: 0.65;

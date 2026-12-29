@@ -675,11 +675,11 @@
                 />
               </div>
               <div class="st-row module-pomo-row">
-                <span class="st-row-lbl"><Icon name="pomodoro" size={15} /> {isEn() ? "Focus & Pomodoro" : "Фокус и Помодоро"}</span>
-                <div class="st-ctrl module-pomo-ctrl">
+                <div class="module-pomo-main">
+                  <span class="st-row-lbl"><Icon name="pomodoro" size={15} /> {isEn() ? "Focus & Pomodoro" : "Фокус и Помодоро"}</span>
                   <button
                     type="button"
-                    class="btn sm"
+                    class="btn sm module-pomo-btn"
                     onclick={() => {
                       store.settingsModalOpen = false;
                       store.focusSettingsOpen = true;
@@ -687,13 +687,13 @@
                   >
                     {isEn() ? "Focus settings..." : "Настройки фокусировки..."}
                   </button>
-                  <input
-                    type="checkbox"
-                    class="p5-switch"
-                    checked={store.appPrefs.enabled_modules.pomodoro}
-                    onchange={(e) => updateModules({ pomodoro: (e.currentTarget as HTMLInputElement).checked })}
-                  />
                 </div>
+                <input
+                  type="checkbox"
+                  class="p5-switch"
+                  checked={store.appPrefs.enabled_modules.pomodoro}
+                  onchange={(e) => updateModules({ pomodoro: (e.currentTarget as HTMLInputElement).checked })}
+                />
               </div>
               <div class="st-row">
                 <span class="st-row-lbl"><Icon name="habits" size={15} /> {t("habits")}</span>
@@ -1360,12 +1360,47 @@
   .settings-shell :global(.qa-pill) {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    align-self: flex-start;
+    gap: 5px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
-    border-radius: 7px;
-    padding: 4px 8px;
-    font-size: var(--fs-sm);
+    border-radius: 999px;
+    padding: 3px 9px;
+    min-height: 26px;
+    height: auto;
+    font-size: var(--fs-xs);
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .settings-shell :global(.qa-pill button) {
+    display: inline-grid;
+    place-items: center;
+    padding: 1px;
+    color: var(--ink-muted);
+  }
+  .settings-shell :global(.qa-pill button:hover) {
+    color: var(--danger);
+  }
+  .settings-shell :global(.module-pomo-main) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .settings-shell :global(.st-row.st-row-col) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .settings-shell :global(.rem-presets-chips) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: flex-start;
+    gap: 6px;
+    flex: 0 0 auto;
   }
   .settings-shell :global(.sec-order-list) {
     display: flex;
@@ -1746,16 +1781,24 @@
     width: 100%;
     min-width: 0;
   }
-  :global(html.is-mobile-ui) .module-pomo-row {
-    align-items: center;
+  :global(html.is-mobile-ui) .settings-shell :global(.st-row.module-pomo-row:has(> input[type="checkbox"].p5-switch)) {
+    flex-wrap: nowrap !important;
+    align-items: flex-start !important;
+    gap: 10px;
   }
-  :global(html.is-mobile-ui) .module-pomo-ctrl {
-    width: 100%;
-    justify-content: space-between;
+  :global(html.is-mobile-ui) .settings-shell :global(.module-pomo-main) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
   :global(html.is-mobile-ui) .settings-shell :global(.st-row > div) {
     min-width: 0;
-    flex: 1 1 180px;
+    flex: 1 1 auto;
+  }
+  :global(html.is-mobile-ui) .settings-shell :global(.st-row:has(> select.st-select) > div),
+  :global(html.is-mobile-ui) .settings-shell :global(.st-row.st-row-col > div) {
+    flex: 0 0 auto;
+    width: 100%;
   }
   :global(html.is-mobile-ui) .settings-shell :global(.st-row-lbl) {
     min-width: 0;

@@ -872,46 +872,79 @@ export class AppStore {
     this.jediRitualOpen = true;
   }
 
-  async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {
+  private jediCommittedPrefs: AppPrefsDto | null = null;
+  private jediCommittedView: SmartView | null = null;
+
+  async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom"): Promise<boolean> {
     const seq = ++this.jediPresetSeq;
+    if (!this.jediSwitching) {
+      this.jediCommittedPrefs = this.appPrefs;
+      this.jediCommittedView = this.currentView;
+    }
     this.jediSwitching = true;
-    try {
-      const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
-      const patch: Partial<AppPrefsDto> =
-        mode === "off"
-          ? { jedi_mode: "off" }
-          : mode === "calm_start"
+    const rollbackPrefs = this.jediCommittedPrefs ?? this.appPrefs;
+    const rollbackView = this.jediCommittedView ?? this.currentView;
+    const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
+    const patch: Partial<AppPrefsDto> =
+      mode === "off"
+        ? { jedi_mode: "off" }
+        : mode === "calm_start"
+          ? {
+              jedi_mode: "calm_start",
+              jedi_hide_parents_in_monkey_view: true,
+              jedi_hide_sidebar_counts: true,
+              jedi_hide_achievement_score: true,
+              jedi_quiet_alarms: true,
+            }
+          : mode === "full"
             ? {
-                jedi_mode: "calm_start",
+                jedi_mode: "full",
                 jedi_hide_parents_in_monkey_view: true,
                 jedi_hide_sidebar_counts: true,
                 jedi_hide_achievement_score: true,
                 jedi_quiet_alarms: true,
+                jedi_calendar_meetings_only: true,
               }
-            : mode === "full"
-              ? {
-                  jedi_mode: "full",
-                  jedi_hide_parents_in_monkey_view: true,
-                  jedi_hide_sidebar_counts: true,
-                  jedi_hide_achievement_score: true,
-                  jedi_quiet_alarms: true,
-                  jedi_calendar_meetings_only: true,
-                }
-              : { jedi_mode: "custom" };
-      const next: AppPrefsDto = {
-        ...this.appPrefs,
-        ...patch,
-        theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
-      };
-      this.markLocalMutation();
+            : { jedi_mode: "custom" };
+    const next: AppPrefsDto = {
+      ...this.appPrefs,
+      ...patch,
+      theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
+    };
+    const targetView: SmartView =
+      mode === "off" && (this.currentView.kind === "projects" || this.currentView.kind === "later")
+        ? { kind: "today" }
+        : this.currentView;
+
+    // Optimistic UI commit: toggle icon, sidebar, and active mode instantaneously.
+    this.appPrefs = next;
+    this.applyTheme(next.theme);
+    this.currentView = targetView;
+    this.markLocalMutation();
+
+    try {
       await api.saveAppPrefs(next);
-      if (seq !== this.jediPresetSeq) return;
+      if (seq === this.jediPresetSeq) {
+        this.jediCommittedPrefs = next;
+        this.jediCommittedView = targetView;
+      }
+    } catch (err) {
+      if (seq === this.jediPresetSeq) {
+        this.appPrefs = rollbackPrefs;
+        this.applyTheme(rollbackPrefs.theme);
+        this.currentView = rollbackView;
+        this.jediCommittedPrefs = null;
+        this.jediCommittedView = null;
+        this.jediSwitching = false;
+        throw err;
+      }
+      return false;
+    }
+
+    try {
+      if (seq !== this.jediPresetSeq) return false;
       this.viewCache.clear();
       this.invalidateCache();
-      const targetView: SmartView =
-        mode === "off" && (this.currentView.kind === "projects" || this.currentView.kind === "later")
-          ? { kind: "today" }
-          : this.currentView;
       const key = smartViewKey(targetView);
       const mapSortBy = (s: ViewPrefsDto["sort_by"]): string => {
         if (s === "date") return "due";
@@ -935,7 +968,7 @@ export class AppStore {
         })(),
         mode !== "off" ? this.refreshJediState() : Promise.resolve(),
       ]);
-      if (seq !== this.jediPresetSeq) return;
+      if (seq !== this.jediPresetSeq) return false;
       if (sidebarRes.status === "rejected") {
         console.warn("[jedi] applyJediPreset sidebar refresh failed:", sidebarRes.reason);
       }
@@ -946,16 +979,12 @@ export class AppStore {
         console.warn("[jedi] applyJediPreset state refresh failed:", jediRes.reason);
       }
 
-      // Commit all reactive state atomically in one synchronous tick so Today never flashes stale items.
-      this.appPrefs = next;
-      this.applyTheme(next.theme);
       if (sidebarRes.status === "fulfilled") {
         this.sidebar = sidebarRes.value;
       }
       if (viewRes.status === "fulfilled") {
         this.loadSeq += 1;
         const { prefs, batch } = viewRes.value;
-        this.currentView = targetView;
         this.prevLoadedKey = key;
         this.viewPrefs = prefs;
         this.items = batch;
@@ -980,9 +1009,12 @@ export class AppStore {
       if (wasOff && mode !== "off" && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
         this.jediOnboardingOpen = true;
       }
+      return true;
     } finally {
       if (seq === this.jediPresetSeq) {
         this.jediSwitching = false;
+        this.jediCommittedPrefs = null;
+        this.jediCommittedView = null;
       }
     }
   }

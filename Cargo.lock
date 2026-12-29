@@ -4173,7 +4173,7 @@ dependencies = [
 
 [[package]]
 name = "ticklite"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -4201,7 +4201,7 @@ dependencies = [
 
 [[package]]
 name = "ticklite-cli"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "ticklite-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4233,7 +4233,7 @@ dependencies = [
 
 [[package]]
 name = "ticklite-sync-proto"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "ticklite-sync-server"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "axum",

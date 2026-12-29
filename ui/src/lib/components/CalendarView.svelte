@@ -868,7 +868,15 @@
         <button
           type="button"
           class="cal-ai-btn"
-          onclick={() => store.openAiPanel("calendar", null, isEn() ? "Calendar & Schedule" : "Календарь и расписание")}
+          class:active={store.aiPanelOpen}
+          aria-pressed={store.aiPanelOpen}
+          onclick={() => {
+            if (store.aiPanelOpen) {
+              store.aiPanelOpen = false;
+              return;
+            }
+            store.openAiPanel("calendar", null, isEn() ? "Calendar & Schedule" : "Календарь и расписание");
+          }}
           title={isEn() ? "Calendar AI assistant" : "AI-ассистент по календарю"}
         >
           <Icon name="sparkles" size={13} color="var(--accent-text)" />

@@ -344,6 +344,15 @@
       <div class="title-row">
         <button
           type="button"
+          class="mobile-back-btn"
+          onclick={() => (store.activeTab = "tasks")}
+          aria-label={t("back")}
+          title={t("back")}
+        >
+          <Icon name="arrow-left" size={19} />
+        </button>
+        <button
+          type="button"
           class="mobile-menu-btn"
           onclick={() => (store.mobileDrawerOpen = !store.mobileDrawerOpen)}
           aria-label={t("openMenu")}
@@ -394,7 +403,15 @@
           <button
             type="button"
             class="act-btn"
-            onclick={() => store.openAiPanel("statistics", null, isEn() ? "Productivity analytics" : "Аналитика продуктивности")}
+            class:active={store.aiPanelOpen}
+            aria-pressed={store.aiPanelOpen}
+            onclick={() => {
+              if (store.aiPanelOpen) {
+                store.aiPanelOpen = false;
+                return;
+              }
+              store.openAiPanel("statistics", null, isEn() ? "Productivity analytics" : "Аналитика продуктивности");
+            }}
             title={isEn() ? "AI productivity analysis" : "AI-анализ продуктивности"}
           >
             <Icon name="sparkles" size={13} color="var(--accent-text)" /> <span>AI</span>
@@ -956,14 +973,22 @@
                 <h3>{t("jediNetDeltaTitle")}</h3>
                 <span class="kpi-hint tabular">{nd.net_delta > 0 ? `+${nd.net_delta}` : nd.net_delta}</span>
               </div>
-              <svg viewBox="0 0 220 56" class="jedi-mini-svg">
-                <text x="0" y="16" class="axis-txt">{isEn() ? "In" : "Приток"}</text>
-                <rect x="56" y="6" width={Math.max(4, Math.round((nd.created_7d / ndMax) * 124))} height="12" rx="4" fill="var(--warn)" />
-                <text x="188" y="16" class="axis-txt tabular">{nd.created_7d}</text>
-                <text x="0" y="42" class="axis-txt">{isEn() ? "Out" : "Отток"}</text>
-                <rect x="56" y="32" width={Math.max(4, Math.round(((nd.completed_7d + nd.cancelled_7d) / ndMax) * 124))} height="12" rx="4" fill="var(--ok)" />
-                <text x="188" y="42" class="axis-txt tabular">{nd.completed_7d + nd.cancelled_7d}</text>
-              </svg>
+              <div class="jedi-age-bars" role="img" aria-label={t("jediNetDeltaTitle")}>
+                <div class="jedi-age-row wide-lbl">
+                  <span class="jedi-age-lbl">{isEn() ? "In" : "Приток"}</span>
+                  <div class="jedi-age-track">
+                    <div class="jedi-age-fill" style="width:{nd.created_7d > 0 ? Math.max(4, Math.round((nd.created_7d / ndMax) * 100)) : 0}%;background:var(--warn);"></div>
+                  </div>
+                  <span class="jedi-age-val tabular">{nd.created_7d}</span>
+                </div>
+                <div class="jedi-age-row wide-lbl">
+                  <span class="jedi-age-lbl">{isEn() ? "Out" : "Отток"}</span>
+                  <div class="jedi-age-track">
+                    <div class="jedi-age-fill" style="width:{nd.completed_7d + nd.cancelled_7d > 0 ? Math.max(4, Math.round(((nd.completed_7d + nd.cancelled_7d) / ndMax) * 100)) : 0}%;background:var(--ok);"></div>
+                  </div>
+                  <span class="jedi-age-val tabular">{nd.completed_7d + nd.cancelled_7d}</span>
+                </div>
+              </div>
             </div>
 
             <div class="panel-card">
@@ -972,18 +997,23 @@
                 <button type="button" class="act-btn" onclick={() => (pruneModalOpen = true)}>{t("jediPrune10Btn")}</button>
               </div>
               <div class="jedi-td-row tabular">{t("jediTaskDays")}: <strong>{jm.task_days}</strong></div>
-              <svg viewBox="0 0 220 52" class="jedi-mini-svg">
+              <div class="jedi-age-bars" role="img" aria-label={t("jediBacklogAgeTitle")}>
                 {#each [
-                  { lbl: "0–3д", val: ap.d0_3, x: 8, col: "var(--ok)" },
-                  { lbl: "4–7д", val: ap.d4_7, x: 60, col: "var(--accent)" },
-                  { lbl: "8–30д", val: ap.d8_30, x: 112, col: "var(--warn)" },
-                  { lbl: "30+д", val: ap.d30_plus, x: 164, col: "var(--danger)" },
+                  { lbl: isEn() ? "0–3d" : "0–3д", val: ap.d0_3, col: "var(--ok)" },
+                  { lbl: isEn() ? "4–7d" : "4–7д", val: ap.d4_7, col: "var(--accent)" },
+                  { lbl: isEn() ? "8–30d" : "8–30д", val: ap.d8_30, col: "var(--warn)" },
+                  { lbl: isEn() ? "30+d" : "30+д", val: ap.d30_plus, col: "var(--danger)" },
                 ] as bar (bar.lbl)}
-                  {@const bh = bar.val > 0 ? Math.max(4, Math.round((bar.val / apMax) * 28)) : 2}
-                  <rect x={bar.x} y={32 - bh} width="38" height={bh} rx="3" fill={bar.col} />
-                  <text x={bar.x + 19} y="46" text-anchor="middle" class="axis-txt tabular">{bar.lbl} ({bar.val})</text>
+                  {@const pct = bar.val > 0 ? Math.max(4, Math.round((bar.val / apMax) * 100)) : 0}
+                  <div class="jedi-age-row">
+                    <span class="jedi-age-lbl tabular">{bar.lbl}</span>
+                    <div class="jedi-age-track">
+                      <div class="jedi-age-fill" style="width:{pct}%;background:{bar.col};"></div>
+                    </div>
+                    <span class="jedi-age-val tabular">{bar.val}</span>
+                  </div>
                 {/each}
-              </svg>
+              </div>
             </div>
 
             <div class="panel-card">
@@ -991,15 +1021,22 @@
                 <h3>{t("jediInboxDaysTitle")}</h3>
                 <span class="kpi-hint tabular">{t("jediTaguchiLabel")}: {jm.inbox_days.taguchi}</span>
               </div>
-              <svg viewBox="0 0 220 52" class="jedi-mini-svg">
-                <text x="0" y="18" class="axis-txt">{isEn() ? "Items" : "Записей"}</text>
-                <text x="80" y="18" class="axis-txt tabular">{jm.inbox_days.count}</text>
-                <text x="0" y="38" class="axis-txt">{isEn() ? "Linear" : "Линейные"}</text>
-                <text x="80" y="38" class="axis-txt tabular">{jm.inbox_days.linear}</text>
+              <div class="jedi-kv-rows">
+                <div class="jedi-kv-row">
+                  <span>{isEn() ? "Items" : "Записей"}</span>
+                  <strong class="tabular">{jm.inbox_days.count}</strong>
+                </div>
+                <div class="jedi-kv-row">
+                  <span>{isEn() ? "Linear" : "Линейные"}</span>
+                  <strong class="tabular">{jm.inbox_days.linear}</strong>
+                </div>
                 {#if jm.inbox_days.last_inbox_zero_day}
-                  <text x="128" y="28" class="axis-txt tabular">0: {jm.inbox_days.last_inbox_zero_day.slice(5)}</text>
+                  <div class="jedi-kv-row">
+                    <span>{isEn() ? "Last Inbox Zero" : "Последний разбор в 0"}</span>
+                    <strong class="tabular">{jm.inbox_days.last_inbox_zero_day.slice(5)}</strong>
+                  </div>
                 {/if}
-              </svg>
+              </div>
             </div>
 
             {#if gmailMailDays?.connected}
@@ -1019,12 +1056,16 @@
                     </button>
                   </div>
                 </div>
-                <svg viewBox="0 0 220 52" class="jedi-mini-svg">
-                  <text x="0" y="18" class="axis-txt">{isEn() ? "Inbox" : "Писем"}</text>
-                  <text x="80" y="18" class="axis-txt tabular">{gmailMailDays.count}{gmailMailDays.truncated ? "+" : ""}</text>
-                  <text x="0" y="38" class="axis-txt">{isEn() ? "Linear" : "Линейные"}</text>
-                  <text x="80" y="38" class="axis-txt tabular">{gmailMailDays.linear_days}</text>
-                </svg>
+                <div class="jedi-kv-rows">
+                  <div class="jedi-kv-row">
+                    <span>{isEn() ? "Inbox" : "Писем"}</span>
+                    <strong class="tabular">{gmailMailDays.count}{gmailMailDays.truncated ? "+" : ""}</strong>
+                  </div>
+                  <div class="jedi-kv-row">
+                    <span>{isEn() ? "Linear" : "Линейные"}</span>
+                    <strong class="tabular">{gmailMailDays.linear_days}</strong>
+                  </div>
+                </div>
                 {#if gmailMailDays.error || gmailError}
                   <div style="font-size:10.5px;color:var(--warn);margin-top:2px;">{gmailMailDays.error || gmailError}</div>
                 {/if}
@@ -1659,7 +1700,62 @@
     gap: 10px;
   }
   .jedi-mini-svg { width: 100%; height: 56px; display: block; }
-  .jedi-td-row { font-size: 12px; color: var(--ink-secondary); margin-bottom: 4px; }
+  .jedi-td-row { font-size: 12px; color: var(--ink-secondary); margin-bottom: 6px; }
+  .jedi-age-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .jedi-age-row {
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .jedi-age-row.wide-lbl {
+    grid-template-columns: 56px minmax(0, 1fr) auto;
+  }
+  .jedi-age-lbl {
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .jedi-age-track {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--bg-void);
+    overflow: hidden;
+  }
+  .jedi-age-fill {
+    height: 100%;
+    border-radius: 999px;
+    min-width: 0;
+  }
+  .jedi-age-val {
+    min-width: 28px;
+    text-align: right;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .jedi-kv-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .jedi-kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .jedi-kv-row strong {
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
   .jedi-noise-row {
     display: flex;
     align-items: center;
@@ -1741,15 +1837,30 @@
   @media (max-width: 900px) {
     .jedi-stats-grid { grid-template-columns: 1fr; }
   }
-  .mobile-menu-btn {
+  .mobile-menu-btn,
+  .mobile-back-btn {
     display: none;
   }
-  :global(html.is-mobile-ui) .mobile-menu-btn {
+  :global(html.is-mobile-ui) .mobile-menu-btn,
+  :global(html.is-mobile-ui) .mobile-back-btn {
     display: inline-flex;
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 38px;
+    min-height: 38px;
     align-items: center;
     justify-content: center;
+    border-radius: 8px;
+    color: var(--ink-primary);
+  }
+  @media (max-width: 720px) {
+    .mobile-back-btn {
+      display: inline-flex;
+      min-width: 36px;
+      min-height: 36px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      color: var(--ink-primary);
+    }
   }
   :global(html.is-mobile-ui) .stats-top {
     padding: 8px 12px;

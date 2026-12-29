@@ -2299,7 +2299,7 @@ impl Database {
             "SELECT COUNT(*) FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
              WHERE i.status = 'open'
                AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
-               AND i.list_uid NOT LIKE 'inbox%'
+               AND (i.list_uid NOT LIKE 'inbox%' OR i.jedi_box IS NOT NULL OR i.due_epoch_ms IS NOT NULL)
                AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
                {vac_later_clause}
                AND (i.jedi_box = 'later' OR (i.defer_until IS NOT NULL AND i.defer_until > ?1))"
@@ -2565,7 +2565,7 @@ impl Database {
                     };
                     let today_end_ms = tomorrow_start_ms - 1;
                     let open_jedi_cond = format!(
-                        "(i.status = 'open' AND i.list_uid NOT LIKE 'inbox%' {vac_clause}
+                        "(i.status = 'open' AND (i.list_uid NOT LIKE 'inbox%' OR i.jedi_box IS NOT NULL OR i.due_epoch_ms IS NOT NULL) {vac_clause}
                             AND (i.defer_until IS NULL OR i.defer_until <= ?8)
                             AND (
                                 i.jedi_box IN ('must_today', 'can_week')
@@ -2712,7 +2712,7 @@ impl Database {
                     "{base_select} LEFT JOIN lists l ON l.uid = i.list_uid
                      WHERE i.status = 'open'
                        AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
-                       AND i.list_uid NOT LIKE 'inbox%'
+                       AND (i.list_uid NOT LIKE 'inbox%' OR i.jedi_box IS NOT NULL OR i.due_epoch_ms IS NOT NULL)
                        AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
                        {vac_clause}
                        AND (
@@ -2744,7 +2744,7 @@ impl Database {
                     "{base_select} LEFT JOIN lists l ON l.uid = i.list_uid
                      WHERE i.status = 'open'
                        AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
-                       AND i.list_uid NOT LIKE 'inbox%'
+                       AND (i.list_uid NOT LIKE 'inbox%' OR i.jedi_box IS NOT NULL OR i.due_epoch_ms IS NOT NULL)
                        AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
                        {vac_clause}
                        AND (i.jedi_box = 'later' OR (i.defer_until IS NOT NULL AND i.defer_until > ?1))

@@ -12,6 +12,7 @@
   import { isEn, localeCode, t } from "../i18n.svelte";
   import { platform } from "../platform.svelte";
   import { store } from "../store.svelte";
+  import { jediHelp, jediHelpAction } from "../jediHelp.svelte";
   import { triggerHaptic } from "../haptics";
   import { QUICK_ACTION_MAP, runQuickAction } from "../quickActions";
   import ViewSortMenu from "./ViewSortMenu.svelte";
@@ -1384,6 +1385,10 @@
   }
 
   function openAiForCurrentView() {
+    if (store.aiPanelOpen) {
+      store.aiPanelOpen = false;
+      return;
+    }
     const v = store.currentView;
     const title = store.viewTitle();
     const en = isEn();
@@ -1818,6 +1823,52 @@
   let jediRadishBracketMode = $state(false);
   let jediTriageOpen = $state(false);
   let jediTriageIdx = $state(0);
+  let jediDragUid = $state<string | null>(null);
+  let jediDragSourceBucket = $state<"must_today" | "can_week" | "tails" | null>(null);
+  let jediDropTargetBucket = $state<"must_today" | "can_week" | null>(null);
+
+  function startJediDrag(e: DragEvent, uid: string, source: "must_today" | "can_week" | "tails") {
+    if (platform.caps.is_mobile) return;
+    jediDragUid = uid;
+    jediDragSourceBucket = source;
+    try {
+      e.dataTransfer?.setData("text/plain", uid);
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+    } catch (err) {
+      console.debug("[jedi-dnd] dataTransfer set failed:", err);
+    }
+  }
+
+  function endJediDrag() {
+    jediDragUid = null;
+    jediDragSourceBucket = null;
+    jediDropTargetBucket = null;
+  }
+
+  function allowJediDrop(e: DragEvent, target: "must_today" | "can_week") {
+    if (!jediDragUid || jediDragSourceBucket === target) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    jediDropTargetBucket = target;
+  }
+
+  async function handleJediDrop(e: DragEvent, target: "must_today" | "can_week") {
+    e.preventDefault();
+    const uid = jediDragUid || e.dataTransfer?.getData("text/plain") || "";
+    const source = jediDragSourceBucket;
+    endJediDrag();
+    if (!uid || source === target) return;
+    if (target === "must_today") jediMustExpanded = true;
+    else jediCanWeekExpanded = true;
+    const ok = await jediMoveBox(uid, target);
+    if (ok) {
+      store.showToast(
+        target === "must_today"
+          ? (isEn() ? "Moved to Focus Today" : "Перенесено в «Главные на сегодня»")
+          : (isEn() ? "Moved to This Week" : "Перенесено в «На этой неделе»"),
+      );
+    }
+  }
 
   let jediAiReady = $derived(
     isAiConfigured(store.appPrefs, platform.caps.is_desktop, store.syncConfigured),
@@ -2055,8 +2106,8 @@
       return {
         id: "evening",
         text: en
-          ? "Wrap up the day in 3 minutes: dump thoughts and review what you finished."
-          : "Закройте день за 3 минуты: выгрузите мысли из головы и отметьте сделанное.",
+          ? "Wrap up the day calmly: unload your mind and review what you finished."
+          : "Закройте день спокойно: выгрузите мысли из головы и отметьте сделанное.",
         ctaLabel: en ? "Evening close" : "Вечернее закрытие",
         onCta: () => store.openJediRitual("evening"),
       };
@@ -2115,7 +2166,8 @@
     }
     for (const it of pool) {
       if (it.kind === "note" || it.status !== "open") continue;
-      if (it.list_uid === "inbox" || it.list_uid.startsWith("inbox")) continue;
+      const isInbox = it.list_uid === "inbox" || it.list_uid.startsWith("inbox");
+      if (isInbox && !it.jedi_box && !it.due_at) continue;
       const lm = jediListsByUid.get(it.list_uid);
       if (lm?.hidden) continue;
       if (jediVacationMode && lm?.isWork) continue;
@@ -2284,14 +2336,39 @@
     return false;
   }
 
-  async function jediMoveBox(uid: string, box: "must_today" | "can_week" | "later", e?: MouseEvent) {
+  async function jediMoveBox(uid: string, box: "must_today" | "can_week" | "later", e?: MouseEvent): Promise<boolean> {
     e?.stopPropagation();
+    const prevItems = store.items;
+    const prevSubMap = subtaskTreeMap;
+    // Optimistic bucket update for instant visual response (especially during drag-and-drop)
+    store.items = store.items.map((it) =>
+      it.uid === uid ? { ...it, jedi_box: box } : it,
+    );
+    let touchedSub = false;
+    const nextMap: Record<string, ItemSummaryDto[]> = {};
+    for (const [k, arr] of Object.entries(subtaskTreeMap)) {
+      let changed = false;
+      const updatedArr = arr.map((s) => {
+        if (s.uid === uid) {
+          changed = true;
+          touchedSub = true;
+          return { ...s, jedi_box: box };
+        }
+        return s;
+      });
+      nextMap[k] = changed ? updatedArr : arr;
+    }
+    if (touchedSub) subtaskTreeMap = nextMap;
     try {
       await api.moveItemJediBox(uid, box);
       await store.refreshAfterMutation(uid);
+      return true;
     } catch (err) {
+      store.items = prevItems;
+      if (touchedSub) subtaskTreeMap = prevSubMap;
       console.warn("[jedi] moveItemJediBox failed:", err);
       store.showToast(String(err));
+      return false;
     }
   }
 
@@ -2505,7 +2582,7 @@
           class="hdr-icon-btn jedi-rhythm-pill"
           onclick={() => store.openJediRitual(null)}
           aria-label={t("jediRhythmBtn")}
-          title={t("jediRhythmHint")}
+          use:jediHelpAction={"rhythm"}
         ><span class="rhythm-ico">🧭</span><span class="rhythm-lbl">{t("jediRhythmBtn").replace(/^🧭\s*/, "")}</span></button>
       {/if}
       {#if jediEnabled && store.currentView.kind === "inbox"}
@@ -2525,8 +2602,10 @@
       {#if store.appPrefs.enabled_modules.ai_agent}
         <button
           class="hdr-icon-btn ai-hdr-btn"
+          class:active={store.aiPanelOpen}
+          aria-pressed={store.aiPanelOpen}
           onclick={openAiForCurrentView}
-          title={isEn() ? "✨ AI review of current list (Proposal-First)" : "✨ ИИ-разбор текущего списка (Proposal-First)"}
+          title={isEn() ? "✨ AI review of current list (click again to close)" : "✨ ИИ-разбор текущего списка (повторный клик — закрыть)"}
         >
           <Icon name="sparkles" size={15} />
         </button>
@@ -3119,23 +3198,43 @@
           </div>
         {/if}
 
-        <section class="jedi-bucket">
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <section
+          class="jedi-bucket"
+          class:jedi-drop-active={jediDropTargetBucket === "must_today"}
+          data-jedi-bucket="must_today"
+          ondragover={(e) => allowJediDrop(e, "must_today")}
+          ondragleave={(e) => {
+            if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null) && jediDropTargetBucket === "must_today") {
+              jediDropTargetBucket = null;
+            }
+          }}
+          ondrop={(e) => void handleJediDrop(e, "must_today")}
+        >
           <div class="jedi-bucket-head">
-            <button
-              type="button"
-              class="jedi-tails-toggle"
-              title={t("jediMustTodayHint")}
-              onclick={() => (jediMustExpanded = !jediMustExpanded)}
-            >
-              <Icon name={jediMustExpanded ? "chevron-down" : "chevron-right"} size={13} />
-              <strong>{t("jediMustToday")}</strong>
-              <span
-                class="jedi-bucket-cnt tabular"
-                class:over={jediBuckets.mustToday.length > jediMustLimit}
+            <div class="jedi-bucket-head-left">
+              <button
+                type="button"
+                class="jedi-tails-toggle"
+                use:jediHelpAction={"must_today"}
+                onclick={() => (jediMustExpanded = !jediMustExpanded)}
               >
-                {jediBuckets.mustToday.length} {isEn() ? (jediBuckets.mustToday.length === 1 ? "task" : "tasks") : pluralTasksRu(jediBuckets.mustToday.length)} · {isEn() ? `rec. up to ${jediMustLimit}` : `рек. до ${jediMustLimit}`} ({t("jediMedianShort")} ~{jediMedian}{t("jediPerDay")})
-              </span>
-            </button>
+                <Icon name={jediMustExpanded ? "chevron-down" : "chevron-right"} size={13} />
+                <strong>{t("jediMustToday")}</strong>
+                <span
+                  class="jedi-bucket-cnt tabular"
+                  class:over={jediBuckets.mustToday.length > jediMustLimit}
+                >
+                  {jediBuckets.mustToday.length} {isEn() ? (jediBuckets.mustToday.length === 1 ? "task" : "tasks") : pluralTasksRu(jediBuckets.mustToday.length)} · {isEn() ? `rec. up to ${jediMustLimit}` : `рек. до ${jediMustLimit}`} ({t("jediMedianShort")} ~{jediMedian}{t("jediPerDay")})
+                </span>
+              </button>
+              <button
+                type="button"
+                class="jedi-head-q"
+                aria-label={isEn() ? "Help: Focus Today" : "Справка: Главные на сегодня"}
+                onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("must_today", e.currentTarget); }}
+              >?</button>
+            </div>
             {#if jediBuckets.mustToday.length > jediMustLimit}
               <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;">
                 <button type="button" class="jedi-triage-btn pri" onclick={openPick3Overlay}>
@@ -3169,6 +3268,10 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:jedi-dragging={jediDragUid === item.uid}
+                draggable={!platform.caps.is_mobile}
+                ondragstart={(e) => startJediDrag(e, item.uid, "must_today")}
+                ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
                 onclick={() => openJediRow(item.uid)}
@@ -3218,7 +3321,7 @@
                     type="button"
                     class="jedi-green-btn"
                     class:is-green={Boolean(item.is_green)}
-                    title={t("jediGreenHint")}
+                    use:jediHelpAction={"green_goal"}
                     onclick={(e) => void jediToggleGreen(item, e)}
                   >{item.is_green ? "🟢" : "○"}</button>
                 </div>
@@ -3229,18 +3332,44 @@
           {/if}
         </section>
 
-        <section class="jedi-bucket">
-          <button type="button" class="jedi-bucket-head btn-head" title={t("jediCanWeekHint")} onclick={() => (jediCanWeekExpanded = !jediCanWeekExpanded)}>
-            <Icon name={jediCanWeekExpanded ? "chevron-down" : "chevron-right"} size={13} />
-            <strong>{t("jediCanWeek")}</strong>
-            <span class="jedi-bucket-cnt tabular">{jediBuckets.canWeek.length}</span>
-          </button>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <section
+          class="jedi-bucket"
+          class:jedi-drop-active={jediDropTargetBucket === "can_week"}
+          data-jedi-bucket="can_week"
+          ondragover={(e) => allowJediDrop(e, "can_week")}
+          ondragleave={(e) => {
+            if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null) && jediDropTargetBucket === "can_week") {
+              jediDropTargetBucket = null;
+            }
+          }}
+          ondrop={(e) => void handleJediDrop(e, "can_week")}
+        >
+          <div class="jedi-bucket-head">
+            <div class="jedi-bucket-head-left">
+              <button type="button" class="jedi-tails-toggle" use:jediHelpAction={"can_week"} onclick={() => (jediCanWeekExpanded = !jediCanWeekExpanded)}>
+                <Icon name={jediCanWeekExpanded ? "chevron-down" : "chevron-right"} size={13} />
+                <strong>{t("jediCanWeek")}</strong>
+                <span class="jedi-bucket-cnt tabular">{jediBuckets.canWeek.length}</span>
+              </button>
+              <button
+                type="button"
+                class="jedi-head-q"
+                aria-label={isEn() ? "Help: This Week" : "Справка: На этой неделе"}
+                onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("can_week", e.currentTarget); }}
+              >?</button>
+            </div>
+          </div>
           {#if jediCanWeekExpanded}
             {#each jediBuckets.canWeek as item (item.uid)}
               {@const parentTitle = item.parent_uid ? jediTitleByUid.get(item.parent_uid) : null}
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:jedi-dragging={jediDragUid === item.uid}
+                draggable={!platform.caps.is_mobile}
+                ondragstart={(e) => startJediDrag(e, item.uid, "can_week")}
+                ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
                 onclick={() => openJediRow(item.uid)}
@@ -3287,7 +3416,7 @@
                     type="button"
                     class="jedi-green-btn"
                     class:is-green={Boolean(item.is_green)}
-                    title={t("jediGreenHint")}
+                    use:jediHelpAction={"green_goal"}
                     onclick={(e) => void jediToggleGreen(item, e)}
                   >{item.is_green ? "🟢" : "○"}</button>
                 </div>
@@ -3296,26 +3425,37 @@
           {/if}
         </section>
 
-        <section class="jedi-bucket tails">
+        {#if jediBuckets.tails.length > 0}
+        <section class="jedi-bucket tails" data-jedi-bucket="tails">
           <div class="jedi-bucket-head">
-            <button type="button" class="jedi-tails-toggle" title={t("jediTailsHint")} onclick={() => (jediTailsExpanded = !jediTailsExpanded)}>
-              <Icon name={jediTailsExpanded ? "chevron-down" : "chevron-right"} size={13} />
-              <strong>{t("jediTailsTitle")}</strong>
-              <span class="jedi-bucket-cnt tabular">· {jediBuckets.tails.length} · {t("jediTaskDays")}: {store.jediMetrics?.task_days ?? 0}</span>
-            </button>
-            {#if jediBuckets.tails.length > 0}
+            <div class="jedi-bucket-head-left">
+              <button type="button" class="jedi-tails-toggle" use:jediHelpAction={"tails"} onclick={() => (jediTailsExpanded = !jediTailsExpanded)}>
+                <Icon name={jediTailsExpanded ? "chevron-down" : "chevron-right"} size={13} />
+                <strong>{t("jediTailsTitle")}</strong>
+                <span class="jedi-bucket-cnt tabular">{jediBuckets.tails.length}</span>
+              </button>
               <button
                 type="button"
-                class="jedi-triage-btn"
-                onclick={() => { jediTriageIdx = 0; jediTriageOpen = true; }}
-              >{t("jediReviewOneByOne")}</button>
-            {/if}
+                class="jedi-head-q"
+                aria-label={isEn() ? "Help: Stalled tails" : "Справка: Зависшие хвосты"}
+                onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("tails", e.currentTarget); }}
+              >?</button>
+            </div>
+            <button
+              type="button"
+              class="jedi-triage-btn"
+              onclick={() => { jediTriageIdx = 0; jediTriageOpen = true; }}
+            >{t("jediReviewOneByOne")}</button>
           </div>
           {#if jediTailsExpanded}
             {#each jediBuckets.tails as item (item.uid)}
               <div
                 class="jedi-task-row tail-row"
                 class:selected={store.selectedUid === item.uid}
+                class:jedi-dragging={jediDragUid === item.uid}
+                draggable={!platform.caps.is_mobile}
+                ondragstart={(e) => startJediDrag(e, item.uid, "tails")}
+                ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
                 onclick={() => openJediRow(item.uid)}
@@ -3347,6 +3487,7 @@
             {/each}
           {/if}
         </section>
+        {/if}
 
         <section class="jedi-bucket done-today">
           <button type="button" class="jedi-bucket-head btn-head" onclick={() => (jediDoneExpanded = !jediDoneExpanded)}>
@@ -4808,6 +4949,40 @@
   .jedi-bucket.tails {
     background: color-mix(in srgb, var(--warn) 6%, var(--bg-elevated));
     border-color: color-mix(in srgb, var(--warn) 22%, var(--border-subtle));
+  }
+  .jedi-bucket.jedi-drop-active {
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+  }
+  .jedi-task-row.jedi-dragging {
+    opacity: 0.45;
+  }
+  .jedi-bucket-head-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .jedi-head-q {
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    border-radius: 999px;
+    display: inline-grid;
+    place-items: center;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--ink-muted);
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .jedi-head-q:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
   }
   .jedi-bucket-head {
     position: sticky;
@@ -6645,14 +6820,19 @@
     padding: 1px 7px;
     border-radius: 6px;
   }
+  :global(html.is-mobile-ui) .jedi-guide-bar,
+  :global(html.is-mobile-ui) .jedi-rhythm-pill,
+  :global(html.is-mobile-ui) .jedi-mini-act.promote {
+    display: none !important;
+  }
   :global(html.is-mobile-ui) .jedi-task-row {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 4px 8px;
+    gap: 8px;
     padding: 8px 10px;
   }
   :global(html.is-mobile-ui) .jedi-row-body {
-    flex: 1 1 calc(100% - 34px);
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
   }
@@ -6664,24 +6844,29 @@
     text-overflow: ellipsis;
   }
   :global(html.is-mobile-ui) .jedi-row-acts {
-    flex: 1 0 100%;
-    padding-left: 26px;
-    justify-content: flex-start;
-    gap: 6px;
-    margin-top: 2px;
+    flex: 0 0 auto;
+    padding-left: 0;
+    justify-content: flex-end;
+    gap: 4px;
+    margin-top: 0;
   }
   :global(html.is-mobile-ui) .jedi-mini-act.hover-show {
     opacity: 0.9;
   }
   @media (max-width: 720px) {
+    .jedi-guide-bar,
+    .jedi-rhythm-pill,
+    .jedi-mini-act.promote {
+      display: none !important;
+    }
     .jedi-task-row {
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       align-items: center;
-      gap: 4px 8px;
+      gap: 8px;
       padding: 8px 10px;
     }
     .jedi-row-body {
-      flex: 1 1 calc(100% - 34px);
+      flex: 1 1 auto;
       min-width: 0;
       overflow: hidden;
     }
@@ -6693,11 +6878,11 @@
       text-overflow: ellipsis;
     }
     .jedi-row-acts {
-      flex: 1 0 100%;
-      padding-left: 26px;
-      justify-content: flex-start;
-      gap: 6px;
-      margin-top: 2px;
+      flex: 0 0 auto;
+      padding-left: 0;
+      justify-content: flex-end;
+      gap: 4px;
+      margin-top: 0;
     }
     .jedi-mini-act.hover-show {
       opacity: 0.9;

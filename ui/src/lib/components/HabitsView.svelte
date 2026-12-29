@@ -419,7 +419,15 @@
         {#if store.appPrefs.enabled_modules.ai_agent}
           <button
             class="h-icon"
-            onclick={() => store.openAiPanel("habits", null, t("habits"))}
+            class:active={store.aiPanelOpen}
+            aria-pressed={store.aiPanelOpen}
+            onclick={() => {
+              if (store.aiPanelOpen) {
+                store.aiPanelOpen = false;
+                return;
+              }
+              store.openAiPanel("habits", null, t("habits"));
+            }}
             title={t("aiAgent")}
           >
             <Icon name="sparkles" size={15} color="var(--accent-text)" />

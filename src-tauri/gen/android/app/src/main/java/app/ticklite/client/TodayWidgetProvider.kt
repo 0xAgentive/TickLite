@@ -281,6 +281,11 @@ class TodayWidgetProvider : AppWidgetProvider() {
         val deferFilter = if (hasDeferUntil) "AND (i.defer_until IS NULL OR i.defer_until <= $endTodayEpoch)" else ""
         val vacFilter = if (vacationMode && hasWorkScope) "AND COALESCE(l.is_work_scope, 0) = 0" else ""
         val parentFilter = "AND NOT EXISTS (SELECT 1 FROM items sub WHERE sub.parent_uid = i.uid AND sub.status = 'open' AND sub.kind != 'note')"
+        val inboxFilter = if (hasJediBox) {
+          "AND NOT (COALESCE(i.list_uid, '') LIKE 'inbox%' AND i.jedi_box IS NULL AND i.due_epoch_ms IS NULL)"
+        } else {
+          "AND NOT (COALESCE(i.list_uid, '') LIKE 'inbox%' AND i.due_epoch_ms IS NULL)"
+        }
         val mustCond = if (hasJediBox) {
           "(i.jedi_box = 'must_today' OR (i.jedi_box IS NULL AND i.due_epoch_ms IS NOT NULL AND i.due_epoch_ms >= $startTodayEpoch AND i.due_epoch_ms <= $endTodayEpoch))"
         } else {
@@ -296,7 +301,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
         val baseWhere = """
           WHERE i.status = 'open'
             AND i.kind != 'note'
-            AND i.list_uid != 'inbox' AND i.list_uid NOT LIKE 'inbox%'
+            $inboxFilter
             AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
             AND COALESCE(l.kind, 'task') != 'note'
             $pendingFilter

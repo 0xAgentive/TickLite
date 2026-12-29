@@ -3,6 +3,21 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-29
+
+### Added
+- **Desktop Drag-and-Drop Between Today Buckets (`TaskList.svelte`):** drag tasks directly between `Must Today`, `Can This Week`, and `Tails` to plan the day naturally, with error-checked rollback toast handling.
+- **Custom Instant Jedi Help Popovers (`jediHelp.svelte.ts`, `JediHelpPopover.svelte`):** replaced native `title` tooltips on key Jedi Mode controls (`Must Today`, `Can This Week`, `Later`, `Hide 7d`, `Goal-moving`, `Project`, `Daily Rhythm`) with lightweight theme-styled popovers (hover, right-click, or `?` button, Android Back support) explaining what each control does, why it reduces overload, and how to use it.
+- **Editable Reminder Chips & Ritual Shortcuts (`DetailPane.svelte`, `JediRitualModal.svelte`, `Sidebar.svelte`):** clicking an existing reminder chip opens the picker for quick replacement (while `×` removes it); added a compact `⚙️ Reminders` button in the Daily Rhythm header jumping straight to ritual schedule settings, and a larger mobile `Daily Rhythm` entry inside the drawer.
+
+### Fixed
+- **Dated Inbox Task Parity (`jedi.rs`, `db.rs`, `TodayWidgetProvider.kt`):** only unassigned, undated Inbox records (`jedi_box IS NULL AND due_date IS NULL`) remain raw Inbox; dated Inbox tasks now consistently appear in Jedi `Today`, sidebar counts, and the Android `Today` home widget (matching Classic mode).
+- **Empty Stale Tails Hidden (`TaskList.svelte`):** when stale tails count is `0`, the empty `Stale Tails` section is no longer rendered and no longer displays total stagnation age from unrelated tasks (overall stagnation remains in Statistics).
+- **Desktop AI Assistant Toggle & Layout (`App.svelte`, `AiAgentPanel.svelte`, `CalendarView.svelte`, `PomodoroView.svelte`, `HabitsView.svelte`, `DetailPane.svelte`):** clicking the header AI button toggles the panel open and closed; task list keeps a comfortable bounded width instead of stretching across ultrawide screens (side-by-side next to `DetailPane` on wide viewports, compact replacement on narrow ones).
+- **Clarity in `Later` vs `Hide 7d` and Daily Rhythm (`DetailPane.svelte`, `JediRitualModal.svelte`):** visually and semantically separated `Later` (remove from this week without a date) from `Hide 7d` (hide now and return to `Can This Week` in 7 days); clarified Daily Rhythm tab labels to `Morning` · `Evening` · `Weekly (15m)`.
+- **Instant Jedi Rail Toggle (`store.svelte.ts`, `Sidebar.svelte`):** optimistic UI update with rollback guard eliminates perceived lag when flipping the left-rail Jedi Mode switch.
+- **Mobile Polish (`StatisticsView.svelte`, `DetailPane.svelte`, `SettingsSyncModal.svelte`, `SettingsMoreTab.svelte`, `TaskList.svelte`):** fixed overlapping chart labels and inflow/outflow spacing in Statistics with Back button navigation and `Linear 325` spacing; kept mobile `DetailPane` Jedi action strip on a single horizontally scrollable line; fixed `Focus & Pomodoro` switch alignment in Settings, extra vertical space above Date format select, and oversized reminder preset cards (now compact chips); removed repetitive `↑ Must Today` row hints and the intrusive mobile `Evening Close` banner on `Today`.
+
 ## [0.9.3] - 2026-12-29
 
 ### Fixed

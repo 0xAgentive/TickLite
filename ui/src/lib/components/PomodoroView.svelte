@@ -598,7 +598,15 @@
         >
           <button
             class="icon-btn"
-            onclick={() => store.openAiPanel("pomodoro", null, isEn() ? "Pomodoro & Focus" : "Pomodoro и фокус")}
+            class:active={store.aiPanelOpen}
+            aria-pressed={store.aiPanelOpen}
+            onclick={() => {
+              if (store.aiPanelOpen) {
+                store.aiPanelOpen = false;
+                return;
+              }
+              store.openAiPanel("pomodoro", null, isEn() ? "Pomodoro & Focus" : "Pomodoro и фокус");
+            }}
             title={isEn() ? "AI focus assistant" : "AI-ассистент по фокусу"}
           >
             <Icon name="sparkles" size={16} />

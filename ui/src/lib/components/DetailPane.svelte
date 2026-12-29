@@ -15,6 +15,7 @@
   import { popoverScope, viewportClamp } from "../popover.svelte";
   import { formatRruleHuman } from "../recurrenceFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
+  import { jediHelp, jediHelpAction } from "../jediHelp.svelte";
   import { inspectProjectStructure, isAiConfigured, toggleProjectStructure } from "../jedi";
   import { store } from "../store.svelte";
   import EditorToolbar from "./EditorToolbar.svelte";
@@ -30,6 +31,7 @@
     compactOverlay?: boolean;
     dialogMode?: boolean;
     isExpanded?: boolean;
+    compactBesideAi?: boolean;
     hideWcTop?: boolean;
     onCloseOverlay?: () => void;
     onToggleExpand?: () => void;
@@ -41,6 +43,7 @@
     compactOverlay = false,
     dialogMode = false,
     isExpanded = false,
+    compactBesideAi = false,
     hideWcTop = false,
     onCloseOverlay,
     onToggleExpand,
@@ -360,6 +363,7 @@
   let timezoneDraft = $state("");
   let remindersDraft = $state<string[]>([]);
   let remPickerOpen = $state(false);
+  let editingReminder = $state<string | null>(null);
   let customRemNum = $state(15);
   let customRemUnit = $state<"M" | "H" | "D">("M");
   let titleNlpPreview = $state.raw<ParsedQuickAdd | null>(null);
@@ -1568,6 +1572,7 @@
       if (uidChanged) {
         chkRemEditId = null;
         remPickerOpen = false;
+        editingReminder = null;
         recPickerOpen = false;
         titleNlpPreview = null;
         titleNlpDismissed = false;
@@ -1682,10 +1687,14 @@
   });
 
   $effect(() => {
-    if (!remPickerOpen) return;
+    if (!remPickerOpen) {
+      editingReminder = null;
+      return;
+    }
     return store.pushBackHandler(() => {
       if (!remPickerOpen) return false;
       remPickerOpen = false;
+      editingReminder = null;
       return true;
     });
   });
@@ -1749,13 +1758,28 @@
       );
       return;
     }
+    const replaceTarget = editingReminder;
+    editingReminder = null;
     remPickerOpen = false;
+    if (replaceTarget !== null) {
+      if (replaceTarget === trig) return;
+      const next = remindersDraft
+        .map((r) => (r === replaceTarget ? trig : r))
+        .filter((r, idx, arr) => arr.indexOf(r) === idx);
+      remindersDraft = next;
+      scheduleSave(["reminders"]);
+      return;
+    }
     if (remindersDraft.includes(trig)) return;
     remindersDraft = [...remindersDraft, trig];
     scheduleSave(["reminders"]);
   }
 
   function removeReminderTrigger(trig: string) {
+    if (editingReminder === trig) {
+      editingReminder = null;
+      remPickerOpen = false;
+    }
     remindersDraft = remindersDraft.filter((r) => r !== trig);
     scheduleSave(["reminders"]);
   }
@@ -2199,6 +2223,7 @@
   class="detail-pane"
   class:standalone
   class:fullscreen={isFullscreen}
+  class:compact-beside-ai={compactBesideAi}
   class:compact-overlay={compactOverlay}
   class:dialog-mode={compactOverlay && dialogMode}
   class:has-mobile-toolbar={toolbarOpen && viewMode === "edit" && !platform.caps.is_desktop}
@@ -2743,7 +2768,15 @@
           <button
             type="button"
             class="hdr-btn hdr-ai hdr-lg"
-            onclick={() => store.openAiPanel("task", det.uid, det.title)}
+            class:active={store.aiPanelOpen}
+            aria-pressed={store.aiPanelOpen}
+            onclick={() => {
+              if (store.aiPanelOpen) {
+                store.aiPanelOpen = false;
+                return;
+              }
+              store.openAiPanel("task", det.uid, det.title);
+            }}
             title={isEn() ? "AI assistant for this task" : "AI-ассистент по этой задаче"}
           >
             <Icon name="sparkles" size={17} color="var(--accent-text)" />
@@ -3213,20 +3246,46 @@
         </div>
         <div
           class="rem-wrap"
-          use:popoverScope={{ id: "detail-rem-pop", open: remPickerOpen, close: () => (remPickerOpen = false) }}
+          use:popoverScope={{
+            id: "detail-rem-pop",
+            open: remPickerOpen,
+            close: () => {
+              remPickerOpen = false;
+              editingReminder = null;
+            },
+          }}
         >
-        <button class="rem-add-btn" type="button" onclick={() => (remPickerOpen = !remPickerOpen)} title={t("reminders")}>
+        <button
+          class="rem-add-btn"
+          type="button"
+          onclick={() => {
+            if (remPickerOpen && editingReminder === null) {
+              remPickerOpen = false;
+            } else {
+              editingReminder = null;
+              remPickerOpen = true;
+            }
+          }}
+          title={t("reminders")}
+        >
           <Icon name="bell" size={12} /> +
         </button>
         {#if remPickerOpen}
-          <div class="mob-pop-scrim" role="presentation" onclick={() => (remPickerOpen = false)}></div>
+          <div class="mob-pop-scrim" role="presentation" onclick={() => { remPickerOpen = false; editingReminder = null; }}></div>
           <div class="rem-pop hairline-panel" use:viewportClamp onclick={(e) => e.stopPropagation()}>
+            {#if editingReminder}
+              <div class="rem-edit-head">
+                <span class="truncate">{isEn() ? `Replace: ${formatReminderLabel(editingReminder)}` : `Заменить: ${formatReminderLabel(editingReminder)}`}</span>
+                <button type="button" class="rem-edit-cancel" onclick={() => { editingReminder = null; remPickerOpen = false; }}>×</button>
+              </div>
+            {/if}
             {#each store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"] as preset}
               {@const trig = preset.startsWith("TRIGGER:") ? preset : `TRIGGER:${preset}`}
               {@const past = isReminderInPast(trig)}
               <button
                 type="button"
                 class:past-rem={past}
+                class:active-rem={editingReminder === trig}
                 disabled={past}
                 title={past ? (isEn() ? "Reminder time is already in the past" : "Время напоминания уже в прошлом") : undefined}
                 onclick={() => addReminderTrigger(trig)}
@@ -3245,6 +3304,7 @@
                     type="button"
                     class="rem-recent-btn"
                     class:past-rem={past}
+                    class:active-rem={editingReminder === trig}
                     disabled={past}
                     onclick={() => addReminderTrigger(trig)}
                   >
@@ -3269,15 +3329,28 @@
                 <option value="H">{isEn() ? "h" : "ч"}</option>
                 <option value="D">{isEn() ? "d" : "д"}</option>
               </select>
-              <button type="button" class="rem-custom-ok" onclick={addCustomReminder}>+</button>
+              <button type="button" class="rem-custom-ok" onclick={addCustomReminder}>{editingReminder ? "✓" : "+"}</button>
             </div>
           </div>
         {/if}
         </div>
         {#each remindersDraft as rem (rem)}
-          <span class="rem-pill tabular">
-            {formatReminderLabel(rem)}
-            <button type="button" onclick={() => removeReminderTrigger(rem)}><Icon name="close" size={10} /></button>
+          <span class="rem-pill tabular" class:editing={editingReminder === rem}>
+            <button
+              type="button"
+              class="rem-pill-lbl"
+              onclick={() => {
+                editingReminder = rem;
+                remPickerOpen = true;
+              }}
+              aria-label={isEn() ? `Change reminder ${formatReminderLabel(rem)}` : `Изменить напоминание ${formatReminderLabel(rem)}`}
+            >{formatReminderLabel(rem)}</button>
+            <button
+              type="button"
+              class="rem-pill-x"
+              onclick={() => removeReminderTrigger(rem)}
+              aria-label={isEn() ? "Remove reminder" : "Удалить напоминание"}
+            ><Icon name="close" size={10} /></button>
           </span>
         {/each}
       </div>
@@ -3293,7 +3366,7 @@
               type="button"
               class="jedi-pill-btn"
               class:active={det.jedi_box === "must_today"}
-              title={t("jediMustTodayHint")}
+              use:jediHelpAction={"must_today"}
               onclick={async () => {
                 try {
                   const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
@@ -3313,7 +3386,7 @@
               type="button"
               class="jedi-pill-btn"
               class:active={det.jedi_box === "can_week"}
-              title={t("jediCanWeekHint")}
+              use:jediHelpAction={"can_week"}
               onclick={async () => {
                 try {
                   const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
@@ -3332,8 +3405,8 @@
             <button
               type="button"
               class="jedi-pill-btn"
-              class:active={det.jedi_box === "later"}
-              title={t("jediLaterHint")}
+              class:active={det.jedi_box === "later" && !(det.defer_until && det.defer_until > Date.now())}
+              use:jediHelpAction={"later"}
               onclick={async () => {
                 try {
                   const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
@@ -3351,26 +3424,32 @@
             >{t("jediToLater")}</button>
             <button
               type="button"
-              class="jedi-pill-btn"
-              title={t("jediFairyHint")}
+              class="jedi-pill-btn defer-btn"
+              class:active={Boolean(det.defer_until && det.defer_until > Date.now())}
+              use:jediHelpAction={"hide_7d"}
               onclick={async () => {
                 try {
                   const updated = await api.moveItemJediBox(det.uid, "later", Date.now() + 7 * 86_400_000);
                   applyDetailIfActive(det.uid, updated);
                   await store.refreshAfterMutation(det.uid);
-                  store.showToast(isEn() ? "Deferred for 7 days" : "Отложено на 7 дней");
+                  store.showToast(
+                    isEn()
+                      ? "Hidden for 7 days — will return to This Week automatically"
+                      : "Скрыто на 7 дней — вернётся в «На этой неделе» автоматически",
+                  );
                 } catch (err) {
                   console.warn("[jedi] moveItemJediBox defer failed:", err);
                   store.showToast(String(err));
                 }
               }}
-            >📅 +7</button>
+            >⏳ {isEn() ? "Hide 7d" : "Скрыть 7д"}</button>
           </div>
         {/if}
         <button
           type="button"
           class="jedi-pill-btn green-toggle"
           class:active={Boolean(det.is_green)}
+          use:jediHelpAction={"green_goal"}
           onclick={async () => {
             try {
               const updated = await api.setItemJediFlags({ uid: det.uid, isGreen: !det.is_green });
@@ -3381,13 +3460,13 @@
               store.showToast(String(err));
             }
           }}
-          title={t("jediGreenHint")}
         >{det.is_green ? "🟢" : "○"} {isEn() ? "Toward goal" : "К цели"}</button>
         {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
           <button
             type="button"
             class="jedi-pill-btn"
             class:active={Boolean(det.is_project)}
+            use:jediHelpAction={"project"}
             onclick={async () => {
               try {
                 const updated = await api.setItemJediFlags({ uid: det.uid, isProject: !det.is_project });
@@ -3398,8 +3477,17 @@
                 store.showToast(String(err));
               }
             }}
-            title={t("jediProjectsHint")}
           >📁 {isEn() ? "Project" : "Проект"}</button>
+          <button
+            type="button"
+            class="jedi-help-q"
+            aria-label={isEn() ? "Help: Later vs Hide 7d" : "Справка: В позже vs Скрыть 7д"}
+            onclick={(e) => {
+              e.stopPropagation();
+              const k = det.defer_until && det.defer_until > Date.now() ? "hide_7d" : det.jedi_box === "later" ? "later" : "hide_7d";
+              jediHelp.togglePinned(k, e.currentTarget);
+            }}
+          >?</button>
           {#if isProjCard}
             <button
               type="button"
@@ -4348,6 +4436,9 @@
     overflow-y: auto;
     gap: 10px;
     position: relative;
+  }
+  .detail-pane.compact-beside-ai {
+    min-width: 380px;
   }
   .icon-inline {
     display: inline-flex;
@@ -6853,6 +6944,119 @@
     background: var(--bg-void);
     border: 1px solid var(--border-subtle);
     color: var(--ink-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .jedi-pill-btn.defer-btn {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border-default));
+    color: var(--warn);
+  }
+  .jedi-pill-btn.defer-btn.active {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--warn) 65%, transparent);
+    color: var(--warn);
+  }
+  .jedi-help-q {
+    width: 20px;
+    height: 20px;
+    min-width: 20px;
+    border-radius: 999px;
+    display: inline-grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink-muted);
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .jedi-help-q:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+  }
+  .rem-edit-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px 5px;
+    margin-bottom: 2px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-text);
+  }
+  .rem-edit-cancel {
+    color: var(--ink-muted);
+    padding: 0 4px;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .rem-pop button.active-rem {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .rem-pill.editing {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .rem-pill-lbl {
+    padding: 0 2px 0 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .rem-pill-lbl:hover {
+    color: var(--accent-text);
+  }
+  .rem-pill-x {
+    display: inline-grid;
+    place-items: center;
+    padding: 1px;
+    color: var(--ink-muted);
+  }
+  .rem-pill-x:hover {
+    color: var(--danger);
+  }
+  :global(html.is-mobile-ui) .jedi-detail-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 5px;
+    padding: 5px 0 7px;
+  }
+  :global(html.is-mobile-ui) .jedi-detail-bar::-webkit-scrollbar {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .jedi-detail-boxes {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    gap: 4px;
+  }
+  @media (max-width: 720px) {
+    .jedi-detail-bar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      overflow-y: hidden;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      gap: 5px;
+      padding: 5px 0 7px;
+    }
+    .jedi-detail-bar::-webkit-scrollbar {
+      display: none;
+    }
+    .jedi-detail-boxes {
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+      gap: 4px;
+    }
   }
   .jedi-pill-btn:hover {
     border-color: var(--accent-border);

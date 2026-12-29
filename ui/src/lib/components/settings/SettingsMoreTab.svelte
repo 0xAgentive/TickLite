@@ -921,7 +921,7 @@
       {/if}
     </div>
   </div>
-  <div class="st-row" style="flex-direction:column;align-items:stretch;gap:8px">
+  <div class="st-row st-row-col">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
       <span class="st-row-lbl">{isEn() ? "Reminder presets in task card" : "Предустановки напоминаний в карточке задачи"}</span>
       <div class="st-ctrl">
@@ -934,7 +934,7 @@
         <button type="button" class="btn sm" onclick={addCustomReminderPreset}>{isEn() ? "+ Preset" : "+ Пресет"}</button>
       </div>
     </div>
-    <div style="display:flex;flex-wrap:wrap;gap:6px">
+    <div class="rem-presets-chips">
       {#each store.appPrefs.defaults.reminder_presets ?? ["PT0S", "-PT10M", "-PT30M", "-PT1H", "-P1D", "-P2D", "-P7D"] as rp (rp)}
         <span class="qa-pill tabular">
           <span>{formatReminderPresetLabel(rp)}</span>
@@ -1041,7 +1041,7 @@
       />
     </div>
   {/if}
-  <div class="st-row" style="flex-direction:column;align-items:stretch;gap:8px">
+  <div class="st-row st-row-col">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
       <div>
         <div class="st-row-lbl">
