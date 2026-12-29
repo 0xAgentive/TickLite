@@ -54,6 +54,7 @@ pub fn parse_smart_view_str(kind: &str, uid_or_id: Option<&str>) -> Result<Smart
         "next7" | "next7_days" => SmartView::Next7Days,
         "all" | "all_open" => SmartView::AllOpen,
         "projects" => SmartView::Projects,
+        "later" => SmartView::Later,
         "notes" => SmartView::Notes,
         "completed" => SmartView::Completed,
         "cancelled" | "wontdo" => SmartView::Cancelled,

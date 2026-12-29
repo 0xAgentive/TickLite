@@ -578,6 +578,8 @@ pub struct SidebarCountsDto {
     pub next_7_days: i64,
     pub all_open: i64,
     pub notes: i64,
+    #[serde(default)]
+    pub later: i64,
     pub completed: i64,
     #[serde(default)]
     pub cancelled: i64,
@@ -691,6 +693,7 @@ pub enum SmartView {
     Next7Days,
     AllOpen,
     Projects,
+    Later,
     Notes,
     Completed,
     Cancelled,
@@ -1473,7 +1476,7 @@ fn default_jedi_ritual_morning_time() -> String {
 }
 
 fn default_jedi_ritual_weekly_time() -> String {
-    "18:00".to_string()
+    "19:00".to_string()
 }
 
 impl Default for AppPrefsDto {
@@ -2618,6 +2621,7 @@ pub struct JediPruneCandidateDto {
     pub uid: String,
     pub title: String,
     pub list_name: Option<String>,
+    pub parent_uid: Option<String>,
     pub age_days: i64,
     pub is_green: bool,
     pub priority: String,

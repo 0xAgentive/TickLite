@@ -320,6 +320,7 @@ pub fn build_context_payload(
                 "tomorrow" => SmartView::Tomorrow,
                 "next7_days" => SmartView::Next7Days,
                 "projects" => SmartView::Projects,
+                "later" => SmartView::Later,
                 "notes" => SmartView::Notes,
                 "list" => {
                     let uid = scope_id

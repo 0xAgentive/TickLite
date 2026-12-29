@@ -158,10 +158,13 @@
   let projHintOpen = $state(false);
   let pendingSubtaskForWeek = $state(false);
 
+  let subtasksShowDoneOverride = $state<boolean | null>(null);
+
   $effect(() => {
     void store.selectedDetail?.uid;
     projHintOpen = false;
     pendingSubtaskForWeek = false;
+    subtasksShowDoneOverride = null;
   });
   let unlistenJediTick: UnlistenFn | null = null;
   let unlistenJediDone: UnlistenFn | null = null;
@@ -2884,27 +2887,41 @@
     {/if}
 
     {#if (det.parent_chain ?? []).length > 0}
+      {@const immediateParent = det.parent_chain![det.parent_chain!.length - 1]}
       <nav class="parent-breadcrumb" aria-label={isEn() ? "Parent task breadcrumb" : "Путь к родительской задаче"}>
-        <span class="pb-ico" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="9 14 4 9 9 4" />
-            <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-          </svg>
-        </span>
-        {#each det.parent_chain ?? [] as crumb, idx (crumb.uid)}
-          {#if idx > 0}
-            <span class="pb-sep" aria-hidden="true">›</span>
+        <button
+          type="button"
+          class="pb-arrow-btn"
+          onclick={() => navigateToItem(immediateParent.uid)}
+          title={isEn() ? `Go to parent task: ${immediateParent.title}` : `Перейти к родительской задаче: ${immediateParent.title}`}
+          aria-label={isEn() ? `Go to parent task: ${immediateParent.title}` : `Перейти к родительской задаче: ${immediateParent.title}`}
+        >
+          <span class="pb-ico" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 14 4 9 9 4" />
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+            </svg>
+          </span>
+          {#if (det.parent_chain ?? []).length === 1}
+            <span class="truncate" class:is-done={immediateParent.status === "completed"}>{immediateParent.title}</span>
           {/if}
-          <button
-            type="button"
-            class="pb-crumb"
-            class:is-done={crumb.status === "completed"}
-            onclick={() => navigateToItem(crumb.uid)}
-            title={isEn() ? `Go to parent task: ${crumb.title}` : `Перейти к родительской задаче: ${crumb.title}`}
-          >
-            <span class="truncate">{crumb.title}</span>
-          </button>
-        {/each}
+        </button>
+        {#if (det.parent_chain ?? []).length > 1}
+          {#each det.parent_chain ?? [] as crumb, idx (crumb.uid)}
+            {#if idx > 0}
+              <span class="pb-sep" aria-hidden="true">›</span>
+            {/if}
+            <button
+              type="button"
+              class="pb-crumb"
+              class:is-done={crumb.status === "completed"}
+              onclick={() => navigateToItem(crumb.uid)}
+              title={isEn() ? `Go to parent task: ${crumb.title}` : `Перейти к родительской задаче: ${crumb.title}`}
+            >
+              <span class="truncate">{crumb.title}</span>
+            </button>
+          {/each}
+        {/if}
       </nav>
     {/if}
 
@@ -3242,9 +3259,13 @@
               title={t("jediMustTodayHint")}
               onclick={async () => {
                 try {
+                  const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
                   const updated = await api.moveItemJediBox(det.uid, "must_today");
                   applyDetailIfActive(det.uid, updated);
                   await store.refreshAfterMutation(det.uid);
+                  if (wasInbox && updated) {
+                    store.showToast(isEn() ? "Moved from Inbox to Focus Today" : "Перенесено из Входящих в «Главные на сегодня»");
+                  }
                 } catch (err) {
                   console.warn("[jedi] moveItemJediBox failed:", err);
                   store.showToast(String(err));
@@ -3258,9 +3279,13 @@
               title={t("jediCanWeekHint")}
               onclick={async () => {
                 try {
+                  const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
                   const updated = await api.moveItemJediBox(det.uid, "can_week");
                   applyDetailIfActive(det.uid, updated);
                   await store.refreshAfterMutation(det.uid);
+                  if (wasInbox && updated) {
+                    store.showToast(isEn() ? "Moved from Inbox to This Week" : "Перенесено из Входящих в «На этой неделе»");
+                  }
                 } catch (err) {
                   console.warn("[jedi] moveItemJediBox failed:", err);
                   store.showToast(String(err));
@@ -3274,9 +3299,13 @@
               title={t("jediLaterHint")}
               onclick={async () => {
                 try {
+                  const wasInbox = det.list_uid === "inbox" || det.list_uid.startsWith("inbox");
                   const updated = await api.moveItemJediBox(det.uid, "later");
                   applyDetailIfActive(det.uid, updated);
                   await store.refreshAfterMutation(det.uid);
+                  if (wasInbox && updated) {
+                    store.showToast(isEn() ? "Moved from Inbox to Later" : "Перенесено из Входящих в «Позже»");
+                  }
                 } catch (err) {
                   console.warn("[jedi] moveItemJediBox failed:", err);
                   store.showToast(String(err));
@@ -3449,7 +3478,9 @@
         </div>
 
       {:else if secId === "subtasks" && (!isNoteMode || det.subtasks.length > 0)}
-        {@const visibleSubtasks = showCompletedInCard ? det.subtasks : det.subtasks.filter((s) => s.status !== "completed" && s.status !== "cancelled")}
+        {@const doneSubCount = det.subtasks.filter((s) => s.status === "completed" || s.status === "cancelled").length}
+        {@const effectiveShowDoneSubs = subtasksShowDoneOverride !== null ? subtasksShowDoneOverride : showCompletedInCard}
+        {@const visibleSubtasks = effectiveShowDoneSubs ? det.subtasks : det.subtasks.filter((s) => s.status !== "completed" && s.status !== "cancelled")}
         {@const isProjectLike = Boolean(det.is_project) || det.subtasks.length > 0}
         {@const projPausedUntil = det.defer_until && det.defer_until > Date.now() ? det.defer_until : null}
         {@const weekCutoff = Date.now() + 7 * 86_400_000}
@@ -3465,10 +3496,25 @@
         {@const incubatorList = (store.sidebar?.lists ?? []).find((l) => l.list_role === "incubator")}
         {@const aiReady = isAiConfigured(store.appPrefs, platform.caps.is_desktop, store.syncConfigured)}
         <div class="subtasks-box">
-          <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
-            <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
-            <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
-          </button>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
+              <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
+              <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
+            </button>
+            {#if doneSubCount > 0}
+              <button
+                type="button"
+                class="jedi-pill-btn sub-done-toggle"
+                class:active={effectiveShowDoneSubs}
+                onclick={() => (subtasksShowDoneOverride = !effectiveShowDoneSubs)}
+                title={isEn() ? "Show or hide completed subtasks" : "Показать или скрыть выполненные подзадачи"}
+              >
+                {effectiveShowDoneSubs
+                  ? (isEn() ? `Hide done (${doneSubCount})` : `Скрыть выполненные (${doneSubCount})`)
+                  : (isEn() ? `Completed (${doneSubCount})` : `Выполненные (${doneSubCount})`)}
+              </button>
+            {/if}
+          </div>
           {#if jediEnabled && isProjectLike && det.kind !== "note" && projPausedUntil}
             <div class="jedi-proj-action-box paused">
               <span>⏸ {isEn() ? `Project paused until ${new Date(projPausedUntil).toLocaleDateString()}` : `Проект на паузе до ${new Date(projPausedUntil).toLocaleDateString("ru-RU")}`}</span>
@@ -4958,6 +5004,33 @@
   .focus-badge {
     font-size: 11.5px;
     color: var(--ink-secondary);
+  }
+  .pb-arrow-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    padding: 2px 8px 2px 6px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .pb-arrow-btn:hover {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+    background: var(--bg-interactive);
+  }
+  .pb-arrow-btn .is-done {
+    text-decoration: line-through;
+    opacity: 0.7;
+  }
+  .sub-done-toggle {
+    font-size: 11px;
+    padding: 2px 8px;
   }
   .parent-breadcrumb {
     display: flex;

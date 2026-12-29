@@ -207,6 +207,7 @@ export class AppStore {
     scopeId: string | null;
     label: string;
     initialPrompt?: string;
+    autoRun?: boolean;
   }>({ scope: "all", scopeId: null, label: "Все задачи" });
   appLocked = $state(false);
   hasAppLockPin = $state(false);
@@ -251,8 +252,8 @@ export class AppStore {
     return handled;
   }
 
-  openAiPanel(scope: string, scopeId: string | null, label: string, initialPrompt?: string) {
-    this.aiContextScope = { scope, scopeId, label, initialPrompt };
+  openAiPanel(scope: string, scopeId: string | null, label: string, initialPrompt?: string, autoRun = false) {
+    this.aiContextScope = { scope, scopeId, label, initialPrompt, autoRun };
     this.aiOpenSeq += 1;
     this.aiPanelOpen = true;
   }
@@ -428,6 +429,8 @@ export class AppStore {
         return en ? "All Open" : "Все открытые";
       case "projects":
         return en ? "Projects" : "Проекты";
+      case "later":
+        return en ? "Later" : "Позже";
       case "notes":
         return en ? "Notes" : "Заметки";
       case "completed":
@@ -817,7 +820,7 @@ export class AppStore {
       jedi_ritual_weekly_time:
         typeof loaded.jedi_ritual_weekly_time === "string" && loaded.jedi_ritual_weekly_time.trim()
           ? loaded.jedi_ritual_weekly_time.trim()
-          : "18:00",
+          : "19:00",
     };
     this.applyTheme(this.appPrefs.theme);
     if (this.appPrefs.jedi_mode !== "off") {

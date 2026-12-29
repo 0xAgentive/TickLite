@@ -18,7 +18,8 @@
 
   function defaultTabByClock(): RitualTab {
     const d = new Date();
-    if (d.getDay() === 0) return "weekly";
+    const wkDay = store.appPrefs.jedi_ritual_weekly_day ?? 0;
+    if (d.getDay() === wkDay) return "weekly";
     const h = d.getHours();
     if (h >= 18) return "evening";
     return "morning";
@@ -35,8 +36,10 @@
   let mustItems = $state<ItemSummaryDto[]>([]);
   let inboxItems = $state<ItemSummaryDto[]>([]);
   let projectsItems = $state<ItemSummaryDto[]>([]);
-  let upcomingEvents = $state<Array<{ title: string; startAt: string }>>([]);
+  let parentTitleMap = $state<Map<string, string>>(new Map());
+  let upcomingEvents = $state<Array<{ title: string; startAt: string; itemUid: string | null }>>([]);
   let timerSnap = $state<JediTimerSnapshotDto | null>(null);
+  let reviewPausedSecs = $state<number | null>(null);
   let weeklyTimerDone = $state(false);
   let unlistenTick: UnlistenFn | null = null;
   let unlistenDone: UnlistenFn | null = null;
@@ -47,8 +50,9 @@
   let effectiveLimit = $derived(selectedEnergy !== null && selectedEnergy <= 4 ? Math.min(2, limit) : limit);
 
   function fmtClock(sec: number): string {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
+    const safe = Math.max(0, Math.floor(sec));
+    const m = Math.floor(safe / 60);
+    const s = safe % 60;
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
@@ -129,6 +133,11 @@
         api.getJediReflection(store.todayKey).catch(() => null),
         isTauriRuntime() ? api.getJediTimer().catch(() => null) : Promise.resolve(null),
       ]);
+      const tMap = new Map<string, string>();
+      for (const r of [...todayRows, ...inboxRows, ...projRows, ...calItems]) {
+        tMap.set(r.uid, r.title);
+      }
+      parentTitleMap = tMap;
       mustItems = filterAndSortMustToday(todayRows);
       const nextKeep: Record<string, boolean> = {};
       for (const it of mustItems.slice(0, effectiveLimit)) nextKeep[it.uid] = true;
@@ -137,12 +146,14 @@
         .filter((i) => i.status === "open" && i.kind !== "note")
         .sort((a, b) => (a.created_at ?? "").localeCompare(b.created_at ?? ""));
       projectsItems = projRows.filter((i) => i.status === "open" && (!i.defer_until || i.defer_until <= nowMs));
-      const evs: Array<{ title: string; startAt: string }> = [];
+      const evs: Array<{ title: string; startAt: string; itemUid: string | null }> = [];
       for (const it of calItems) {
-        if (!it.all_day && it.due_at) evs.push({ title: it.title, startAt: it.due_at });
+        if (!it.all_day && (it.start_at || it.due_at)) {
+          evs.push({ title: it.title, startAt: it.start_at ?? it.due_at!, itemUid: it.uid });
+        }
       }
       for (const ex of extCal) {
-        if (ex.start_at) evs.push({ title: ex.title, startAt: ex.start_at });
+        if (ex.start_at) evs.push({ title: ex.title, startAt: ex.start_at, itemUid: null });
       }
       evs.sort((a, b) => a.startAt.localeCompare(b.startAt));
       upcomingEvents = evs.slice(0, 8);
@@ -174,6 +185,7 @@
       void listen<{ kind: string }>("jedi:timer_done", (ev) => {
         if (ev.payload?.kind === "review_15m") {
           timerSnap = null;
+          reviewPausedSecs = null;
           weeklyTimerDone = true;
         } else if (ev.payload?.kind === "crowbar_90s") {
           timerSnap = null;
@@ -191,11 +203,20 @@
 
   onDestroy(() => {
     disposed = true;
+    if (timerSnap?.kind === "review_15m" && timerSnap.running) {
+      reviewPausedSecs = timerSnap.remaining_secs;
+      void api.stopJediTimer().catch(() => {});
+    }
     unlistenTick?.();
     unlistenDone?.();
   });
 
   function closeModal() {
+    if (timerSnap?.kind === "review_15m" && timerSnap.running) {
+      reviewPausedSecs = timerSnap.remaining_secs;
+      timerSnap = null;
+      void api.stopJediTimer().catch(() => {});
+    }
     store.jediRitualOpen = false;
     store.jediRitualTab = null;
   }
@@ -259,14 +280,38 @@
     }
   }
 
-  async function startTimer(kind: "crowbar_90s" | "review_15m") {
-    const secs = kind === "crowbar_90s" ? 90 : 900;
+  async function startTimer(kind: "crowbar_90s" | "review_15m", customSecs?: number) {
+    const secs = customSecs ?? (kind === "crowbar_90s" ? 90 : 900);
     const label = kind === "crowbar_90s" ? t("jediCrowbarBtn") : t("jediReview15m");
     try {
       weeklyTimerDone = false;
+      if (kind === "review_15m") reviewPausedSecs = null;
       timerSnap = await api.startJediTimer(kind, secs, null, label);
     } catch (err) {
       store.showToast(String(err));
+    }
+  }
+
+  async function pauseReviewTimer() {
+    if (timerSnap?.kind === "review_15m") {
+      reviewPausedSecs = Math.max(1, timerSnap.remaining_secs);
+    }
+    timerSnap = null;
+    try {
+      await api.stopJediTimer();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function resetReviewTimer() {
+    reviewPausedSecs = null;
+    weeklyTimerDone = false;
+    timerSnap = null;
+    try {
+      await api.stopJediTimer();
+    } catch {
+      // ignore
     }
   }
 
@@ -282,12 +327,20 @@
     await store.refreshFocus();
   }
 
+  async function moveInboxToWeek(uid: string) {
+    await api.moveItemJediBox(uid, "can_week");
+    inboxItems = inboxItems.filter((x) => x.uid !== uid);
+    await store.refreshAfterMutation(uid, false, true);
+    store.showToast(isEn() ? "Moved from Inbox to This Week" : "Перенесено из Входящих в «На этой неделе»");
+  }
+
   async function markWeeklyComplete() {
     try {
       localStorage.setItem("ticklite_jedi_last_weekly_ms", String(Date.now()));
     } catch {
       // ignore storage errors
     }
+    await resetReviewTimer();
     store.showToast(isEn() ? "Weekly review completed" : "Обзор недели отмечен выполненным");
     closeModal();
   }
@@ -409,6 +462,7 @@
           {/if}
           <div class="jrm-list">
             {#each mustItems.slice(0, 12) as it (it.uid)}
+              {@const pTitle = it.parent_uid ? parentTitleMap.get(it.parent_uid) : null}
               <div class="jrm-row">
                 {#if mustItems.length > effectiveLimit}
                   <input
@@ -420,7 +474,10 @@
                     }}
                   />
                 {/if}
-                <span class="truncate jrm-row-title">{it.title}</span>
+                <div class="jrm-row-text">
+                  <span class="truncate jrm-row-title">{it.title}</span>
+                  {#if pTitle}<span class="jrm-parent truncate">← {pTitle}</span>{/if}
+                </div>
                 <button
                   type="button"
                   class="jrm-mini"
@@ -439,12 +496,13 @@
                 <button
                   type="button"
                   class="jrm-mini"
+                  title={isEn() ? "Move to This Week" : "Перенести в «На этой неделе»"}
                   onclick={async () => {
                     mustItems = mustItems.filter((x) => x.uid !== it.uid);
                     await api.moveItemJediBox(it.uid, "can_week");
                     await store.refreshAfterMutation(it.uid, false, true);
                   }}
-                >→ {isEn() ? "Week" : "На неделю"}</button>
+                >{isEn() ? "To week" : "На неделю"}</button>
               </div>
             {:else}
               <div class="jrm-muted">{t("emptyTasks")}</div>
@@ -465,7 +523,9 @@
             {#if timerSnap?.kind === "crowbar_90s"}
               <span class="jrm-clock tabular">{fmtClock(timerSnap.remaining_secs)}</span>
             {:else}
-              <button type="button" class="jrm-mini" onclick={() => void startTimer("crowbar_90s")}>⏱ 90с</button>
+              <button type="button" class="jrm-mini" onclick={() => void startTimer("crowbar_90s")}>
+                {isEn() ? "Start 90s" : "Старт 90с"}
+              </button>
             {/if}
           </div>
           <form class="jrm-inline-form" onsubmit={(e) => void submitDump(e)}>
@@ -478,20 +538,48 @@
           <h4>{isEn() ? "2. Quick triage of remaining Focus Today" : "2. Остатки «Главных на сегодня»"}</h4>
           <div class="jrm-list">
             {#each mustItems.slice(0, 8) as it (it.uid)}
-              <div class="jrm-row">
-                <span class="truncate jrm-row-title">{it.title}</span>
-                <button type="button" class="jrm-mini" onclick={async () => { await store.toggleComplete(it.uid); await hydrate(); }}>✓</button>
-                <button
-                  type="button"
-                  class="jrm-mini"
-                  onclick={async () => {
-                    mustItems = mustItems.filter((x) => x.uid !== it.uid);
-                    await api.moveItemJediBox(it.uid, "can_week");
-                    await store.refreshAfterMutation(it.uid, false, true);
-                  }}
-                >→ {isEn() ? "Wk" : "Нед"}</button>
-                <button type="button" class="jrm-mini" onclick={async () => { await api.moveItemJediBox(it.uid, "later", Date.now() + 7 * 86_400_000); await hydrate(); await store.refreshAfterMutation(it.uid); }}>+7д</button>
-                <button type="button" class="jrm-mini" onclick={async () => { await api.setItemStatus(it.uid, "cancelled"); await hydrate(); await store.refreshAfterMutation(it.uid); }} title={t("jediForgiveWontDo")}>🕊️</button>
+              {@const pTitle = it.parent_uid ? parentTitleMap.get(it.parent_uid) : null}
+              <div class="jrm-row wrap-acts">
+                <div class="jrm-row-text">
+                  <span class="truncate jrm-row-title">{it.title}</span>
+                  {#if pTitle}<span class="jrm-parent truncate">← {pTitle}</span>{/if}
+                </div>
+                <div class="jrm-row-btns">
+                  <button type="button" class="jrm-mini" title={isEn() ? "Mark done" : "Отметить выполненной"} onclick={async () => { await store.toggleComplete(it.uid); await hydrate(); }}>
+                    {isEn() ? "Done" : "Выполнено"}
+                  </button>
+                  <button
+                    type="button"
+                    class="jrm-mini"
+                    title={isEn() ? "Move to This Week" : "Перенести в «На этой неделе»"}
+                    onclick={async () => {
+                      mustItems = mustItems.filter((x) => x.uid !== it.uid);
+                      await api.moveItemJediBox(it.uid, "can_week");
+                      await store.refreshAfterMutation(it.uid, false, true);
+                    }}
+                  >{isEn() ? "To week" : "На неделю"}</button>
+                  <button
+                    type="button"
+                    class="jrm-mini"
+                    title={isEn() ? "Defer for 7 days into Later" : "Отложить на 7 дней в «Позже»"}
+                    onclick={async () => {
+                      mustItems = mustItems.filter((x) => x.uid !== it.uid);
+                      await api.moveItemJediBox(it.uid, "later", Date.now() + 7 * 86_400_000);
+                      await store.refreshAfterMutation(it.uid, false, true);
+                      store.showToast(isEn() ? "Moved to Later (+7 days)" : "Отложено в «Позже» (+7 дней)");
+                    }}
+                  >{isEn() ? "Later (1w)" : "Отложить на 1 нед"}</button>
+                  <button
+                    type="button"
+                    class="jrm-mini"
+                    title={isEn() ? "Cancel without deleting (Won't Do)" : "Отменить без удаления («Не буду»)"}
+                    onclick={async () => {
+                      await api.setItemStatus(it.uid, "cancelled");
+                      await hydrate();
+                      await store.refreshAfterMutation(it.uid);
+                    }}
+                  >{isEn() ? "Cancel" : "Отменить"}</button>
+                </div>
               </div>
             {:else}
               <div class="jrm-muted">✓ {isEn() ? "All clear for today!" : "На сегодня всё чисто!"}</div>
@@ -520,11 +608,33 @@
               <button type="button" class="jrm-step-p" class:active={weeklyStep === s} onclick={() => (weeklyStep = s)}>{s}</button>
             {/each}
           </div>
-          {#if timerSnap?.kind === "review_15m"}
-            <span class="jrm-clock tabular">{fmtClock(timerSnap.remaining_secs)}</span>
-          {:else}
-            <button type="button" class="jrm-mini" onclick={() => void startTimer("review_15m")}>⏱ 15м</button>
-          {/if}
+          <div class="jrm-timer-ctrl">
+            <span class="jrm-clock tabular">
+              {timerSnap?.kind === "review_15m"
+                ? fmtClock(timerSnap.remaining_secs)
+                : reviewPausedSecs !== null
+                  ? fmtClock(reviewPausedSecs)
+                  : "15:00"}
+            </span>
+            {#if timerSnap?.kind === "review_15m"}
+              <button type="button" class="jrm-mini" onclick={() => void pauseReviewTimer()}>
+                {isEn() ? "Pause" : "Пауза"}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="jrm-mini"
+                onclick={() => void startTimer("review_15m", reviewPausedSecs ?? 900)}
+              >
+                {reviewPausedSecs !== null ? (isEn() ? "Resume" : "Продолжить") : (isEn() ? "Start" : "Старт")}
+              </button>
+            {/if}
+            {#if timerSnap?.kind === "review_15m" || reviewPausedSecs !== null}
+              <button type="button" class="jrm-mini" onclick={() => void resetReviewTimer()}>
+                {isEn() ? "Reset" : "Сброс"}
+              </button>
+            {/if}
+          </div>
         </div>
 
         {#if weeklyTimerDone}
@@ -539,12 +649,29 @@
         <section class="jrm-sec">
           {#if weeklyStep === 1}
             <h4>{isEn() ? `1. Oldest Inbox items (${inboxItems.length})` : `1. Старейшие Входящие (${inboxItems.length})`}</h4>
+            <div class="jrm-muted">
+              {isEn()
+                ? "Sorted oldest-first so nothing sits forgotten. Move real tasks into This Week or mark already finished."
+                : "Показаны самые старые записи сверху: перенесите нужное в «На этой неделе» (уйдёт из Входящих) или отметьте выполненным."}
+            </div>
             <div class="jrm-list">
               {#each inboxItems.slice(0, 6) as it (it.uid)}
-                <div class="jrm-row">
+                <div class="jrm-row wrap-acts">
                   <span class="truncate jrm-row-title">{it.title}</span>
-                  <button type="button" class="jrm-mini" onclick={async () => { await api.moveItemJediBox(it.uid, "can_week"); await hydrate(); await store.refreshAfterMutation(it.uid); }}>→ {isEn() ? "Week" : "На неделю"}</button>
-                  <button type="button" class="jrm-mini" onclick={async () => { await store.toggleComplete(it.uid); await hydrate(); }}>✓</button>
+                  <div class="jrm-row-btns">
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Move out of Inbox into This Week" : "Вывести из Входящих в «На этой неделе»"}
+                      onclick={() => void moveInboxToWeek(it.uid)}
+                    >{isEn() ? "To week" : "На неделю"}</button>
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Mark done" : "Отметить выполненной"}
+                      onclick={async () => { await store.toggleComplete(it.uid); await hydrate(); }}
+                    >{isEn() ? "Done" : "Выполнено"}</button>
+                  </div>
                 </div>
               {:else}
                 <div class="jrm-muted">✨ {isEn() ? "Inbox is empty." : "Входящие пусты."}</div>
@@ -552,16 +679,35 @@
             </div>
           {:else if weeklyStep === 2}
             <h4>{isEn() ? `2. Active projects (${projectsItems.length})` : `2. Активные проекты (${projectsItems.length})`}</h4>
+            <div class="jrm-muted">
+              {isEn()
+                ? "Active non-paused projects. Open to add 1 simple weekly step, or pause for 2 weeks to keep focus light."
+                : "Активные проекты без паузы: откройте, чтобы добавить 1 простой шаг на неделю, или поставьте на паузу на 2 недели."}
+            </div>
             <div class="jrm-list">
               {#each projectsItems.slice(0, 8) as p (p.uid)}
-                <div class="jrm-row">
-                  <span class="truncate jrm-row-title">{p.title}</span>
-                  <button type="button" class="jrm-mini" onclick={() => { closeModal(); store.activeTab = "tasks"; void store.selectItem(p.uid); }}>
-                    {isEn() ? "Open" : "Открыть"}
-                  </button>
-                  <button type="button" class="jrm-mini" onclick={async () => { await api.setItemJediFlags({ uid: p.uid, deferUntilMs: Date.now() + 14 * 86_400_000 }); await hydrate(); await store.refreshAfterMutation(p.uid); }}>
-                    ⏸ 2н
-                  </button>
+                {@const pParent = p.parent_uid ? parentTitleMap.get(p.parent_uid) : null}
+                <div class="jrm-row wrap-acts">
+                  <div class="jrm-row-text">
+                    <span class="truncate jrm-row-title">{p.title}</span>
+                    {#if pParent}<span class="jrm-parent truncate">← {pParent}</span>{/if}
+                  </div>
+                  <div class="jrm-row-btns">
+                    <button type="button" class="jrm-mini" onclick={() => { closeModal(); store.activeTab = "tasks"; void store.selectItem(p.uid); }}>
+                      {isEn() ? "Open" : "Открыть"}
+                    </button>
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Pause project for 2 weeks" : "Отложить проект на паузу на 2 недели"}
+                      onclick={async () => {
+                        await api.setItemJediFlags({ uid: p.uid, deferUntilMs: Date.now() + 14 * 86_400_000 });
+                        await hydrate();
+                        await store.refreshAfterMutation(p.uid);
+                        store.showToast(isEn() ? "Project paused for 2 weeks" : "Проект отложен на 2 нед");
+                      }}
+                    >{isEn() ? "Pause 2 weeks" : "Отложить на 2 нед"}</button>
+                  </div>
                 </div>
               {:else}
                 <div class="jrm-muted">{t("emptyTasks")}</div>
@@ -569,25 +715,82 @@
             </div>
           {:else if weeklyStep === 3}
             <h4>{isEn() ? "3. Calendar: next 14 days" : "3. Календарь на 14 дней вперёд"}</h4>
+            <div class="jrm-muted">
+              {isEn()
+                ? "Timed meetings and hard commitments for the next 2 weeks. Click any entry to open."
+                : "Встречи и задачи с точным временем на ближайшие 2 недели. Нажмите на строку, чтобы открыть."}
+            </div>
             <div class="jrm-list">
               {#each upcomingEvents as ev (ev.startAt + ev.title)}
-                <div class="jrm-row">
+                <button
+                  type="button"
+                  class="jrm-row jrm-row-click"
+                  onclick={() => {
+                    closeModal();
+                    if (ev.itemUid) {
+                      store.activeTab = "tasks";
+                      void store.selectItem(ev.itemUid);
+                    } else {
+                      store.activeTab = "calendar";
+                    }
+                  }}
+                >
                   <span class="jrm-clock tabular">{new Date(ev.startAt).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" })}</span>
                   <span class="truncate jrm-row-title">{ev.title}</span>
-                </div>
+                  <Icon name="chevron-right" size={12} color="var(--ink-muted)" />
+                </button>
               {:else}
                 <div class="jrm-muted">{isEn() ? "No timed events ahead." : "Ближайших встреч со временем нет."}</div>
               {/each}
             </div>
           {:else if weeklyStep === 4}
             <h4>{isEn() ? "4. Three oldest backlog items" : "4. 3 самые старые задачи из «Позже» / «Хвостов»"}</h4>
+            <div class="jrm-muted">
+              {isEn()
+                ? "Oldest open items still sitting in your list. Decide gently: pull to This Week, defer 2 weeks, or cancel."
+                : "Самые старые невыполненные дела. Спокойно решите: вернуть на неделю, отложить на 2 недели или отменить без удаления."}
+            </div>
             <div class="jrm-list">
               {#each (store.jediMetrics?.oldest_prune_candidates ?? []).slice(0, 3) as cand (cand.uid)}
-                <div class="jrm-row">
-                  <span class="truncate jrm-row-title">{cand.title}</span>
-                  <span class="jrm-muted tabular">{cand.age_days}{isEn() ? "d" : "д"}</span>
-                  <button type="button" class="jrm-mini" onclick={async () => { await api.moveItemJediBox(cand.uid, "later", Date.now() + 14 * 86_400_000); await store.refreshJediState(); }}>+14д</button>
-                  <button type="button" class="jrm-mini" onclick={async () => { await api.setItemStatus(cand.uid, "cancelled"); await store.refreshAfterMutation(cand.uid); }}>🕊️</button>
+                {@const candParent = cand.parent_uid ? parentTitleMap.get(cand.parent_uid) : null}
+                <div class="jrm-row wrap-acts">
+                  <div class="jrm-row-text">
+                    <span class="truncate jrm-row-title">{cand.title}</span>
+                    <span class="jrm-parent truncate">
+                      {cand.age_days}{isEn() ? "d old" : " дн."}{candParent ? ` · ← ${candParent}` : ""}
+                    </span>
+                  </div>
+                  <div class="jrm-row-btns">
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Pull into This Week" : "Вернуть в «На этой неделе»"}
+                      onclick={async () => {
+                        await api.moveItemJediBox(cand.uid, "can_week");
+                        await store.refreshAfterMutation(cand.uid, false, true);
+                        store.showToast(isEn() ? "Moved to This Week" : "Перенесено в «На этой неделе»");
+                      }}
+                    >{isEn() ? "To week" : "На неделю"}</button>
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Defer for 2 weeks in Later" : "Отложить на 2 недели в «Позже»"}
+                      onclick={async () => {
+                        await api.moveItemJediBox(cand.uid, "later", Date.now() + 14 * 86_400_000);
+                        await store.refreshAfterMutation(cand.uid, false, true);
+                        store.showToast(isEn() ? "Deferred 2 weeks in Later" : "Отложено на 2 нед в «Позже»");
+                      }}
+                    >{isEn() ? "Defer 2 weeks" : "Отложить на 2 нед"}</button>
+                    <button
+                      type="button"
+                      class="jrm-mini"
+                      title={isEn() ? "Cancel without deleting (Won't Do)" : "Отменить без удаления («Не буду»)"}
+                      onclick={async () => {
+                        await api.setItemStatus(cand.uid, "cancelled");
+                        await store.refreshAfterMutation(cand.uid);
+                      }}
+                    >{isEn() ? "Cancel" : "Отменить"}</button>
+                  </div>
                 </div>
               {:else}
                 <div class="jrm-muted">{t("emptyTasks")}</div>
@@ -611,6 +814,11 @@
           {:else}
             {@const nd = store.jediMetrics?.net_delta_7d}
             <h4>{isEn() ? "6. Weekly summary" : "6. Итоги недели"}</h4>
+            <div class="jrm-muted">
+              {isEn()
+                ? "Compare tasks added vs closed over the last 7 days to keep your load realistic."
+                : "Сравнение добавленных и закрытых задач за последние 7 дней помогает не копить перегруз."}
+            </div>
             {#if nd}
               <div class="jrm-summary-grid">
                 <div class="jrm-stat"><span>{isEn() ? "Added (7d)" : "Добавлено (7д)"}</span><strong class="tabular">{nd.created_7d}</strong></div>
@@ -620,7 +828,7 @@
             {/if}
             <div class="jrm-cta-row">
               <button type="button" class="jrm-btn pri" onclick={() => void markWeeklyComplete()}>
-                ✓ {isEn() ? "Complete weekly review" : "Завершить обзор недели"}
+                {isEn() ? "Complete weekly review" : "Завершить обзор недели"}
               </button>
               {#if aiReady}
                 <button
@@ -628,7 +836,15 @@
                   class="jrm-btn"
                   onclick={() => {
                     closeModal();
-                    store.openAiPanel("statistics", null, t("statistics"));
+                    store.openAiPanel(
+                      "statistics",
+                      null,
+                      isEn() ? "Weekly summary" : "Итоги недели",
+                      isEn()
+                        ? "Review my weekly balance (inflow vs outflow over 7 days) and backlog age. Give 2–3 calm, practical suggestions for next week."
+                        : "Разбери итоги недели: баланс притока и оттока за 7 дней и возраст задач. Дай 2–3 спокойные практичные рекомендации на следующую неделю.",
+                      false,
+                    );
                   }}
                 >{t("jediWithAiBtn")}</button>
               {/if}
@@ -662,7 +878,7 @@
     padding: 12px;
   }
   .jrm-card {
-    width: min(600px, 100%);
+    width: min(640px, 100%);
     max-height: 90dvh;
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
@@ -730,6 +946,7 @@
   }
   .jrm-sec h4 { margin: 0; font-size: 13px; color: var(--ink-primary); }
   .jrm-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .jrm-muted { font-size: 12px; color: var(--ink-muted); line-height: 1.4; }
   .jrm-energy-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .jrm-chip {
     padding: 7px 14px;
@@ -754,7 +971,7 @@
     font-size: 12px;
     color: var(--ink-primary);
   }
-  .jrm-list { display: flex; flex-direction: column; gap: 4px; max-height: 36dvh; overflow-y: auto; }
+  .jrm-list { display: flex; flex-direction: column; gap: 5px; max-height: 36dvh; overflow-y: auto; }
   .jrm-row {
     display: flex;
     align-items: center;
@@ -765,8 +982,15 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     font-size: 12.5px;
+    color: var(--ink-primary);
   }
+  .jrm-row.wrap-acts { flex-wrap: wrap; justify-content: space-between; }
+  .jrm-row-click { width: 100%; text-align: left; cursor: pointer; }
+  .jrm-row-click:hover { border-color: var(--accent-border); }
+  .jrm-row-text { flex: 1; min-width: 150px; display: flex; flex-direction: column; gap: 1px; }
   .jrm-row-title { flex: 1; min-width: 0; color: var(--ink-primary); }
+  .jrm-parent { font-size: 11px; color: var(--ink-muted); }
+  .jrm-row-btns { display: inline-flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; }
   .jrm-mini {
     padding: 3px 8px;
     border-radius: 6px;
@@ -802,6 +1026,7 @@
     color: #22c55e;
   }
   .jrm-weekly-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .jrm-timer-ctrl { display: inline-flex; align-items: center; gap: 6px; }
   .jrm-step-pills { display: flex; gap: 4px; }
   .jrm-step-p {
     width: 26px;
@@ -853,12 +1078,14 @@
     font-weight: 500;
     cursor: pointer;
   }
+  .jrm-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
   .jrm-btn.pri {
     background: var(--btn-primary-bg);
     border-color: var(--btn-primary-border);
     color: var(--btn-primary-fg);
     font-weight: 600;
   }
-  .jrm-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .jrm-muted { font-size: 12px; color: var(--ink-muted); }
 </style>

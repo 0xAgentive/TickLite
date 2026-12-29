@@ -139,12 +139,15 @@
     return "wide";
   });
   let isCompactLayout = $derived(layoutTier === "drawer");
+  let aiReplaceDetail = $derived(
+    store.aiPanelOpen && !isAiOverlay && !isCompactLayout && store.activeTab === "tasks",
+  );
   let navCollapsed = $derived(
     navCollapsedManual !== null ? navCollapsedManual : layoutTier !== "wide",
   );
   let sidebarOccupiedW = $derived(navCollapsed ? RAIL_W : effectiveSidebarWidth);
   let hasInlineDetail = $derived(
-    !isCompactLayout && !store.detailDismissed && Boolean(store.selectedDetail),
+    !isCompactLayout && !aiReplaceDetail && !store.detailDismissed && Boolean(store.selectedDetail),
   );
   let effectiveListWidth = $derived.by(() => {
     if (!hasInlineDetail) return listWidth;
@@ -896,7 +899,7 @@
           needsWcTop={isTauriRuntime() && platform.caps.is_desktop && isCompactLayout && !store.mobileDetailOpen && !store.aiPanelOpen}
         />
       {/if}
-      {#if !isCompactLayout}
+      {#if !isCompactLayout && !aiReplaceDetail}
         {#if !store.detailDismissed && store.selectedDetail}
           {#if !detailExpanded}
             <ResizeHandle onDelta={updateListWidth} onReset={resetListWidth} label={store.appPrefs.language === "en" ? "Task list width" : "Ширина списка задач"} />
@@ -934,7 +937,11 @@
     {/if}
     {#if store.aiPanelOpen && lazyComps.AiAgentPanel}
       {@const AiComp = lazyComps.AiAgentPanel}
-      <AiComp overlayMode={isAiOverlay} />
+      <AiComp
+        overlayMode={isAiOverlay}
+        replaceDetailMode={aiReplaceDetail}
+        onSwitchToDetail={() => (store.aiPanelOpen = false)}
+      />
     {/if}
   </main>
 

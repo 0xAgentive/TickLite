@@ -260,6 +260,12 @@
   {:else if name === "panel-top"}
     <rect x="3" y="4" width="18" height="16" rx="2" />
     <line x1="3" y1="9" x2="21" y2="9" />
+  {:else if name === "jedi"}
+    <path d="M19.5 4.5L10.2 13.8" stroke-width="2.1" />
+    <path d="M19.5 4.5L10.2 13.8" stroke-width="0.9" opacity="0.55" />
+    <path d="M7.2 12.6L11.4 16.8" />
+    <path d="M9.1 14.9L4.7 19.3" stroke-width="2.2" />
+    <circle cx="5.2" cy="5.6" r="1.2" fill={color} stroke="none" />
   {/if}
 </svg>
 

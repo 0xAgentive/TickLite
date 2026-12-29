@@ -621,8 +621,8 @@
           class="st-num"
           style="width:76px"
           type="text"
-          value={store.appPrefs.jedi_ritual_weekly_time ?? "18:00"}
-          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_time: (e.currentTarget as HTMLInputElement).value.trim() || "18:00" })}
+          value={store.appPrefs.jedi_ritual_weekly_time ?? "19:00"}
+          onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_time: (e.currentTarget as HTMLInputElement).value.trim() || "19:00" })}
         />
       </div>
     </div>

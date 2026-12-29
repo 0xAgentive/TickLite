@@ -215,6 +215,7 @@ export interface SidebarCountsDto {
   next_7_days: number;
   all_open: number;
   notes: number;
+  later?: number;
   completed: number;
   cancelled: number;
   trash: number;
@@ -1644,6 +1645,7 @@ export type SmartView =
   | { kind: "next7_days" }
   | { kind: "all_open" }
   | { kind: "projects" }
+  | { kind: "later" }
   | { kind: "notes" }
   | { kind: "completed" }
   | { kind: "cancelled" }
@@ -1821,7 +1823,7 @@ export function defaultAppPrefs(): AppPrefsDto {
     jedi_ritual_morning_time: "09:00",
     jedi_ritual_weekly_ping_enabled: false,
     jedi_ritual_weekly_day: 0,
-    jedi_ritual_weekly_time: "18:00",
+    jedi_ritual_weekly_time: "19:00",
   };
 }
 
@@ -4269,6 +4271,7 @@ export interface JediPruneCandidateDto {
   uid: string;
   title: string;
   list_name: string | null;
+  parent_uid?: string | null;
   age_days: number;
   is_green: boolean;
   priority: string;

@@ -248,14 +248,16 @@
       ]);
       const candidates: Array<{ title: string; startMs: number }> = [];
       for (const it of items) {
-        if (it.all_day || !it.due_at) continue;
-        const ms = Date.parse(it.due_at);
-        if (!Number.isNaN(ms) && ms > nowMs) candidates.push({ title: it.title, startMs: ms });
+        if (it.status !== "open" || it.kind === "note" || it.all_day) continue;
+        const raw = it.start_at || it.due_at;
+        if (!raw) continue;
+        const ms = Date.parse(raw);
+        if (!Number.isNaN(ms) && ms > nowMs && ms <= endMs) candidates.push({ title: it.title, startMs: ms });
       }
       for (const ev of ext) {
         if (ev.all_day || !ev.start_at) continue;
         const ms = Date.parse(ev.start_at);
-        if (!Number.isNaN(ms) && ms > nowMs) candidates.push({ title: ev.title, startMs: ms });
+        if (!Number.isNaN(ms) && ms > nowMs && ms <= endMs) candidates.push({ title: ev.title, startMs: ms });
       }
       candidates.sort((a, b) => a.startMs - b.startMs);
       const first = candidates[0];
@@ -293,9 +295,14 @@
     }
   }
 
+  let meetingHintInterval: ReturnType<typeof setInterval> | null = null;
+
   onMount(() => {
     void hydrateJediPomoState();
     void refreshNextMeetingHint();
+    meetingHintInterval = setInterval(() => {
+      if (active && jediEnabled) void refreshNextMeetingHint();
+    }, 60_000);
     if (isTauriRuntime()) {
       void listen<JediTimerSnapshotDto>("jedi:timer_tick", (ev) => {
         const s = ev.payload;
@@ -330,6 +337,7 @@
   onDestroy(() => {
     jediPomoDisposed = true;
     clearTimeout(pickerFtsTimer);
+    if (meetingHintInterval) clearInterval(meetingHintInterval);
     if (relaxAutoHandle) clearInterval(relaxAutoHandle);
     unlistenJediTick?.();
     unlistenJediDone?.();
@@ -966,11 +974,14 @@
             <button
               type="button"
               class="jdc-hint"
-              onclick={() => void setPomoDurationMins(nextMeetingHint!.recMins)}
+              onclick={async () => {
+                const m = nextMeetingHint!.recMins;
+                store.focus = await api.focusAction("start_focus", undefined, undefined, m * 60);
+              }}
             >
-              ⏳ {isEn()
-                ? `${nextMeetingHint.minsAway}m to "${nextMeetingHint.title}" — ${nextMeetingHint.recMins}m?`
-                : `До «${nextMeetingHint.title}» ${nextMeetingHint.minsAway}м — ${nextMeetingHint.recMins}м Помо?`}
+              {isEn()
+                ? `Meeting "${nextMeetingHint.title}" in ${nextMeetingHint.minsAway}m · Start [${nextMeetingHint.recMins}m]`
+                : `Через ${nextMeetingHint.minsAway} мин встреча «${nextMeetingHint.title}» · Запустить [${nextMeetingHint.recMins}м]`}
             </button>
           {/if}
         </div>

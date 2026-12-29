@@ -1001,6 +1001,13 @@
     return 0;
   }
 
+  let jediLaterItems = $derived.by(() => {
+    const base = [...mergedItems];
+    const { sort_by, sort_dir } = store.viewPrefs;
+    if (sort_by === "default") return base;
+    return base.sort((a, b) => compareTaskItems(a, b, sort_by, sort_dir));
+  });
+
   let sortedItems = $derived.by(() => {
     const visibleIds = new Set(mergedItems.map((x) => x.uid));
     const attachedChildIds = new Set<string>();
@@ -1389,6 +1396,8 @@
       store.openAiPanel("overdue", null, title);
     } else if (v.kind === "projects") {
       store.openAiPanel("projects", null, title);
+    } else if (v.kind === "later") {
+      store.openAiPanel("later", null, title);
     } else if (v.kind === "notes") {
       store.openAiPanel("notes", null, title);
     } else if (v.kind === "list") {
@@ -1770,6 +1779,7 @@
 
   // Jedi Edition Iteration 1 — calm Monkey View & Projects helpers
   let jediProjectsActive = $derived(jediEnabled && store.currentView.kind === "projects");
+  let jediLaterActive = $derived(jediEnabled && store.currentView.kind === "later");
   let jediMustLimit = $derived(Math.max(1, store.appPrefs.jedi_must_today_limit ?? 3));
   let jediMedian = $derived(store.jediMetrics?.median_30d ?? jediMustLimit);
   let jediVacationMode = $derived(Boolean(store.appPrefs.jedi_vacation_mode));
@@ -1804,7 +1814,7 @@
 
   function openPick3Overlay() {
     const next: Record<string, boolean> = {};
-    for (const it of jediBuckets.mustToday.slice(0, jediMustLimit)) {
+    for (const it of jediPick3Pool.slice(0, jediMustLimit)) {
       next[it.uid] = true;
     }
     jediPick3Selected = next;
@@ -1812,7 +1822,7 @@
   }
 
   async function applyPick3Selection() {
-    const toMove = jediBuckets.mustToday.filter((it) => !jediPick3Selected[it.uid]);
+    const toMove = jediPick3Pool.filter((it) => !jediPick3Selected[it.uid]);
     jediPick3Open = false;
     for (const it of toMove) {
       await api.moveItemJediBox(it.uid, "can_week");
@@ -1920,7 +1930,11 @@
     } catch {
       lastWeeklyMs = 0;
     }
-    if (Date.now() - lastWeeklyMs >= 7 * 86_400_000) {
+    const weeklyDayPref = store.appPrefs.jedi_ritual_weekly_day ?? 0;
+    const isWeeklyDay = new Date().getDay() === weeklyDayPref;
+    const weeklyOverdue = lastWeeklyMs > 0 && Date.now() - lastWeeklyMs >= 7 * 86_400_000;
+    const weeklyDoneToday = lastWeeklyMs > 0 && localIsoDate(new Date(lastWeeklyMs)) === store.todayKey;
+    if (!weeklyDoneToday && (isWeeklyDay || weeklyOverdue)) {
       const inboxCnt = store.jediMetrics?.inbox_days.count ?? 0;
       const projCnt = store.jediMetrics?.active_projects_count ?? 0;
       return {
@@ -2044,8 +2058,16 @@
     return { mustToday, canWeek, tails, top3 };
   });
 
+  let jediPick3Pool = $derived(
+    jediBuckets.mustToday.filter(
+      (it) => !it.is_project && (it.subtask_active ?? Math.max(0, it.subtask_total - it.subtask_done)) === 0,
+    ),
+  );
+
   let jediRadishOverlaps = $derived(
-    jediRadishItem ? checkRadishOverlap(jediRadishItem.title, jediRadishDraft) : [],
+    jediRadishItem && jediRadishDraft.trim().length >= 3
+      ? checkRadishOverlap(jediRadishItem.title, jediRadishDraft)
+      : [],
   );
 
   function jediNeedsRadish(item: ItemSummaryDto): boolean {
@@ -2057,8 +2079,8 @@
     const parsed = parseBracketStep(item.title);
     jediRadishItem = item;
     jediRadishBracketMode = Boolean(parsed);
-    jediRadishDraft = parsed ? parsed.step : item.title;
-    jediRadishGoal = parsed ? parsed.goal : "";
+    jediRadishDraft = "";
+    jediRadishGoal = parsed ? parsed.goal : item.title;
   }
 
   function openJediBracketAdvance(item: ItemSummaryDto, e?: MouseEvent) {
@@ -2094,10 +2116,14 @@
     }
   }
 
-  function askAiRadish(item: ItemSummaryDto) {
+  async function askAiRadish(item: ItemSummaryDto) {
+    const title = item.title;
     jediRadishItem = null;
-    store.selectItem(item.uid);
-    store.openAiPanel("task", item.uid, item.title);
+    await store.selectItem(item.uid);
+    const prompt = isEn()
+      ? `Suggest 3 simple, concrete 10–15 minute physical first steps to start the task "${title}". Keep wording plain and actionable — no jargon.`
+      : `Предложи 3 простых, конкретных физических первых шага на 10–15 минут, чтобы легко начать задачу «${title}». Без книжного жаргона.`;
+    store.openAiPanel("task", item.uid, title, prompt, true);
   }
 
   async function toggleJediNoListDay() {
@@ -2879,6 +2905,13 @@
     </div>
   {/if}
 
+  {#if jediLaterActive}
+    <div class="jedi-top-banner jedi-proj-explain">
+      <div><strong>{t("jediLaterView")} ({sortedItems.length})</strong></div>
+      <div class="jedi-quiet-hint">{t("jediLaterViewHint")}</div>
+    </div>
+  {/if}
+
   {#if jediEnabled && store.currentView.kind === "inbox" && !store.loadingItems && mergedItems.filter((i) => i.status === "open" && i.kind !== "note").length === 0}
     <div class="jedi-top-banner" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;color: var(--ok, #22c55e); border-color: rgba(34, 197, 94, 0.35);">
       <span>{t("jediInboxZeroBanner")}</span>
@@ -3336,6 +3369,63 @@
           {/if}
         </section>
       {/if}
+    </div>
+  {:else if jediLaterActive}
+    <div class="jedi-monkey-scroll">
+      <section class="jedi-bucket">
+        {#each jediLaterItems as item (item.uid)}
+          {@const parentTitle = item.parent_uid ? jediTitleByUid.get(item.parent_uid) : null}
+          <div
+            class="jedi-task-row"
+            class:selected={store.selectedUid === item.uid}
+            role="button"
+            tabindex="0"
+            onclick={() => store.selectItem(item.uid)}
+            onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              store.contextMenu = { x: e.clientX, y: e.clientY, item };
+            }}
+          >
+            <button
+              type="button"
+              class="ui-chk chk"
+              style="border-color: {prioColor(item.priority)};"
+              onclick={(e) => { e.stopPropagation(); void store.toggleComplete(item.uid); }}
+              aria-label={t("complete")}
+            ></button>
+            <div class="jedi-row-body">
+              <div class="jedi-row-title-line">
+                <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  {#if parentTitle}
+                    <span class="jedi-parent-crumb truncate">← {parentTitle}</span>
+                  {/if}
+                  {#if item.defer_until}
+                    <span class="jedi-parent-crumb tabular">
+                      {isEn() ? "Until" : "До"} {new Date(item.defer_until).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" })}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            </div>
+            <div class="jedi-row-acts">
+              <button
+                type="button"
+                class="jedi-mini-act"
+                onclick={(e) => void jediMoveBox(item.uid, "can_week", e)}
+              >{t("jediToWeek")}</button>
+              <button
+                type="button"
+                class="jedi-mini-act hover-show promote"
+                onclick={(e) => void jediMoveBox(item.uid, "must_today", e)}
+              >{t("jediPromoteToMust")}</button>
+            </div>
+          </div>
+        {:else}
+          <div class="jedi-quiet-hint">{isEn() ? "No deferred tasks right now." : "Отложенных задач сейчас нет."}</div>
+        {/each}
+      </section>
     </div>
   {:else if isNoteListView && activeListObj && store.viewPrefs.group_by === "none"}
     <NoteFolderTree listUid={activeListObj.uid} items={sortedItems} />
@@ -4032,20 +4122,42 @@
           <strong>✎ {t("jediRadishBtn")}</strong>
           <button type="button" class="jedi-mini-act" onclick={() => (jediRadishItem = null)}><Icon name="close" size={14} /></button>
         </div>
-        <div class="jedi-quiet-hint">{t("jediRadishHint")}</div>
-        <input class="jedi-radish-inp" type="text" bind:value={jediRadishDraft} placeholder={t("jediQuickAddPlaceholder")} autofocus />
+        <div class="jedi-orig-title">
+          <span class="jedi-quiet-hint">{isEn() ? "Original task:" : "Исходная задача:"}</span>
+          <strong>{jediRadishItem.title}</strong>
+        </div>
+        <input
+          class="jedi-radish-inp"
+          type="text"
+          bind:value={jediRadishDraft}
+          placeholder={isEn() ? "e.g. call, open file, jot 3 bullets…" : "Например: позвонить, открыть файл, написать 3 тезиса…"}
+          autofocus
+        />
+        <label class="jedi-radish-chk">
+          <input
+            type="checkbox"
+            checked={jediRadishBracketMode}
+            onchange={(e) => {
+              const checked = (e.currentTarget as HTMLInputElement).checked;
+              jediRadishBracketMode = checked;
+              if (checked && !jediRadishGoal.trim() && jediRadishItem) {
+                jediRadishGoal = jediRadishItem.title;
+              }
+            }}
+          />
+          <span>{t("jediRadishBracket")}</span>
+        </label>
         {#if jediRadishBracketMode}
-          <input class="jedi-radish-inp" type="text" bind:value={jediRadishGoal} placeholder={isEn() ? "Goal in brackets..." : "Цель в скобках..."} />
+          <input class="jedi-radish-inp" type="text" bind:value={jediRadishGoal} placeholder={isEn() ? "Goal in brackets..." : "Конечная цель в скобках..."} />
         {/if}
-        {#if jediRadishOverlaps.length > 0}
+        {#if jediRadishDraft.trim().length >= 3 && jediRadishOverlaps.length > 0}
           <div class="jedi-overlap-warn">{t("jediRadishOverlap")} {jediRadishOverlaps.join(", ")}</div>
         {/if}
         <div class="jedi-ov-acts">
-          <button type="button" class="jedi-triage-btn" onclick={() => (jediRadishBracketMode = !jediRadishBracketMode)}>{t("jediRadishBracket")}</button>
           {#if jediAiReady}
             <button type="button" class="jedi-triage-btn" onclick={() => askAiRadish(jediRadishItem!)}>{t("jediRadishAi3")}</button>
           {/if}
-          <button type="button" class="jedi-triage-btn pri" onclick={() => void saveJediRadish()}>{t("jediRadishReplace")}</button>
+          <button type="button" class="jedi-triage-btn pri" disabled={!jediRadishDraft.trim()} onclick={() => void saveJediRadish()}>{t("jediRadishReplace")}</button>
         </div>
       </div>
     </div>
@@ -4070,7 +4182,8 @@
             : "Неотмеченные дела спокойно переедут в «На этой неделе» (ничего не удалится)."}
         </div>
         <div class="jedi-pick3-list">
-          {#each jediBuckets.mustToday as it (it.uid)}
+          {#each jediPick3Pool as it (it.uid)}
+            {@const pTitle = it.parent_uid ? jediTitleByUid.get(it.parent_uid) : null}
             <label class="jedi-pick3-row">
               <input
                 type="checkbox"
@@ -4080,7 +4193,10 @@
                   jediPick3Selected = { ...jediPick3Selected, [it.uid]: ch };
                 }}
               />
-              <span class="truncate">{it.is_green ? "🟢 " : ""}{it.title}</span>
+              <span style="display:flex;flex-direction:column;min-width:0;flex:1;">
+                <span class="truncate">{it.is_green ? "🟢 " : ""}{it.title}</span>
+                {#if pTitle}<span class="jedi-parent-crumb truncate">← {pTitle}</span>{/if}
+              </span>
             </label>
           {/each}
         </div>
@@ -4542,6 +4658,10 @@
     background: var(--bg-interactive);
     color: var(--ink-primary);
   }
+  .jedi-triage-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
   .jedi-triage-btn.pri {
     background: var(--btn-primary-bg);
     border-color: var(--btn-primary-border);
@@ -4592,9 +4712,28 @@
   }
   .jedi-ov-acts { display: flex; justify-content: flex-end; gap: 6px; }
   .jedi-ov-acts.wrap { flex-wrap: wrap; justify-content: flex-start; }
+  .jedi-orig-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-void);
+    border: 1px solid var(--border-subtle);
+    font-size: 13px;
+    color: var(--ink-primary);
+  }
+  .jedi-radish-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
   .task-pane {
     flex: 1;
-    min-width: 280px;
+    min-width: 320px;
     display: flex;
     flex-direction: column;
     background: var(--bg-canvas);
@@ -4604,6 +4743,10 @@
   .task-pane.fluid {
     flex: 1 1 0%;
     width: auto;
+    min-width: 320px;
+  }
+  :global(html.is-mobile-ui) .task-pane,
+  :global(html.is-mobile-ui) .task-pane.fluid {
     min-width: 0;
   }
   .pane-header {

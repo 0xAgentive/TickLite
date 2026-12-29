@@ -941,7 +941,7 @@
       aria-pressed={(store.appPrefs.jedi_mode ?? "off") !== "off"}
       title={`${t("jediEdition")}: ${(store.appPrefs.jedi_mode ?? "off") !== "off" ? (isEn() ? "ON (click to turn off · right-click: settings)" : "ВКЛ (клик — выключить · ПКМ — настройки)") : (isEn() ? "OFF (click to enable · right-click: settings)" : "ВЫКЛ (клик — включить · ПКМ — настройки)")}`}
     >
-      <Icon name="sun" size={18} />
+      <Icon name="jedi" size={18} />
     </button>
 
     <div class="rail-spacer"></div>
@@ -1203,6 +1203,18 @@
               >
                 <span class="nav-label"><Icon name="folder" size={15} /> <span>{t("jediProjects")}</span></span>
                 {#if !hideSidebarCounts}<span class="count tabular">{store.jediMetrics?.active_projects_count ?? 0}</span>{/if}
+              </button>
+            {/if}
+            {#if jediEnabled && isSmartVisible("later", store.sidebar?.later ?? 0)}
+              <button
+                class="nav-item"
+                class:active={isViewActive({ kind: "later" })}
+                onclick={() => openTasksView({ kind: "later" })}
+                oncontextmenu={(e) => openSidebarCtx(e, { kind: "smart", view: { kind: "later" }, token: "later", label: t("jediLaterView") })}
+                title={t("jediLaterViewHint")}
+              >
+                <span class="nav-label"><Icon name="archive" size={15} /> <span>{t("jediLaterView")}</span></span>
+                {#if !hideSidebarCounts}<span class="count tabular">{store.sidebar?.later ?? 0}</span>{/if}
               </button>
             {/if}
             {#if store.appPrefs.enabled_modules.notes && isSmartVisible("notes", store.sidebar?.notes ?? 0)}

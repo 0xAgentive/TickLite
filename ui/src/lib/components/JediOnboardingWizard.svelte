@@ -1,34 +1,54 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type ItemSummaryDto, type JediMigrationHintDto } from "../api";
+  import { api, type JediMigrationHintDto, type ListDto } from "../api";
   import { isEn, t } from "../i18n.svelte";
   import { store } from "../store.svelte";
   import Icon from "./Icon.svelte";
 
-  let step = $state<1 | 2 | 3 | 4>(1);
+  let step = $state<1 | 2>(1);
   let busy = $state(false);
   let hint = $state<JediMigrationHintDto | null>(null);
-  let todayItems = $state<ItemSummaryDto[]>([]);
-  let selectedKeep = $state<Record<string, boolean>>({});
-  let pickedGreenUid = $state<string | null>(null);
+  let selectedLists = $state<Record<string, boolean>>({});
+  let applyGreenTags = $state(true);
   let hasFreshHabit = $state(false);
   let quietAlarms = $derived(store.appPrefs.jedi_quiet_alarms !== false);
-  let limit = $derived(Math.max(1, store.appPrefs.jedi_must_today_limit ?? 3));
+
+  let detectedLists = $derived.by(() => {
+    if (!hint) return [] as Array<{ list: ListDto; role: "incubator" | "waiting" | "people_agenda"; roleLabel: string }>;
+    const byUid = new Map((store.sidebar?.lists ?? []).map((l) => [l.uid, l]));
+    const out: Array<{ list: ListDto; role: "incubator" | "waiting" | "people_agenda"; roleLabel: string }> = [];
+    const seen = new Set<string>();
+    const pushAll = (uids: string[], role: "incubator" | "waiting" | "people_agenda", roleLabel: string) => {
+      for (const uid of uids) {
+        if (seen.has(uid)) continue;
+        seen.add(uid);
+        const list = byUid.get(uid);
+        if (list) out.push({ list, role, roleLabel });
+      }
+    };
+    pushAll(hint.incubator_list_uids, "incubator", isEn() ? "Incubator" : "Инкубатор");
+    pushAll(hint.waiting_list_uids, "waiting", isEn() ? "Waiting" : "Ожидание");
+    pushAll(hint.people_list_uids, "people_agenda", isEn() ? "People" : "По людям");
+    return out;
+  });
 
   async function hydrate() {
     busy = true;
     try {
-      const [h, items] = await Promise.all([
-        api.detectJediMigrationHint().catch(() => null),
-        api.querySmartView({ kind: "today" }, 200, 0).catch(() => [] as ItemSummaryDto[]),
-      ]);
+      const h = await api.detectJediMigrationHint().catch(() => null);
       hint = h;
-      const openTasks = items.filter((i) => i.status === "open" && i.kind !== "note" && !i.is_project && !i.list_uid.startsWith("inbox"));
-      todayItems = openTasks;
-      const keep: Record<string, boolean> = {};
-      for (const it of openTasks.slice(0, limit)) keep[it.uid] = true;
-      selectedKeep = keep;
-      pickedGreenUid = openTasks.find((i) => i.is_green)?.uid ?? null;
+      if (h) {
+        const initSel: Record<string, boolean> = {};
+        for (const uid of [
+          ...h.incubator_list_uids,
+          ...h.waiting_list_uids,
+          ...h.people_list_uids,
+        ]) {
+          initSel[uid] = true;
+        }
+        selectedLists = initSel;
+        applyGreenTags = h.green_tag_count > 0;
+      }
       hasFreshHabit = store.habits.some(
         (hb) => hb.jedi_kind === "indicator" && /свеж|refresh|rested/i.test(hb.name),
       );
@@ -57,50 +77,37 @@
   async function applyStep1Migration() {
     busy = true;
     try {
-      const res = await api.applyJediMigrationHint(true, true);
+      let updatedLists = 0;
+      for (const entry of detectedLists) {
+        if (!selectedLists[entry.list.uid]) continue;
+        await api.saveListFull({
+          uid: entry.list.uid,
+          name: entry.list.name,
+          color: entry.list.color ?? null,
+          kind: entry.list.kind === "note" ? "note" : "task",
+          view_mode: (entry.list.view_mode as "list" | "kanban" | "timeline") ?? "list",
+          icon: entry.list.icon ?? null,
+          folder_name: entry.list.folder_name ?? null,
+          smart_list_visibility: "hide",
+          list_role: entry.role,
+          is_work_scope: Boolean(entry.list.is_work_scope),
+        });
+        updatedLists += 1;
+      }
+      let updatedItems = 0;
+      if (applyGreenTags && (hint?.green_tag_count ?? 0) > 0) {
+        const res = await api.applyJediMigrationHint(false, true);
+        updatedItems = res.updated_items;
+      }
       await store.saveAppPrefs({ jedi_migration_prompt_dismissed: true });
       await store.refreshSidebar();
       await store.refreshJediState();
       hint = null;
       store.showToast(
         isEn()
-          ? `Updated ${res.updated_lists} list(s), ${res.updated_items} task(s)`
-          : `Обновлено списков: ${res.updated_lists}, задач: ${res.updated_items}`,
+          ? `Updated ${updatedLists} list(s), ${updatedItems} goal task(s)`
+          : `Обновлено списков: ${updatedLists}, задач «К цели»: ${updatedItems}`,
       );
-    } catch (err) {
-      store.showToast(String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function applyStep2Trim() {
-    const toMove = todayItems.filter((it) => !selectedKeep[it.uid]);
-    if (toMove.length === 0) {
-      step = 3;
-      return;
-    }
-    busy = true;
-    try {
-      for (const it of toMove) {
-        await api.moveItemJediBox(it.uid, "can_week");
-      }
-      await store.refreshAfterMutation(store.selectedUid, false, true);
-      todayItems = todayItems.filter((it) => selectedKeep[it.uid]);
-      step = 3;
-    } catch (err) {
-      store.showToast(String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function pickMorningGreen(uid: string) {
-    busy = true;
-    try {
-      await api.setItemJediFlags({ uid, isGreen: true });
-      pickedGreenUid = uid;
-      await store.refreshAfterMutation(uid, false, true);
     } catch (err) {
       store.showToast(String(err));
     } finally {
@@ -154,7 +161,7 @@
   <div class="jow-card hairline-panel" role="dialog" aria-modal="true" aria-label={t("jediSetupWizardBtn")}>
     <header class="jow-head">
       <div>
-        <h2>{isEn() ? "Quick setup (60 sec)" : "Быстрая настройка (60 сек)"}</h2>
+        <h2>{isEn() ? "One-time setup (30 sec)" : "Быстрая настройка (1 раз)"}</h2>
         <div class="jow-sub">{t("jediUnifiedDbNote")}</div>
       </div>
       <button type="button" class="jow-x" onclick={closeWizard} aria-label={t("close")}>
@@ -163,8 +170,8 @@
     </header>
 
     <div class="jow-steps">
-      {#each [1, 2, 3, 4] as s (s)}
-        <button type="button" class="jow-dot" class:active={step === s} class:done={step > s} onclick={() => (step = s as 1 | 2 | 3 | 4)}>
+      {#each [1, 2] as s (s)}
+        <button type="button" class="jow-dot" class:active={step === s} class:done={step > s} onclick={() => (step = s as 1 | 2)}>
           {s}
         </button>
       {/each}
@@ -172,92 +179,108 @@
 
     <div class="jow-body">
       {#if step === 1}
-        <h3>{isEn() ? "1. Lists & goal markers" : "1. Роли списков и метки «К цели»"}</h3>
+        <h3>{isEn() ? "1. Lists & #green goal tags" : "1. Какие списки и метки обновить"}</h3>
         <p class="jow-p">
           {isEn()
-            ? "Hide 'Incubator' / 'People' lists from Today so ideas don't clutter daily work, and turn #green tags into 🟢 goal markers."
-            : "Скроем списки «Инкубатор» / «По людям» из экрана «Сегодня», чтобы идеи не мешали текущим делам, и переведём тег #зеленые в чистый маркер «🟢 К цели»."}
+            ? "Check which lists to hide from Today (so ideas/waiting lists stay out of daily view) and whether to convert #green tags into the 🟢 Goal marker. Daily triage lives in Daily Rhythm."
+            : "Отметьте списки, которые стоит скрыть из «Сегодня» (чтобы идеи и списки ожидания не мешали текущим делам), и перевод тега #зеленые в чистый маркер «🟢 К цели». Ежедневный выбор главных дел — в кнопке «Ритм дня»."}
         </p>
-        {#if hint?.has_suggestions}
-          <div class="jow-box">
-            <div>
-              {isEn()
-                ? `Found lists: ${hint.incubator_list_uids.length + hint.waiting_list_uids.length + hint.people_list_uids.length} · #green tasks: ${hint.green_tag_count}`
-                : `Найдено списков: ${hint.incubator_list_uids.length + hint.waiting_list_uids.length + hint.people_list_uids.length} · задач с #зеленые: ${hint.green_tag_count}`}
-            </div>
-            <button type="button" class="jow-btn pri" disabled={busy} onclick={() => void applyStep1Migration()}>
-              {t("jediMigrationApply")}
-            </button>
-          </div>
-        {:else}
-          <div class="jow-ok">✓ {isEn() ? "All existing lists and tags are ready." : "Всё уже аккуратно настроено — можно идти дальше."}</div>
-        {/if}
-      {:else if step === 2}
-        <h3>{isEn() ? "2. Unload Focus Today" : "2. Разгрузить «Главные на сегодня»"}</h3>
-        <p class="jow-p">
-          {isEn()
-            ? `Keep 1–${limit} priorities for today. Unchecked tasks calmly move to 'This Week' — nothing is deleted.`
-            : `Оставьте 1–${limit} главных дела на сегодня. Неотмеченные спокойно переедут в «На этой неделе» — ничего не удаляется.`}
-        </p>
-        {#if todayItems.length <= limit}
-          <div class="jow-ok">✓ {isEn() ? `Already balanced (${todayItems.length} / ${limit}).` : `Уже отличный баланс (${todayItems.length} из ${limit}).`}</div>
-        {:else}
+        {#if detectedLists.length > 0 || (hint?.green_tag_count ?? 0) > 0}
           <div class="jow-list">
-            {#each todayItems as it (it.uid)}
+            {#each detectedLists as entry (entry.list.uid)}
               <label class="jow-row">
                 <input
                   type="checkbox"
-                  checked={Boolean(selectedKeep[it.uid])}
+                  checked={Boolean(selectedLists[entry.list.uid])}
                   onchange={(e) => {
-                    selectedKeep = { ...selectedKeep, [it.uid]: (e.currentTarget as HTMLInputElement).checked };
+                    selectedLists = { ...selectedLists, [entry.list.uid]: (e.currentTarget as HTMLInputElement).checked };
                   }}
                 />
-                <span class="truncate">{it.is_green ? "🟢 " : ""}{it.title}</span>
+                <span class="truncate" style="flex:1;">{entry.list.icon ? `${entry.list.icon} ` : ""}{entry.list.name}</span>
+                <span class="jow-role-pill">{entry.roleLabel}</span>
               </label>
             {/each}
+            {#if (hint?.green_tag_count ?? 0) > 0}
+              <label class="jow-row">
+                <input type="checkbox" bind:checked={applyGreenTags} />
+                <span style="flex:1;">
+                  {isEn()
+                    ? `Convert #green tag → 🟢 Goal (${hint!.green_tag_count} tasks)`
+                    : `Перевести #зеленые → 🟢 К цели (${hint!.green_tag_count} задач)`}
+                </span>
+              </label>
+            {/if}
           </div>
-        {/if}
-      {:else if step === 3}
-        <h3>{isEn() ? "3. Pick 1 goal task for the morning" : "3. Выбрать 1 дело «🟢 К цели» на утро"}</h3>
-        <p class="jow-p">
-          {isEn()
-            ? "Even 15 minutes on one meaningful task before mail and chats gives momentum without stress."
-            : "Даже 15 минут по одному важному личному делу до почты и чатов дают спокойный импульс на весь день."}
-        </p>
-        <div class="jow-list">
-          {#each todayItems.slice(0, 8) as it (it.uid)}
-            <button
-              type="button"
-              class="jow-pick"
-              class:selected={pickedGreenUid === it.uid || Boolean(it.is_green)}
-              disabled={busy}
-              onclick={() => void pickMorningGreen(it.uid)}
-            >
-              <span>{pickedGreenUid === it.uid || it.is_green ? "🟢" : "○"}</span>
-              <span class="truncate">{it.title}</span>
-            </button>
-          {:else}
-            <div class="jow-ok">{isEn() ? "No tasks for today yet — you can mark any task later." : "Пока нет задач на сегодня — отметите любую позже."}</div>
-          {/each}
-        </div>
-      {:else}
-        <h3>{isEn() ? "4. Quiet alarms & morning energy" : "4. Тихие будильники и индикатор сил"}</h3>
-        <label class="jow-row">
-          <input
-            type="checkbox"
-            checked={quietAlarms}
-            onchange={(e) => void store.saveAppPrefs({ jedi_quiet_alarms: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          <span>{t("jediQuietAlarms")}</span>
-        </label>
-        <div class="jow-box">
           <div>
-            <strong>{isEn() ? "Woke up refreshed (1–10)" : "Проснулся свежим (1–10)"}</strong>
-            <div class="jow-sub">{isEn() ? "Helps distinguish real fatigue from procrastination." : "Помогает отличать усталость от прокрастинации без чувства вины."}</div>
+            <button type="button" class="jow-btn pri" disabled={busy} onclick={() => void applyStep1Migration()}>
+              {isEn() ? "Apply selected" : "Применить выбранное"}
+            </button>
+          </div>
+        {:else}
+          <div class="jow-ok">✓ {isEn() ? "All existing lists and tags are already clean." : "Подходящих списков и тегов для переноса не найдено — всё готово."}</div>
+        {/if}
+      {:else}
+        <h3>{isEn() ? "2. Quiet alarms, energy & weekly review" : "2. Тихие будильники, свежесть и обзор недели"}</h3>
+        <div class="jow-box">
+          <div style="flex:1;min-width:180px;">
+            <label class="jow-inline-chk">
+              <input
+                type="checkbox"
+                checked={quietAlarms}
+                onchange={(e) => void store.saveAppPrefs({ jedi_quiet_alarms: (e.currentTarget as HTMLInputElement).checked })}
+              />
+              <strong>{t("jediQuietAlarms")}</strong>
+            </label>
+            <div class="jow-sub">
+              {isEn()
+                ? "Sound alerts play only for meetings with an exact time; all-day tasks stay silent."
+                : "Звуковые напоминания срабатывают только для встреч с точным временем; задачи «весь день» не звенят."}
+            </div>
+          </div>
+        </div>
+        <div class="jow-box">
+          <div style="flex:1;min-width:180px;">
+            <strong>{isEn() ? "Morning freshness (1–10)" : "Утренняя свежесть (1–10)"}</strong>
+            <div class="jow-sub">
+              {isEn()
+                ? "A gentle daily check-in so you spot real fatigue before blaming willpower."
+                : "Короткая отметка с утра помогает отличать настоящую усталость от прокрастинации."}
+            </div>
           </div>
           <button type="button" class="jow-btn" class:pri={!hasFreshHabit} disabled={busy || hasFreshHabit} onclick={() => void addFreshnessIndicator()}>
             {hasFreshHabit ? (isEn() ? "✓ Added" : "✓ Добавлено") : (isEn() ? "+ Add" : "+ Добавить")}
           </button>
+        </div>
+        <div class="jow-box">
+          <div style="flex:1;min-width:180px;">
+            <strong>{isEn() ? "Weekly review schedule" : "Расписание обзора недели"}</strong>
+            <div class="jow-sub">
+              {isEn()
+                ? "We'll remind you calmly on Today only on this day or after 7+ days."
+                : "Полоса «Пора на обзор недели» появится только в выбранный день или при пропуске ≥7 дней."}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <select
+              class="jow-select"
+              value={String(store.appPrefs.jedi_ritual_weekly_day ?? 0)}
+              onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_day: Number((e.currentTarget as HTMLSelectElement).value) || 0 })}
+            >
+              <option value="0">{isEn() ? "Sun" : "Вс"}</option>
+              <option value="1">{isEn() ? "Mon" : "Пн"}</option>
+              <option value="2">{isEn() ? "Tue" : "Вт"}</option>
+              <option value="3">{isEn() ? "Wed" : "Ср"}</option>
+              <option value="4">{isEn() ? "Thu" : "Чт"}</option>
+              <option value="5">{isEn() ? "Fri" : "Пт"}</option>
+              <option value="6">{isEn() ? "Sat" : "Сб"}</option>
+            </select>
+            <input
+              class="jow-time"
+              type="text"
+              value={store.appPrefs.jedi_ritual_weekly_time ?? "19:00"}
+              onchange={(e) => void store.saveAppPrefs({ jedi_ritual_weekly_time: (e.currentTarget as HTMLInputElement).value.trim() || "19:00" })}
+            />
+          </div>
         </div>
       {/if}
     </div>
@@ -266,14 +289,10 @@
       <button type="button" class="jow-btn" onclick={closeWizard}>{isEn() ? "Skip" : "Пропустить"}</button>
       <div style="display:flex;gap:6px;">
         {#if step > 1}
-          <button type="button" class="jow-btn" onclick={() => (step = (step - 1) as 1 | 2 | 3 | 4)}>{t("back")}</button>
+          <button type="button" class="jow-btn" onclick={() => (step = 1)}>{t("back")}</button>
         {/if}
-        {#if step === 2 && todayItems.length > limit}
-          <button type="button" class="jow-btn pri" disabled={busy} onclick={() => void applyStep2Trim()}>
-            {isEn() ? "Move rest & continue →" : "Разгрузить и дальше →"}
-          </button>
-        {:else if step < 4}
-          <button type="button" class="jow-btn pri" onclick={() => (step = (step + 1) as 1 | 2 | 3 | 4)}>
+        {#if step < 2}
+          <button type="button" class="jow-btn pri" onclick={() => (step = 2)}>
             {isEn() ? "Next →" : "Дальше →"}
           </button>
         {:else}
@@ -325,6 +344,7 @@
     font-size: 11.5px;
     color: var(--ink-muted);
     margin-top: 2px;
+    line-height: 1.35;
   }
   .jow-x {
     width: 28px;
@@ -380,6 +400,12 @@
     font-size: 12.5px;
     color: var(--ink-primary);
   }
+  .jow-inline-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
   .jow-ok {
     padding: 10px 12px;
     border-radius: 10px;
@@ -395,8 +421,7 @@
     max-height: 44dvh;
     overflow-y: auto;
   }
-  .jow-row,
-  .jow-pick {
+  .jow-row {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -410,10 +435,26 @@
     text-align: left;
     cursor: pointer;
   }
-  .jow-pick.selected {
-    background: rgba(34, 197, 94, 0.12);
-    border-color: rgba(34, 197, 94, 0.5);
+  .jow-role-pill {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--ink-muted);
+    white-space: nowrap;
   }
+  .jow-select,
+  .jow-time {
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+    font-size: 12px;
+  }
+  .jow-time { width: 68px; text-align: center; }
   .jow-foot {
     display: flex;
     justify-content: space-between;

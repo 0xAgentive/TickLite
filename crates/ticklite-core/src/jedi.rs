@@ -729,7 +729,7 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
         let mut s = db.conn.prepare(
             "SELECT i.uid, i.title, i.kind, i.status, i.list_uid, COALESCE(i.list_name, l.name),
                     i.priority, i.due_at, i.created_at, i.jedi_box,
-                    COALESCE(i.is_green, 0), COALESCE(i.is_project, 0), i.defer_until
+                    COALESCE(i.is_green, 0), COALESCE(i.is_project, 0), i.defer_until, i.parent_uid
              FROM items i
              LEFT JOIN lists l ON l.uid = i.list_uid
              WHERE i.status = 'open'",
@@ -749,6 +749,7 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
                 r.get::<_, i64>(10).unwrap_or(0) != 0,
                 r.get::<_, i64>(11).unwrap_or(0) != 0,
                 r.get::<_, Option<i64>>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?;
         for row_res in rows {
@@ -766,6 +767,7 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
                 is_green,
                 is_project,
                 defer_until,
+                parent_uid,
             ) = row_res?;
             let (list_kind, smart_vis, is_work_scope) = lists_map
                 .get(&list_uid)
@@ -841,6 +843,7 @@ pub fn compute_jedi_metrics(db: &Database, tz_name: Option<&str>) -> Result<Jedi
                         uid,
                         title,
                         list_name,
+                        parent_uid,
                         age_days,
                         is_green,
                         priority: crate::models::int_to_priority(prio_i).to_string(),

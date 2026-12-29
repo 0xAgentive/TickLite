@@ -2289,6 +2289,22 @@ impl Database {
             [],
             |r| r.get(0),
         )?;
+        let today_end_ms = tomorrow_start_ms - 1;
+        let vac_later_clause = if prefs_sb.jedi_vacation_mode {
+            "AND COALESCE(l.is_work_scope, 0) = 0"
+        } else {
+            ""
+        };
+        let later_sql = format!(
+            "SELECT COUNT(*) FROM items i LEFT JOIN lists l ON l.uid = i.list_uid
+             WHERE i.status = 'open'
+               AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
+               AND i.list_uid NOT LIKE 'inbox%'
+               AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
+               {vac_later_clause}
+               AND (i.jedi_box = 'later' OR (i.defer_until IS NOT NULL AND i.defer_until > ?1))"
+        );
+        let later: i64 = self.conn.query_row(&later_sql, [today_end_ms], |r| r.get(0))?;
         let completed: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM items WHERE status = 'completed'",
             [],
@@ -2414,6 +2430,7 @@ impl Database {
             next_7_days,
             all_open,
             notes,
+            later,
             completed,
             cancelled,
             trash,
@@ -2710,6 +2727,32 @@ impl Database {
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![limit, offset], map_item_summary_row)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            SmartView::Later => {
+                let vacation_mode = self
+                    .get_app_prefs()
+                    .map(|p| p.jedi_vacation_mode)
+                    .unwrap_or(false);
+                let vac_clause = if vacation_mode {
+                    "AND COALESCE(l.is_work_scope, 0) = 0"
+                } else {
+                    ""
+                };
+                let today_end_ms = tomorrow_start_ms - 1;
+                let sql = format!(
+                    "{base_select} LEFT JOIN lists l ON l.uid = i.list_uid
+                     WHERE i.status = 'open'
+                       AND i.kind != 'note' AND COALESCE(l.kind, 'task') != 'note'
+                       AND i.list_uid NOT LIKE 'inbox%'
+                       AND COALESCE(l.smart_list_visibility, 'all') != 'hide'
+                       {vac_clause}
+                       AND (i.jedi_box = 'later' OR (i.defer_until IS NOT NULL AND i.defer_until > ?1))
+                     ORDER BY CASE WHEN i.defer_until IS NOT NULL THEN 0 ELSE 1 END ASC, COALESCE(i.defer_until, 0) ASC, i.updated_at DESC
+                     LIMIT ?2 OFFSET ?3"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![today_end_ms, limit, offset], map_item_summary_row)?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             }
             SmartView::Notes => {
@@ -3540,25 +3583,39 @@ impl Database {
                                 _ => next_due.clone(),
                             };
 
+                            let eff_tz_roll = timezone.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                            let local_today_roll = crate::jedi::resolve_today_date(eff_tz_roll);
+                            let today_end_ms = crate::jedi::civil_to_utc_rfc3339(
+                                local_today_roll + Duration::days(1),
+                                NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+                                eff_tz_roll,
+                            );
+                            let today_end_ms = parse_rfc3339_ms(&today_end_ms).unwrap_or(i64::MAX) - 1;
+                            let clear_jedi_box = next_ms.map(|m| m > today_end_ms).unwrap_or(false);
+
                             tx.execute(
-                                "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, start_at = ?4, updated_at = ?5 WHERE uid = ?1",
-                                params![uid, next_due, next_ms, next_start, now],
+                                "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, start_at = ?4, jedi_box = CASE WHEN ?6 THEN NULL ELSE jedi_box END, updated_at = ?5 WHERE uid = ?1",
+                                params![uid, next_due, next_ms, next_start, now, clear_jedi_box],
                             )?;
 
                             Self::rebuild_pending_reminders_for_item_tx(&tx, uid)?;
 
                             Self::record_activity_conn(&tx, uid, "recurring_rollover", Some(&next_due))?;
+                            let mut patch = serde_json::json!({
+                                "due_at": next_due,
+                                "start_at": next_start,
+                                "updated_at": now,
+                            });
+                            if clear_jedi_box {
+                                patch["jedi_box"] = serde_json::Value::Null;
+                            }
                             Self::append_op_tx(
                                 &tx,
                                 &hlc,
                                 "item",
                                 uid,
                                 OpKind::Patch,
-                                &serde_json::json!({
-                                    "due_at": next_due,
-                                    "start_at": next_start,
-                                    "updated_at": now,
-                                }),
+                                &patch,
                             )?;
                             tx.commit()?;
                             self.persist_hlc()?;
@@ -6391,14 +6448,71 @@ impl Database {
         let Some((cur_due, all_day, item_tz, item_kind, item_status, item_list_uid, list_kind)) = cur else {
             return Ok(None);
         };
-        if item_kind == "note"
-            || list_kind == "note"
-            || item_status != "open"
-            || item_list_uid == "inbox"
-            || item_list_uid.starts_with("inbox")
-        {
+        if item_kind == "note" || list_kind == "note" || item_status != "open" {
             return Ok(None);
         }
+        let is_inbox_item = item_list_uid == "inbox" || item_list_uid.starts_with("inbox");
+        let moved_list_info: Option<(String, String)> = if is_inbox_item {
+            let pref_list = self
+                .get_app_prefs()
+                .ok()
+                .and_then(|p| p.defaults.default_list_uid)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let valid_pref = pref_list.and_then(|cand| {
+                self.conn
+                    .query_row(
+                        "SELECT uid, name FROM lists
+                         WHERE uid = ?1
+                           AND COALESCE(archived, 0) = 0
+                           AND uid != 'inbox' AND uid NOT LIKE 'inbox%'
+                           AND COALESCE(kind, 'task') != 'note'
+                           AND COALESCE(list_role, 'standard') != 'incubator'
+                           AND COALESCE(smart_list_visibility, 'all') != 'hide'
+                         LIMIT 1",
+                        [&cand],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+            if let Some(info_ok) = valid_pref {
+                Some(info_ok)
+            } else {
+                let found = self
+                    .conn
+                    .query_row(
+                        "SELECT uid, name FROM lists
+                         WHERE COALESCE(archived, 0) = 0
+                           AND uid != 'inbox' AND uid NOT LIKE 'inbox%'
+                           AND COALESCE(kind, 'task') != 'note'
+                           AND COALESCE(list_role, 'standard') != 'incubator'
+                           AND COALESCE(smart_list_visibility, 'all') != 'hide'
+                         ORDER BY COALESCE(sort_order, 0) ASC, name ASC
+                         LIMIT 1",
+                        [],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                if found.is_some() {
+                    found
+                } else {
+                    let fallback_name = if self
+                        .get_app_prefs()
+                        .map(|p| p.language == "en")
+                        .unwrap_or(false)
+                    {
+                        "Tasks"
+                    } else {
+                        "Задачи"
+                    };
+                    Some(("tasks".to_string(), fallback_name.to_string()))
+                }
+            }
+        } else {
+            None
+        };
         let eff_tz = item_tz.as_deref().or(tz_name);
         let today = crate::jedi::resolve_today_date(eff_tz);
         let now = Utc::now().to_rfc3339();
@@ -6451,8 +6565,44 @@ impl Database {
         }
 
         let next_due_ms = next_due.as_deref().and_then(parse_rfc3339_ms);
+        let list_hlc = if moved_list_info.as_ref().map(|(u, _)| u.as_str()) == Some("tasks") {
+            Some(self.next_hlc())
+        } else {
+            None
+        };
         let hlc = self.next_hlc();
         let tx = self.conn.savepoint()?;
+        if let Some((ref target_list, ref target_name)) = moved_list_info {
+            if target_list == "tasks" {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO lists(uid, source, source_id, name, kind, view_mode, archived, sort_order, smart_list_visibility, list_role, is_work_scope)
+                     VALUES ('tasks', 'ticklite', 'tasks', ?1, 'task', 'list', 0, 0, 'all', 'standard', 0)",
+                    [target_name],
+                )?;
+                if inserted > 0 {
+                    if let Some(ref lhlc) = list_hlc {
+                        let list_payload = serde_json::json!({
+                            "uid": "tasks",
+                            "source": "ticklite",
+                            "source_id": "tasks",
+                            "name": target_name,
+                            "kind": "task",
+                            "view_mode": "list",
+                            "archived": false,
+                            "sort_order": 0,
+                            "smart_list_visibility": "all",
+                            "list_role": "standard",
+                            "is_work_scope": false,
+                        });
+                        Self::append_op_tx(&tx, lhlc, "list", "tasks", OpKind::Upsert, &list_payload)?;
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE items SET list_uid = ?2, list_name = ?3, section_uid = NULL, section_name = NULL WHERE uid = ?1",
+                params![uid, target_list, target_name],
+            )?;
+        }
         if let Some(ref st_ovr) = next_start_override {
             tx.execute(
                 "UPDATE items SET jedi_box = ?2, defer_until = ?3, due_at = ?4, due_epoch_ms = ?5, start_at = ?6, updated_at = ?7 WHERE uid = ?1",
@@ -6472,6 +6622,12 @@ impl Database {
             "due_at": next_due,
             "updated_at": now,
         });
+        if let Some((ref target_list, ref target_name)) = moved_list_info {
+            payload["list_uid"] = serde_json::json!(target_list);
+            payload["list_name"] = serde_json::json!(target_name);
+            payload["section_uid"] = serde_json::Value::Null;
+            payload["section_name"] = serde_json::Value::Null;
+        }
         if let Some(st_ovr) = next_start_override {
             payload["start_at"] = serde_json::json!(st_ovr);
         }
@@ -7101,46 +7257,21 @@ impl Database {
         let mins = minutes.max(1);
         let next_dt = Utc::now() + Duration::minutes(mins);
         let next_iso = Self::fmt_utc_z(next_dt);
-        let next_ms = next_dt.timestamp_millis();
-        let now = Self::fmt_utc_z(Utc::now());
-        let hlc = self.next_hlc();
 
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE reminder_queue SET status = 'pending', snoozed_until = ?2 WHERE id = ?1",
             params![id, next_iso],
         )?;
-        if let Some(cid) = checklist_id {
-            tx.execute(
-                "UPDATE checklist_items SET reminder_at = ?3 WHERE item_uid = ?1 AND id = ?2",
-                params![item_uid, cid, next_iso],
-            )?;
-            tx.execute(
-                "UPDATE items SET updated_at = ?2 WHERE uid = ?1",
-                params![item_uid, now],
-            )?;
+        // Never mutate items.due_at / start_at / checklist reminder_at on snooze:
+        // pre-reminder offsets (e.g. -PT1H) would otherwise recompute trigger_at = now
+        // and immediately re-fire another toast.
+        if checklist_id.is_some() {
             Self::record_activity_conn(&tx, &item_uid, "snoozed", Some(&format!("Чек-лист +{mins} мин")))?;
         } else {
-            tx.execute(
-                "UPDATE items SET due_at = ?2, due_epoch_ms = ?3, all_day = 0, updated_at = ?4 WHERE uid = ?1",
-                params![item_uid, next_iso, next_ms, now],
-            )?;
             Self::record_activity_conn(&tx, &item_uid, "snoozed", Some(&format!("+{mins} мин")))?;
-            Self::append_op_tx(
-                &tx,
-                &hlc,
-                "item",
-                &item_uid,
-                OpKind::Patch,
-                &serde_json::json!({
-                    "due_at": next_iso,
-                    "all_day": false,
-                    "updated_at": now,
-                }),
-            )?;
         }
         tx.commit()?;
-        self.persist_hlc()?;
         Ok(Some((item_uid, next_iso)))
     }
 
@@ -9550,6 +9681,7 @@ impl Database {
         if status != "open" {
             return Ok(());
         }
+        let mut emitted_snoozes: HashSet<(Option<String>, String)> = HashSet::new();
         let cutoff = Utc::now() - Duration::minutes(5);
         // Anchor reminders to start_at when a valid start_at is present (duration blocks); otherwise fall back to due_at.
         let anchor_dt = start_at_opt
@@ -9577,6 +9709,9 @@ impl Database {
                             continue;
                         }
                         let snz = active_snoozes.get(&key).map(String::as_str);
+                        if snz.is_some() {
+                            emitted_snoozes.insert(key);
+                        }
                         tx.execute(
                             "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?1, NULL, ?2, ?3, 'pending')",
                             params![item_uid, trig_z, snz],
@@ -9606,11 +9741,24 @@ impl Database {
                         continue;
                     }
                     let snz = active_snoozes.get(&key).map(String::as_str);
+                    if snz.is_some() {
+                        emitted_snoozes.insert(key);
+                    }
                     tx.execute(
                         "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?1, ?2, ?3, ?4, 'pending')",
                         params![item_uid, cid, trig_z, snz],
                     )?;
                 }
+            }
+        }
+        // Preserve any active snooze rows whose original trigger_at is older than the 5-min cutoff
+        for ((cid, trig), snz) in &active_snoozes {
+            let key = (cid.clone(), trig.clone());
+            if !emitted_snoozes.contains(&key) && !handled.contains(&key) {
+                tx.execute(
+                    "INSERT INTO reminder_queue(item_uid, checklist_id, trigger_at, snoozed_until, status) VALUES (?1, ?2, ?3, ?4, 'pending')",
+                    params![item_uid, cid.as_deref(), trig, snz],
+                )?;
             }
         }
         Ok(())
@@ -11604,15 +11752,220 @@ mod tests {
         assert_eq!(due.len(), 1);
         let rem_id = due[0].id;
 
+        let orig_due = item.due_at.clone();
         let res = db.snooze_reminder(rem_id, 15).unwrap().unwrap();
         assert_eq!(res.0, item.uid);
 
         let updated = db.get_item_detail(&item.uid).unwrap().unwrap();
-        assert_eq!(updated.due_at.as_deref(), Some(res.1.as_str()));
-        assert!(!updated.all_day);
+        assert_eq!(updated.due_at, orig_due, "snooze must preserve task due_at");
+        let snz_val: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT snoozed_until FROM reminder_queue WHERE id = ?1",
+                [rem_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(snz_val.as_deref(), Some(res.1.as_str()));
+        assert!(db.poll_due_reminders().unwrap().is_empty());
 
         let act = db.list_item_activity(&item.uid, 10).unwrap();
         assert!(act.iter().any(|a| a.action == "snoozed"));
+    }
+
+    #[test]
+    fn snooze_1h_with_minus_1h_offset_does_not_refire_immediately() {
+        let mut db = Database::open_in_memory("snooze-offset").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let due_in_59m = (Utc::now() + Duration::minutes(59)).to_rfc3339();
+        let item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("snz-pre-1h".into()),
+                kind: Some("task".into()),
+                title: "Встреча с офсетом -1ч".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: Some(due_in_59m.clone()),
+                due_at: Some(due_in_59m.clone()),
+                all_day: Some(false),
+                timezone: Some("UTC".into()),
+                repeat_rrule: None,
+                reminders: Some(vec!["TRIGGER:-PT1H".into()]),
+            })
+            .unwrap();
+        let due = db.poll_due_reminders().unwrap();
+        assert_eq!(due.len(), 1);
+        let rem_id = due[0].id;
+        let (_uid, snoozed_until) = db.snooze_reminder(rem_id, 60).unwrap().unwrap();
+        assert!(db.poll_due_reminders().unwrap().is_empty(), "must not re-fire immediately after +1h snooze");
+
+        // Trigger a full reminder rebuild (simulates sync/edit) and verify snooze survives & doesn't re-fire
+        let tx = db.conn.transaction().unwrap();
+        Database::rebuild_pending_reminders_for_item_tx(&tx, &item.uid).unwrap();
+        tx.commit().unwrap();
+        assert!(db.poll_due_reminders().unwrap().is_empty(), "must not re-fire after reminder rebuild");
+        let kept_snz: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT snoozed_until FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending' LIMIT 1",
+                [&item.uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_snz.as_deref(), Some(snoozed_until.as_str()));
+        let after = db.get_item_detail(&item.uid).unwrap().unwrap();
+        assert_eq!(after.due_at, item.due_at);
+    }
+
+    #[test]
+    fn recurring_completion_clears_jedi_box_on_future_rollover() {
+        let mut db = Database::open_in_memory("rec-jedi-clear").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let work = db.create_list("Work", Some("#22C55E"), Some("task")).unwrap();
+        let today = crate::jedi::resolve_today_date(None);
+        let today_iso = crate::jedi::civil_to_utc_rfc3339(today, NaiveTime::from_hms_opt(0, 0, 0).unwrap(), None);
+        let item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("rec-box-1".into()),
+                kind: Some("task".into()),
+                title: "Еженедельный отчёт".into(),
+                desc: None,
+                content: None,
+                list_uid: work.uid,
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(today_iso),
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: Some("RRULE:FREQ=WEEKLY".into()),
+                reminders: None,
+            })
+            .unwrap();
+        db.move_item_jedi_box(&item.uid, "must_today", None, None).unwrap();
+        assert_eq!(db.get_item_detail(&item.uid).unwrap().unwrap().jedi_box.as_deref(), Some("must_today"));
+
+        let (updated, _) = db.complete_item_with_cascade(&item.uid).unwrap();
+        let u = updated.unwrap();
+        assert_eq!(u.status, "open");
+        assert!(u.jedi_box.is_none(), "future recurring rollover must clear jedi_box, got {:?}", u.jedi_box);
+    }
+
+    #[test]
+    fn move_item_jedi_box_moves_inbox_item_out_of_inbox() {
+        let mut db = Database::open_in_memory("inbox-jedi-move").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let work = db.create_list("Личные", Some("#8B5CF6"), Some("task")).unwrap();
+        let item = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("inb-jedi-1".into()),
+                kind: Some("task".into()),
+                title: "Разобрать идею".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let moved = db.move_item_jedi_box(&item.uid, "can_week", None, None).unwrap().expect("inbox move must succeed");
+        assert_eq!(moved.list_uid, work.uid);
+        assert_eq!(moved.list_name.as_deref(), Some("Личные"));
+        assert_eq!(moved.section_uid, None);
+        let sec_name: Option<String> = db
+            .conn
+            .query_row("SELECT section_name FROM items WHERE uid = ?1", [&item.uid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sec_name, None);
+        assert_eq!(moved.jedi_box.as_deref(), Some("can_week"));
+
+        // Archived list must be skipped and fallback "tasks" list must be created + synced in op_log
+        let mut db2 = Database::open_in_memory("inbox-jedi-fallback").unwrap();
+        db2.ensure_default_inbox().unwrap();
+        let arch = db2.create_list("ArchivedList", None, Some("task")).unwrap();
+        db2.conn.execute("UPDATE lists SET archived = 1 WHERE uid = ?1", [&arch.uid]).unwrap();
+        let item2 = db2
+            .upsert_item(UpsertItemInput {
+                uid: Some("inb-jedi-2".into()),
+                kind: Some("task".into()),
+                title: "Из входящих без активных списков".into(),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let moved2 = db2.move_item_jedi_box(&item2.uid, "can_week", None, None).unwrap().expect("fallback move must succeed");
+        assert_eq!(moved2.list_uid, "tasks");
+        assert_ne!(moved2.list_uid, arch.uid);
+        let ops = db2.pending_ops(50).unwrap();
+        assert!(ops.iter().any(|(_, op)| op.entity_type == "list" && op.entity_uid == "tasks"));
+    }
+
+    #[test]
+    fn smart_view_later_includes_later_box_and_deferred_items_with_parent() {
+        let mut db = Database::open_in_memory("smart-later").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let work = db.create_list("Work", Some("#3B82F6"), Some("task")).unwrap();
+        let proj = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("later-proj".into()),
+                kind: Some("task".into()),
+                title: "Большой проект".into(),
+                desc: None,
+                content: None,
+                list_uid: work.uid.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        let sub = db.create_subtask(&proj.uid, "Отложенный шаг").unwrap();
+        let far_future = (Utc::now() + Duration::days(10)).timestamp_millis();
+        db.move_item_jedi_box(&sub.uid, "later", Some(far_future), None).unwrap();
+
+        let rows = db.query_smart_view(&SmartView::Later, 50, 0, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uid, sub.uid);
+        assert_eq!(rows[0].parent_uid.as_deref(), Some(proj.uid.as_str()));
+        let sb = db.get_sidebar_counts(None).unwrap();
+        assert_eq!(sb.later, 1);
     }
 
     #[test]

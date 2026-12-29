@@ -20,16 +20,18 @@
 
   interface Props {
     overlayMode?: boolean;
+    replaceDetailMode?: boolean;
+    onSwitchToDetail?: () => void;
   }
 
-  let { overlayMode = false }: Props = $props();
+  let { overlayMode = false, replaceDetailMode = false, onSwitchToDetail }: Props = $props();
 
   let tab = $state<"assist" | "audit">("assist");
   let historyBucket = $state<"all" | "pending" | "processed">("all");
   let composerExpanded = $state(false);
   let elapsedSec = $state(0);
   let promptText = $state("");
-  let selectedScope = $state("all");
+  let selectedScope = $state(store.aiContextScope.scope || "all");
   let selectedModel = $state(store.appPrefs.ai.model_id || "gemini-4-neon-high");
   let selectedEffort = $state<"low" | "medium" | "high" | "xhigh" | "max">(
     store.appPrefs.ai.effort || "medium",
@@ -173,7 +175,9 @@
 
   // Live reactive scope ID — never gets stuck on a previous collapsed/switched task!
   let effectiveScopeId = $derived.by((): string | null => {
-    if (selectedScope === "task") return store.selectedDetail?.uid ?? null;
+    if (selectedScope === "task") {
+      return store.selectedDetail?.uid ?? (store.aiContextScope.scope === "task" ? store.aiContextScope.scopeId : null);
+    }
     if (selectedScope === "list") return store.currentView.kind === "list" ? store.currentView.uid : null;
     if (selectedScope === "tag") return store.currentView.kind === "tag" ? store.currentView.uid : null;
     return null;
@@ -1473,6 +1477,7 @@
     if (v.kind === "next7_days") return "next7_days";
     if (v.kind === "notes") return "notes";
     if (v.kind === "projects") return "projects";
+    if (v.kind === "later") return "later";
     if (v.kind === "list") return "list";
     if (v.kind === "tag") return "tag";
     if (v.kind === "filter" && store.customFilters.find((f) => f.id === v.id)?.date_scope === "overdue") {
@@ -1500,6 +1505,9 @@
     if (store.currentView.kind === "projects") {
       list.push({ value: "projects", label: t("jediProjects") });
     }
+    if (store.currentView.kind === "later") {
+      list.push({ value: "later", label: t("jediLaterView") });
+    }
     if (store.currentView.kind === "list") {
       list.push({ value: "list", label: `${en ? "List" : "Список"}: ${store.viewTitle()}` });
     }
@@ -1519,14 +1527,20 @@
   // Sync initial scope when drawer is explicitly opened or re-targeted via openAiPanel
   let lastOpenSignal = false;
   let lastOpenSeq = -1;
+  let explicitScopeSeq = -1;
   let lastActiveTabKey = "";
   $effect(() => {
     const isOpen = store.aiPanelOpen;
     const seq = store.aiOpenSeq;
     if (isOpen && (!lastOpenSignal || seq !== lastOpenSeq)) {
       selectedScope = store.aiContextScope.scope || activeScreenScope;
+      explicitScopeSeq = seq;
       if (store.aiContextScope.initialPrompt) {
         promptText = store.aiContextScope.initialPrompt;
+      }
+      const shouldAutoRun = Boolean(store.aiContextScope.autoRun && promptText.trim());
+      if (store.aiContextScope.autoRun) {
+        store.aiContextScope = { ...store.aiContextScope, autoRun: false };
       }
       selectedModel = store.appPrefs.ai.model_id || selectedModel;
       selectedEffort = store.appPrefs.ai.effort || selectedEffort;
@@ -1537,6 +1551,12 @@
       }
       lastActiveTabKey = `${store.activeTab}:${store.currentView.kind}`;
       lastOpenSeq = seq;
+      if (shouldAutoRun) {
+        const promptNow = promptText.trim();
+        queueMicrotask(() => {
+          if (!running && promptNow) void runProposal(promptNow);
+        });
+      }
     }
     lastOpenSignal = isOpen;
   });
@@ -1547,7 +1567,10 @@
     const targetScope = activeScreenScope;
     if (lastActiveTabKey && curKey !== lastActiveTabKey) {
       lastActiveTabKey = curKey;
-      selectedScope = targetScope;
+      if (explicitScopeSeq !== store.aiOpenSeq) {
+        selectedScope = targetScope;
+      }
+      explicitScopeSeq = -1;
     } else if (!lastActiveTabKey) {
       lastActiveTabKey = curKey;
     }
@@ -1555,7 +1578,7 @@
 
   // Auto-fallback away from 'task' if no task is selected anymore
   $effect(() => {
-    if (store.aiPanelOpen && selectedScope === "task" && !store.selectedDetail) {
+    if (store.aiPanelOpen && selectedScope === "task" && !store.selectedDetail && !effectiveScopeId) {
       selectedScope = store.currentView.kind === "list" ? "list" : "today";
     }
   });
@@ -2002,6 +2025,11 @@
 
     <div class="ai-subbar">
       <div class="ai-seg">
+        {#if replaceDetailMode && store.selectedDetail && onSwitchToDetail}
+          <button type="button" onclick={onSwitchToDetail} title={isEn() ? "Back to task card" : "Вернуться к карточке задачи"}>
+            {isEn() ? "Task" : "Задача"}
+          </button>
+        {/if}
         <button type="button" class:active={tab === "assist"} onclick={() => (tab = "assist")}>{t("assistantTab")}</button>
         <button
           type="button"
@@ -3079,10 +3107,10 @@
     border-color: rgba(255, 77, 109, 0.45);
   }
   .ai-drawer {
-    width: min(376px, calc(100vw - 16px));
+    width: min(440px, calc(100vw - 16px));
     max-width: 100vw;
     box-sizing: border-box;
-    max-width: 92vw;
+    flex-shrink: 0;
     height: 100%;
     background: var(--bg-sidebar, var(--bg-elevated));
     border-left: 1px solid var(--border-subtle);
