@@ -51,12 +51,10 @@
   let creatingTag = $state(false);
 
   let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
-  let jediToggling = $state(false);
   let hideSidebarCounts = $derived(jediEnabled && Boolean(store.appPrefs.jedi_hide_sidebar_counts));
 
   async function toggleJediFromSidebar() {
-    if (jediToggling) return;
-    jediToggling = true;
+    if (store.jediSwitching) return;
     const enable = (store.appPrefs.jedi_mode ?? "off") === "off";
     triggerHaptic("tap");
     try {
@@ -66,8 +64,13 @@
           ? (isEn() ? "Jedi Mode enabled" : "Режим джедая включён")
           : (isEn() ? "Jedi Mode disabled" : "Режим джедая выключен"),
       );
-    } finally {
-      jediToggling = false;
+    } catch (err) {
+      console.warn("[jedi] toggle failed:", err);
+      store.showToast(
+        isEn()
+          ? `Failed to switch Jedi Mode: ${err instanceof Error ? err.message : String(err)}`
+          : `Не удалось переключить режим джедая: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -942,7 +945,7 @@
     <button
       class="rail-btn"
       class:active={jediEnabled}
-      disabled={jediToggling}
+      disabled={store.jediSwitching}
       onclick={() => void toggleJediFromSidebar()}
       oncontextmenu={(e) => {
         e.preventDefault();
@@ -1137,7 +1140,7 @@
           class="mdq-card mdq-jedi"
           class:active={jediEnabled}
           class:span-full={store.appPrefs.enabled_modules.statistics === false}
-          disabled={jediToggling}
+          disabled={store.jediSwitching}
           onclick={() => void toggleJediFromSidebar()}
         >
           <Icon name="jedi" size={16} color={jediEnabled ? "var(--accent-text)" : "var(--ink-secondary)"} />
@@ -2684,7 +2687,7 @@
   .mdq-card.active {
     background: rgba(var(--accent-rgb), 0.16);
     border-color: rgba(var(--accent-rgb), 0.56);
-    color: #ffffff;
+    color: var(--ink-primary);
   }
   .mdq-label {
     flex: 1;

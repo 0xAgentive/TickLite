@@ -3178,7 +3178,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3250,7 +3250,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3325,7 +3325,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3382,7 +3382,7 @@
                       window.getSelection()?.removeAllRanges();
                       void api.openPopoutWindow("item", dt.uid, dt.title, false);
                     }}
-                    onkeydown={(e) => e.key === "Enter" && openJediRow(dt.uid)}
+                    onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(dt.uid)}
                     oncontextmenu={async (e) => {
                       e.preventDefault();
                       const match = mergedItems.find((x) => x.uid === dt.uid);
@@ -3494,7 +3494,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3564,7 +3564,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3622,7 +3622,7 @@
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };

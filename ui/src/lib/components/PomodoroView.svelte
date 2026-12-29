@@ -407,6 +407,10 @@
 
   $effect(() => {
     const fm = store.focus?.mode;
+    if (!jediEnabled && modeTab === "reset") {
+      modeTab = fm === "stopwatch" ? "stopwatch" : "pomo";
+      return;
+    }
     if (modeTab === "reset") return;
     if (fm === "stopwatch") modeTab = "stopwatch";
     else if (fm) modeTab = "pomo";
@@ -1382,6 +1386,7 @@
   .left-timer {
     flex: 1;
     min-width: 240px;
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1544,10 +1549,19 @@
     gap: 4px;
     position: relative;
   }
-  @container (max-width: 440px) {
+  @container (max-width: 490px) {
     .left-top {
       display: flex;
       justify-content: space-between;
+      gap: 4px;
+    }
+    .seg {
+      overflow-x: auto;
+      scrollbar-width: none;
+      max-width: 100%;
+    }
+    .seg::-webkit-scrollbar {
+      display: none;
     }
     .seg button {
       padding: 4px 8px;
@@ -1557,6 +1571,50 @@
       width: 26px;
       height: 26px;
     }
+  }
+  @container (max-width: 390px) {
+    .left-top {
+      gap: 3px;
+    }
+    .seg {
+      padding: 2px;
+    }
+    .seg button {
+      padding: 4px 6px;
+      font-size: 10.5px;
+    }
+    .left-actions {
+      gap: 1px;
+    }
+    .icon-btn {
+      width: 24px;
+      height: 24px;
+    }
+  }
+  :global(html.is-mobile-ui) .mobile-menu-btn {
+    min-width: 34px;
+    min-height: 34px;
+  }
+  :global(html.is-mobile-ui) .left-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  :global(html.is-mobile-ui) .left-actions {
+    gap: 2px;
+  }
+  :global(html.is-mobile-ui) .seg {
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+    padding: 2px;
+  }
+  :global(html.is-mobile-ui) .seg::-webkit-scrollbar {
+    display: none;
+  }
+  :global(html.is-mobile-ui) .seg button {
+    padding: 4px 7px;
+    font-size: 11px;
   }
   .icon-btn {
     width: 28px;

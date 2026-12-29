@@ -3,6 +3,13 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] - 2026-12-29
+
+### Fixed
+- **Mobile & Narrow Pomodoro Header Fit:** moved `container-type: inline-size` outside `@media (min-width: 769px)`, widened the flex fallback to `@container (max-width: 490px)` with compact mobile rules (`<= 390px` + `is-mobile-ui`) so `[☰] [Помо | Секундомер | Перезагрузка] [✨ + ...]` never clips `.left-actions` on phones or narrow popouts; auto-exits `Reset` tab when Jedi Mode is disabled.
+- **Race-Free Atomic Jedi Toggle (`store.svelte.ts`, `Sidebar.svelte`, `SettingsMoreTab.svelte`):** added monotonic `jediPresetSeq` + shared `jediSwitching` lock across Sidebar and Settings, `Promise.allSettled` partial-failure logging (no split-brain on sidebar error), `refreshSidebar(force, skipJediRefresh)`, single-tick atomic commit of `appPrefs` + `currentView` + `items`, reused `notifyAndroidNativeState()`, added `catch` toast in `toggleJediFromSidebar()`, and replaced hardcoded `#ffffff` with `var(--ink-primary)`.
+- **Jedi Row Keyboard Bubbling (`TaskList.svelte`):** guarded all 7 `.jedi-task-row` `onkeydown` handlers with `e.target === e.currentTarget` so pressing `Enter` on nested buttons never opens the detail pane.
+
 ## [0.9.2] - 2026-12-29
 
 ### Added

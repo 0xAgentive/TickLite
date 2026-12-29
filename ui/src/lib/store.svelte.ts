@@ -259,6 +259,8 @@ export class AppStore {
   }
 
   private loadSeq = 0;
+  private jediPresetSeq = 0;
+  jediSwitching = $state(false);
   private prevLoadedKey = "";
   private todayTimer: ReturnType<typeof setInterval> | null = null;
   private todayVisListener: (() => void) | null = null;
@@ -871,58 +873,117 @@ export class AppStore {
   }
 
   async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {
-    const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
-    const patch: Partial<AppPrefsDto> =
-      mode === "off"
-        ? { jedi_mode: "off" }
-        : mode === "calm_start"
-          ? {
-              jedi_mode: "calm_start",
-              jedi_hide_parents_in_monkey_view: true,
-              jedi_hide_sidebar_counts: true,
-              jedi_hide_achievement_score: true,
-              jedi_quiet_alarms: true,
-            }
-          : mode === "full"
+    const seq = ++this.jediPresetSeq;
+    this.jediSwitching = true;
+    try {
+      const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
+      const patch: Partial<AppPrefsDto> =
+        mode === "off"
+          ? { jedi_mode: "off" }
+          : mode === "calm_start"
             ? {
-                jedi_mode: "full",
+                jedi_mode: "calm_start",
                 jedi_hide_parents_in_monkey_view: true,
                 jedi_hide_sidebar_counts: true,
                 jedi_hide_achievement_score: true,
                 jedi_quiet_alarms: true,
-                jedi_calendar_meetings_only: true,
               }
-            : { jedi_mode: "custom" };
-    const next: AppPrefsDto = {
-      ...this.appPrefs,
-      ...patch,
-      theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
-    };
-    this.markLocalMutation();
-    await api.saveAppPrefs(next);
-    this.viewCache.clear();
-    this.invalidateCache();
-    const targetView: SmartView =
-      mode === "off" && (this.currentView.kind === "projects" || this.currentView.kind === "later")
-        ? { kind: "today" }
-        : this.currentView;
-    await Promise.all([
-      this.refreshSidebar(),
-      this.loadView(targetView, false, true),
-      mode !== "off" ? this.refreshJediState() : Promise.resolve(),
-    ]);
-    this.appPrefs = next;
-    this.applyTheme(next.theme);
-    try {
-      (window as unknown as {
-        TickLiteAndroid?: { refreshNativeState?: () => void };
-      }).TickLiteAndroid?.refreshNativeState?.();
-    } catch (err) {
-      console.warn("[jedi] refreshNativeState failed:", err);
-    }
-    this.scheduleAutoSync();
-    if (wasOff && mode !== "off" && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
-      this.jediOnboardingOpen = true;
+            : mode === "full"
+              ? {
+                  jedi_mode: "full",
+                  jedi_hide_parents_in_monkey_view: true,
+                  jedi_hide_sidebar_counts: true,
+                  jedi_hide_achievement_score: true,
+                  jedi_quiet_alarms: true,
+                  jedi_calendar_meetings_only: true,
+                }
+              : { jedi_mode: "custom" };
+      const next: AppPrefsDto = {
+        ...this.appPrefs,
+        ...patch,
+        theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
+      };
+      this.markLocalMutation();
+      await api.saveAppPrefs(next);
+      if (seq !== this.jediPresetSeq) return;
+      this.viewCache.clear();
+      this.invalidateCache();
+      const targetView: SmartView =
+        mode === "off" && (this.currentView.kind === "projects" || this.currentView.kind === "later")
+          ? { kind: "today" }
+          : this.currentView;
+      const key = smartViewKey(targetView);
+      const mapSortBy = (s: ViewPrefsDto["sort_by"]): string => {
+        if (s === "date") return "due";
+        if (s === "created_at") return "created";
+        if (s === "default") return "manual";
+        return s;
+      };
+      const [sidebarRes, viewRes, jediRes] = await Promise.allSettled([
+        api.getSidebarCounts(),
+        (async () => {
+          const rawPrefs = await api.getViewPrefs(key);
+          const prefs = this.normalizeTagGroupPrefs(targetView, rawPrefs);
+          const includeCompleted =
+            prefs.show_completed && targetView.kind !== "completed" && targetView.kind !== "trash";
+          const batch = await api.querySmartView(targetView, 200, 0, {
+            includeCompleted,
+            sortBy: mapSortBy(prefs.sort_by),
+            sortDir: prefs.sort_dir,
+          });
+          return { prefs, batch };
+        })(),
+        mode !== "off" ? this.refreshJediState() : Promise.resolve(),
+      ]);
+      if (seq !== this.jediPresetSeq) return;
+      if (sidebarRes.status === "rejected") {
+        console.warn("[jedi] applyJediPreset sidebar refresh failed:", sidebarRes.reason);
+      }
+      if (viewRes.status === "rejected") {
+        console.warn("[jedi] applyJediPreset view refresh failed:", viewRes.reason);
+      }
+      if (jediRes.status === "rejected") {
+        console.warn("[jedi] applyJediPreset state refresh failed:", jediRes.reason);
+      }
+
+      // Commit all reactive state atomically in one synchronous tick so Today never flashes stale items.
+      this.appPrefs = next;
+      this.applyTheme(next.theme);
+      if (sidebarRes.status === "fulfilled") {
+        this.sidebar = sidebarRes.value;
+      }
+      if (viewRes.status === "fulfilled") {
+        this.loadSeq += 1;
+        const { prefs, batch } = viewRes.value;
+        this.currentView = targetView;
+        this.prevLoadedKey = key;
+        this.viewPrefs = prefs;
+        this.items = batch;
+        this.hasMoreItems = batch.length === 200;
+        this.loadingItems = false;
+        this.loadError = null;
+        this.setViewCache(key, {
+          items: batch,
+          prefs,
+          hasMore: this.hasMoreItems,
+          version: this.dataVersion,
+        });
+        if (batch.length === 0) {
+          this.selectedUid = null;
+          this.selectedDetail = null;
+        } else if (this.selectedUid && !batch.some((x) => x.uid === this.selectedUid) && !this.detailDismissed) {
+          void this.selectItem(batch[0].uid);
+        }
+      }
+      this.notifyAndroidNativeState();
+      this.scheduleAutoSync();
+      if (wasOff && mode !== "off" && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
+        this.jediOnboardingOpen = true;
+      }
+    } finally {
+      if (seq === this.jediPresetSeq) {
+        this.jediSwitching = false;
+      }
     }
   }
 
@@ -1176,20 +1237,25 @@ export class AppStore {
     }, 1500);
   }
 
-  async refreshSidebar() {
-    if (this.sidebarInflight) return this.sidebarInflight;
-    this.sidebarInflight = api
+  async refreshSidebar(force = false, skipJediRefresh = false) {
+    if (!force && this.sidebarInflight) return this.sidebarInflight;
+    const p = api
       .getSidebarCounts()
       .then((res) => {
-        this.sidebar = res;
-        if (this.appPrefs.jedi_mode !== "off") {
-          void this.refreshJediState();
+        if (this.sidebarInflight === p) {
+          this.sidebar = res;
+          if (!skipJediRefresh && this.appPrefs.jedi_mode !== "off") {
+            void this.refreshJediState();
+          }
         }
       })
       .finally(() => {
-        this.sidebarInflight = null;
+        if (this.sidebarInflight === p) {
+          this.sidebarInflight = null;
+        }
       });
-    return this.sidebarInflight;
+    this.sidebarInflight = p;
+    return p;
   }
 
   async refreshDatePresets() {

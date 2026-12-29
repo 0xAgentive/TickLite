@@ -502,6 +502,7 @@
     </div>
     <select
       class="st-select"
+      disabled={store.jediSwitching}
       value={store.appPrefs.jedi_mode ?? "off"}
       onchange={(e) => {
         const mode = (e.currentTarget as HTMLSelectElement).value as "off" | "calm_start" | "full" | "custom";
