@@ -1249,6 +1249,8 @@
 <style>
   .mobile-menu-btn {
     display: none;
+    grid-column: 1;
+    justify-self: start;
   }
   :global(html.is-mobile-ui) .mobile-menu-btn {
     display: inline-flex;
@@ -1394,13 +1396,14 @@
       container-type: size;
     }
     .ring-wrap {
-      width: clamp(108px, min(30cqh, 50cqw), 210px) !important;
-      height: clamp(108px, min(30cqh, 50cqw), 210px) !important;
-      margin: clamp(4px, 1.4cqh, 14px) 0 !important;
+      width: clamp(180px, min(36cqh, 58cqw), 248px) !important;
+      height: clamp(180px, min(36cqh, 58cqw), 248px) !important;
+      margin: clamp(8px, 1.8cqh, 18px) 0 !important;
       flex-shrink: 0;
     }
     .clock-display {
-      font-size: clamp(22px, 6.8cqh, 42px) !important;
+      font-size: clamp(32px, 7.6cqh, 48px) !important;
+      min-width: 0;
     }
     .picker-wrap {
       margin-top: clamp(4px, 1.2cqh, 14px) !important;
@@ -1410,13 +1413,17 @@
       padding: 5px 10px !important;
     }
     .left-timer.has-summary .ring-wrap {
-      width: clamp(88px, min(22cqh, 42cqw), 148px) !important;
-      height: clamp(88px, min(22cqh, 42cqw), 148px) !important;
+      width: clamp(112px, min(24cqh, 44cqw), 160px) !important;
+      height: clamp(112px, min(24cqh, 44cqw), 160px) !important;
       margin: 4px 0 !important;
     }
     .left-timer.has-summary .clock-display {
-      font-size: clamp(20px, 5.5cqh, 30px) !important;
+      font-size: clamp(22px, 5.5cqh, 32px) !important;
       min-width: 0;
+    }
+    .left-timer.has-summary .pomo-synced-pill {
+      font-size: 8.5px;
+      padding: 0 5px;
     }
     .left-timer.has-summary .picker-wrap {
       margin-top: 4px !important;
@@ -1428,15 +1435,19 @@
       padding: 7px 22px;
       font-size: 13px;
     }
-    @container (max-height: 620px) {
+    @container (max-height: 540px) {
       .ring-wrap {
-        width: clamp(88px, min(22cqh, 42cqw), 148px) !important;
-        height: clamp(88px, min(22cqh, 42cqw), 148px) !important;
+        width: clamp(124px, min(26cqh, 46cqw), 168px) !important;
+        height: clamp(124px, min(26cqh, 46cqw), 168px) !important;
         margin: 4px 0 !important;
       }
       .clock-display {
-        font-size: clamp(20px, 5.5cqh, 30px) !important;
+        font-size: clamp(24px, 5.8cqh, 34px) !important;
         min-width: 0;
+      }
+      .pomo-synced-pill {
+        font-size: 8.5px;
+        padding: 0 5px;
       }
       .picker-wrap {
         margin-top: 4px !important;
@@ -1449,14 +1460,14 @@
         font-size: 13px;
       }
     }
-    @container (max-height: 500px) {
+    @container (max-height: 460px) {
       .ring-wrap {
-        width: clamp(76px, 20cqh, 118px) !important;
-        height: clamp(76px, 20cqh, 118px) !important;
+        width: clamp(92px, 21cqh, 130px) !important;
+        height: clamp(92px, 21cqh, 130px) !important;
         margin: 2px 0 !important;
       }
       .clock-display {
-        font-size: clamp(18px, 4.8cqh, 24px) !important;
+        font-size: clamp(19px, 4.8cqh, 25px) !important;
         min-width: 0;
       }
     }
@@ -1490,9 +1501,9 @@
   .left-top {
     width: 100%;
     min-width: 0;
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: space-between;
     gap: 6px;
     flex-shrink: 0;
   }
@@ -1501,6 +1512,8 @@
     padding-top: 28px;
   }
   .seg {
+    grid-column: 2;
+    justify-self: center;
     display: inline-flex;
     align-items: center;
     flex: 0 1 auto;
@@ -1524,12 +1537,18 @@
     font-weight: 600;
   }
   .left-actions {
+    grid-column: 3;
+    justify-self: end;
     display: inline-flex;
     flex-shrink: 0;
     gap: 4px;
     position: relative;
   }
   @container (max-width: 440px) {
+    .left-top {
+      display: flex;
+      justify-content: space-between;
+    }
     .seg button {
       padding: 4px 8px;
       font-size: 11.5px;
@@ -1785,6 +1804,7 @@
   }
   .ring-inner {
     position: absolute;
+    max-width: 84%;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1793,7 +1813,7 @@
   .clock-display {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    min-width: 148px;
+    min-width: 0;
     text-align: center;
     font-size: 46px;
     font-weight: 700;
@@ -1801,13 +1821,18 @@
   }
   .pomo-synced-pill {
     margin-top: 2px;
-    font-size: 10px;
-    padding: 1px 7px;
+    font-size: 9px;
+    line-height: 1.25;
+    padding: 1px 6px;
     border-radius: 999px;
+    max-width: 78%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-text);
     white-space: nowrap;
+    opacity: 0.85;
   }
   .phase-sub {
     font-size: 12px;

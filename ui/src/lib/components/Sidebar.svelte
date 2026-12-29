@@ -13,6 +13,7 @@
     type WindowGroupDto,
   } from "../api";
   import { isEn, t } from "../i18n.svelte";
+  import { triggerHaptic } from "../haptics";
   import { platform } from "../platform.svelte";
   import { clampFixedMenu, popoverMgr, popoverScope } from "../popover.svelte";
   import { store } from "../store.svelte";
@@ -50,7 +51,25 @@
   let creatingTag = $state(false);
 
   let jediEnabled = $derived((store.appPrefs.jedi_mode ?? "off") !== "off");
+  let jediToggling = $state(false);
   let hideSidebarCounts = $derived(jediEnabled && Boolean(store.appPrefs.jedi_hide_sidebar_counts));
+
+  async function toggleJediFromSidebar() {
+    if (jediToggling) return;
+    jediToggling = true;
+    const enable = (store.appPrefs.jedi_mode ?? "off") === "off";
+    triggerHaptic("tap");
+    try {
+      await store.applyJediPreset(enable ? "full" : "off");
+      store.showToast(
+        enable
+          ? (isEn() ? "Jedi Mode enabled" : "Режим джедая включён")
+          : (isEn() ? "Jedi Mode disabled" : "Режим джедая выключен"),
+      );
+    } finally {
+      jediToggling = false;
+    }
+  }
 
   let folderGroupedLists = $derived.by(() => {
     const lists = store.sidebar?.lists ?? [];
@@ -922,15 +941,9 @@
     {/if}
     <button
       class="rail-btn"
-      class:active={(store.appPrefs.jedi_mode ?? "off") !== "off"}
-      onclick={() => {
-        const cur = store.appPrefs.jedi_mode ?? "off";
-        if (cur === "off") {
-          void store.applyJediPreset("full");
-        } else {
-          void store.applyJediPreset("off");
-        }
-      }}
+      class:active={jediEnabled}
+      disabled={jediToggling}
+      onclick={() => void toggleJediFromSidebar()}
       oncontextmenu={(e) => {
         e.preventDefault();
         store.settingsSection = "more";
@@ -1100,20 +1113,40 @@
       </div>
 
     <div class="nav-scroll">
-      {#if store.appPrefs.enabled_modules.statistics !== false}
+      <div class="mobile-drawer-quick-row">
+        {#if store.appPrefs.enabled_modules.statistics !== false}
+          <button
+            type="button"
+            class="mdq-card"
+            class:active={store.activeTab === "statistics"}
+            onclick={() => {
+              store.activeTab = "statistics";
+              store.mobileDrawerOpen = false;
+            }}
+          >
+            <Icon name="bar-chart" size={16} color="var(--accent-text)" />
+            <span class="mdq-label truncate">{t("statistics")}</span>
+            <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
+          </button>
+        {/if}
         <button
           type="button"
-          class="nav-item mobile-drawer-stats-row"
-          class:active={store.activeTab === "statistics"}
-          onclick={() => {
-            store.activeTab = "statistics";
-            store.mobileDrawerOpen = false;
-          }}
+          role="switch"
+          aria-checked={jediEnabled}
+          aria-label={t("jediEdition")}
+          class="mdq-card mdq-jedi"
+          class:active={jediEnabled}
+          class:span-full={store.appPrefs.enabled_modules.statistics === false}
+          disabled={jediToggling}
+          onclick={() => void toggleJediFromSidebar()}
         >
-          <span class="nav-label"><Icon name="bar-chart" size={15} color="var(--accent-text)" /> <span>{t("statistics")}</span></span>
-          <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
+          <Icon name="jedi" size={16} color={jediEnabled ? "var(--accent-text)" : "var(--ink-secondary)"} />
+          <span class="mdq-label truncate">{isEn() ? "Jedi" : "Джедай"}</span>
+          <span class="mdq-switch" class:on={jediEnabled} aria-hidden="true">
+            <span class="mdq-knob"></span>
+          </span>
         </button>
-      {/if}
+      </div>
       {#if pinnedTags.length > 0}
         <div class="pinned-tags-block">
           <div class="pinned-title">{t("pinnedTags")}</div>
@@ -2623,14 +2656,70 @@
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     background: var(--bg-sidebar);
   }
-  .mobile-drawer-stats-row {
+  .mobile-drawer-quick-row {
     display: none;
   }
-  :global(html.is-mobile-ui) .sidebar .mobile-drawer-stats-row {
+  .mdq-card {
+    min-height: 46px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--ink-secondary);
     display: flex;
-    margin-bottom: 6px;
-    background: rgba(var(--accent-rgb), 0.1);
-    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 600;
+    min-width: 0;
+    text-align: left;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .mdq-card.span-full {
+    grid-column: 1 / -1;
+  }
+  .mdq-card:disabled {
+    opacity: 0.65;
+  }
+  .mdq-card.active {
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: rgba(var(--accent-rgb), 0.56);
+    color: #ffffff;
+  }
+  .mdq-label {
+    flex: 1;
+    min-width: 0;
+  }
+  .mdq-switch {
+    width: 28px;
+    height: 16px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    transition: background 0.16s ease;
+  }
+  .mdq-switch.on {
+    background: var(--accent);
+  }
+  .mdq-knob {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #ffffff;
+    transform: translateX(0);
+    transition: transform 0.16s ease;
+  }
+  .mdq-switch.on .mdq-knob {
+    transform: translateX(12px);
+  }
+  :global(html.is-mobile-ui) .sidebar .mobile-drawer-quick-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin: 2px 0 8px;
   }
   :global(html.is-mobile-ui) .sidebar .brand-logo {
     display: inline-flex;
@@ -2686,6 +2775,12 @@
     }
     .sidebar .brand-logo {
       display: inline-flex;
+    }
+    .sidebar .mobile-drawer-quick-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin: 2px 0 8px;
     }
     .sidebar .mobile-drawer-acts {
       display: inline-flex;

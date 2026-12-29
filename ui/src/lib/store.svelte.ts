@@ -872,33 +872,56 @@ export class AppStore {
 
   async applyJediPreset(mode: "off" | "calm_start" | "full" | "custom") {
     const wasOff = (this.appPrefs.jedi_mode ?? "off") === "off";
-    if (mode === "off") {
-      await this.saveAppPrefs({ jedi_mode: "off" });
-      return;
+    const patch: Partial<AppPrefsDto> =
+      mode === "off"
+        ? { jedi_mode: "off" }
+        : mode === "calm_start"
+          ? {
+              jedi_mode: "calm_start",
+              jedi_hide_parents_in_monkey_view: true,
+              jedi_hide_sidebar_counts: true,
+              jedi_hide_achievement_score: true,
+              jedi_quiet_alarms: true,
+            }
+          : mode === "full"
+            ? {
+                jedi_mode: "full",
+                jedi_hide_parents_in_monkey_view: true,
+                jedi_hide_sidebar_counts: true,
+                jedi_hide_achievement_score: true,
+                jedi_quiet_alarms: true,
+                jedi_calendar_meetings_only: true,
+              }
+            : { jedi_mode: "custom" };
+    const next: AppPrefsDto = {
+      ...this.appPrefs,
+      ...patch,
+      theme: normalizeThemeId(patch.theme ?? this.appPrefs.theme),
+    };
+    this.markLocalMutation();
+    await api.saveAppPrefs(next);
+    this.viewCache.clear();
+    this.invalidateCache();
+    const targetView: SmartView =
+      mode === "off" && (this.currentView.kind === "projects" || this.currentView.kind === "later")
+        ? { kind: "today" }
+        : this.currentView;
+    await Promise.all([
+      this.refreshSidebar(),
+      this.loadView(targetView, false, true),
+      mode !== "off" ? this.refreshJediState() : Promise.resolve(),
+    ]);
+    this.appPrefs = next;
+    this.applyTheme(next.theme);
+    try {
+      (window as unknown as {
+        TickLiteAndroid?: { refreshNativeState?: () => void };
+      }).TickLiteAndroid?.refreshNativeState?.();
+    } catch (err) {
+      console.warn("[jedi] refreshNativeState failed:", err);
     }
-    if (mode === "calm_start") {
-      await this.saveAppPrefs({
-        jedi_mode: "calm_start",
-        jedi_hide_parents_in_monkey_view: true,
-        jedi_hide_sidebar_counts: true,
-        jedi_hide_achievement_score: true,
-        jedi_quiet_alarms: true,
-      });
-    } else if (mode === "full") {
-      await this.saveAppPrefs({
-        jedi_mode: "full",
-        jedi_hide_parents_in_monkey_view: true,
-        jedi_hide_sidebar_counts: true,
-        jedi_hide_achievement_score: true,
-        jedi_quiet_alarms: true,
-        jedi_calendar_meetings_only: true,
-      });
-    } else {
-      await this.saveAppPrefs({ jedi_mode: "custom" });
-    }
-    await this.refreshJediState();
-    await this.refreshAfterMutation(this.selectedUid, false, true);
-    if (wasOff && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
+    this.scheduleAutoSync();
+    if (wasOff && mode !== "off" && typeof localStorage !== "undefined" && !localStorage.getItem("ticklite_jedi_onboarded_v1")) {
       this.jediOnboardingOpen = true;
     }
   }

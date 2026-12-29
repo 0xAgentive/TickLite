@@ -1752,6 +1752,13 @@
     }
   }
 
+  function openJediRow(uid: string) {
+    store.selectItem(uid);
+    if (compactDrawerMode && onOpenCompactDetail) {
+      onOpenCompactDetail();
+    }
+  }
+
   async function runBulk(
     action: "set_due" | "move_list" | "set_priority" | "add_tag" | "remove_tag" | "complete" | "reopen" | "cancel" | "trash",
     extra?: { due_at?: string | null; all_day?: boolean | null; list_uid?: string | null; priority?: string | null; tag?: string | null },
@@ -1869,6 +1876,9 @@
         await store.refreshAfterMutation(uid);
         store.activeTab = "tasks";
         await store.selectItem(uid);
+        if (compactDrawerMode && onOpenCompactDetail) {
+          onOpenCompactDetail();
+        }
       }
     } catch (err) {
       store.showToast(String(err));
@@ -3046,7 +3056,7 @@
     <div class="jedi-already-top3">
       <span class="jedi-quiet-hint">{t("jediAlreadyTop3Label")}</span>
       {#each store.jediTodayAnchor?.tasks ?? [] as t3 (t3.id)}
-        <button type="button" class="jedi-top3-chip" onclick={() => store.selectItem(t3.id)}>
+        <button type="button" class="jedi-top3-chip" onclick={() => openJediRow(t3.id)}>
           <span>{t3.is_green ? "🟢" : "○"}</span>
           <span class="truncate">{t3.title}</span>
         </button>
@@ -3161,14 +3171,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3233,14 +3243,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3308,14 +3318,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3365,14 +3375,14 @@
                     class:selected={store.selectedUid === dt.uid}
                     role="button"
                     tabindex="0"
-                    onclick={() => store.selectItem(dt.uid)}
+                    onclick={() => openJediRow(dt.uid)}
                     ondblclick={(e) => {
                       if (!platform.caps.multi_window) return;
                       if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                       window.getSelection()?.removeAllRanges();
                       void api.openPopoutWindow("item", dt.uid, dt.title, false);
                     }}
-                    onkeydown={(e) => e.key === "Enter" && store.selectItem(dt.uid)}
+                    onkeydown={(e) => e.key === "Enter" && openJediRow(dt.uid)}
                     oncontextmenu={async (e) => {
                       e.preventDefault();
                       const match = mergedItems.find((x) => x.uid === dt.uid);
@@ -3477,14 +3487,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3547,14 +3557,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };
@@ -3605,14 +3615,14 @@
                 class:selected={store.selectedUid === item.uid}
                 role="button"
                 tabindex="0"
-                onclick={() => store.selectItem(item.uid)}
+                onclick={() => openJediRow(item.uid)}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
                   window.getSelection()?.removeAllRanges();
                   void api.openPopoutWindow("item", item.uid, item.title, false);
                 }}
-                onkeydown={(e) => e.key === "Enter" && store.selectItem(item.uid)}
+                onkeydown={(e) => e.key === "Enter" && openJediRow(item.uid)}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   store.contextMenu = { x: e.clientX, y: e.clientY, item };

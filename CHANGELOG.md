@@ -3,6 +3,16 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-29
+
+### Added
+- **Mobile Drawer Quick Row (`Статистика | Джедай`):** replaced the standalone mobile Statistics link with a compact 2-column quick row pairing `Statistics` and a tactile `Jedi` mode switch (`role="switch"`, haptics, disabled guard during transition).
+
+### Fixed
+- **Atomic Jedi Mode Toggle (zero ghost-list flash):** fixed `applyJediPreset` so toggling Jedi Mode OFF persists prefs first, clears `viewCache`, switches away from `Projects`/`Later` to `Today`, reloads `sidebar` + active view in parallel, and only then flips reactive `appPrefs` (plus calls Android `refreshNativeState()`).
+- **Mobile Jedi Row Tap Opens Detail Sheet:** added `openJediRow` helper across all Jedi task rows (`Today` buckets, `Completed today`, `Projects` active/paused, `Later`, Inbox Top-3 chips, and `Joy Map`) so tapping a row on mobile opens `DetailPane`.
+- **Pomodoro Popout Layout:** centered `.seg` (`Pomodoro | Stopwatch | Reset`) via 3-column grid (falling back to flex on `< 440px` so `...` never clips), enlarged the default timer ring (`180–248px`, shrinking only for `.has-summary` or `<= 540px` height), and tightened `.pomo-synced-pill` inside the circle.
+
 ## [0.9.1] - 2026-12-29
 
 ### Added
