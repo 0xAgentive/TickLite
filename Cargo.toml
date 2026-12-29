@@ -36,6 +36,9 @@ ticklite-core = { path = "crates/ticklite-core" }
 
 [profile.dev]
 debug = "line-tables-only"
+# Prevent multi-GB orphaned incremental caches across frequent version bumps / flag changes.
+# Override locally with CARGO_INCREMENTAL=1 during intensive single-crate iteration if needed.
+incremental = false
 
 [profile.dev.package."*"]
 debug = 0
@@ -43,6 +46,7 @@ opt-level = 1
 
 [profile.test]
 debug = "line-tables-only"
+incremental = false
 
 [profile.test.package."*"]
 debug = 0
