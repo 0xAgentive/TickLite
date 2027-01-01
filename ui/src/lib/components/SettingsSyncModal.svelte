@@ -936,6 +936,79 @@
               </div>
             </div>
 
+            {@const qaPresetPool = [
+              { id: "today", labelRu: "Сегодня", labelEn: "Today" },
+              { id: "evening", labelRu: "Вечером (19:00)", labelEn: "Evening (19:00)" },
+              { id: "tomorrow", labelRu: "Завтра", labelEn: "Tomorrow" },
+              { id: "plus_3d", labelRu: "+3 дня", labelEn: "+3 days" },
+              { id: "plus_7d", labelRu: "+7 дней", labelEn: "+7 days" },
+              { id: "next_week", labelRu: "След. понедельник", labelEn: "Next Monday" },
+              { id: "no_date", labelRu: "Без даты", labelEn: "No date" },
+            ]}
+            {@const qaOrder = store.appPrefs.quick_add_date_presets?.length ? store.appPrefs.quick_add_date_presets : ["today", "evening", "tomorrow", "plus_7d"]}
+            <div class="st-card" data-setting-id="quick_add_presets">
+              <div class="st-row" style="padding:0 0 6px;border-bottom:none">
+                <div>
+                  <div class="card-title">{isEn() ? "Quick-Add date preset strip" : "Лента пресетов дат в быстром вводе"}</div>
+                  <div class="st-note">{isEn() ? "Toggle visibility and choose the exact order shown in Desktop & Mobile Quick-Add." : "Скройте целиком или настройте состав и порядок кнопок быстрого ввода на ПК и телефоне."}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  class="p5-switch"
+                  checked={store.appPrefs.quick_add_presets_enabled !== false}
+                  onchange={(e) => void store.saveAppPrefs({ quick_add_presets_enabled: (e.currentTarget as HTMLInputElement).checked })}
+                />
+              </div>
+              {#if store.appPrefs.quick_add_presets_enabled !== false}
+                <div class="sec-order-list">
+                  {#each [...qaOrder, ...qaPresetPool.map((x) => x.id).filter((id) => !qaOrder.includes(id))] as pid (pid)}
+                    {@const meta = qaPresetPool.find((x) => x.id === pid)}
+                    {#if meta}
+                      {@const active = qaOrder.includes(pid)}
+                      {@const idx = qaOrder.indexOf(pid)}
+                      <div class="sec-order-row">
+                        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onchange={() => {
+                              const next = active ? qaOrder.filter((x) => x !== pid) : [...qaOrder, pid];
+                              if (next.length > 0) void store.saveAppPrefs({ quick_add_date_presets: next });
+                            }}
+                          />
+                          <span class="st-row-lbl">{isEn() ? meta.labelEn : meta.labelRu}</span>
+                        </label>
+                        {#if active}
+                          <div class="btn-row">
+                            <button
+                              type="button"
+                              class="btn sm"
+                              disabled={idx <= 0}
+                              onclick={() => {
+                                const next = [...qaOrder];
+                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                void store.saveAppPrefs({ quick_add_date_presets: next });
+                              }}
+                            >↑</button>
+                            <button
+                              type="button"
+                              class="btn sm"
+                              disabled={idx >= qaOrder.length - 1}
+                              onclick={() => {
+                                const next = [...qaOrder];
+                                [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                void store.saveAppPrefs({ quick_add_date_presets: next });
+                              }}
+                            >↓</button>
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
           {:else if store.settingsSection === "appearance"}
             <SettingsAppearanceTab {highlightedSettingId} onSelectTheme={selectThemePreset} />
 

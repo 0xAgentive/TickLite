@@ -202,6 +202,10 @@ export class AppStore {
   syncHasToken = $state(false);
   aiPanelOpen = $state(false);
   aiOpenSeq = $state(0);
+  aiSideBySideList = $state(false);
+  aiSelectedUids = $state<string[]>([]);
+  aiBatchMode = $state<string | null>(null);
+  jediRadishRequest = $state<ItemSummaryDto | null>(null);
   aiContextScope = $state<{
     scope: string;
     scopeId: string | null;
@@ -252,8 +256,17 @@ export class AppStore {
     return handled;
   }
 
-  openAiPanel(scope: string, scopeId: string | null, label: string, initialPrompt?: string, autoRun = false) {
+  openAiPanel(
+    scope: string,
+    scopeId: string | null,
+    label: string,
+    initialPrompt?: string,
+    autoRun = false,
+    opts?: { selectedUids?: string[]; batchMode?: string | null },
+  ) {
     this.aiContextScope = { scope, scopeId, label, initialPrompt, autoRun };
+    this.aiSelectedUids = opts?.selectedUids ? [...opts.selectedUids] : [];
+    this.aiBatchMode = opts?.batchMode ?? null;
     this.aiOpenSeq += 1;
     this.aiPanelOpen = true;
   }
@@ -593,9 +606,22 @@ export class AppStore {
     }, 2600);
   }
 
+  private static readonly UNDO_TTL_MS = 10_000;
+
+  private resetUndoPause() {
+    this.undoPaused = false;
+    this.undoPauseStartedAt = 0;
+  }
+
   private ensureUndoTicker() {
     if (this.undoTickTimer || typeof window === "undefined") return;
     this.undoTickTimer = setInterval(() => {
+      if (this.undoQueue.length === 0) {
+        this.resetUndoPause();
+        clearInterval(this.undoTickTimer!);
+        this.undoTickTimer = null;
+        return;
+      }
       if (this.undoPaused) return;
       const now = Date.now();
       this.undoNowMs = now;
@@ -603,30 +629,52 @@ export class AppStore {
       if (next.length !== this.undoQueue.length) {
         this.undoQueue = next;
       }
-      if (this.undoQueue.length === 0 && this.undoTickTimer) {
-        clearInterval(this.undoTickTimer);
-        this.undoTickTimer = null;
+      if (this.undoQueue.length === 0) {
+        this.resetUndoPause();
+        if (this.undoTickTimer) {
+          clearInterval(this.undoTickTimer);
+          this.undoTickTimer = null;
+        }
       }
     }, 150);
   }
 
   setUndoHover(paused: boolean) {
-    if (paused && !this.undoPaused) {
-      this.undoPaused = true;
-      this.undoPauseStartedAt = Date.now();
-    } else if (!paused && this.undoPaused) {
-      const delta = Date.now() - this.undoPauseStartedAt;
-      this.undoPaused = false;
-      this.undoNowMs = Date.now();
-      this.undoQueue = this.undoQueue.map((e) => ({ ...e, expiresAt: e.expiresAt + delta }));
+    if (paused) {
+      if (this.undoQueue.length === 0) {
+        this.resetUndoPause();
+        return;
+      }
+      if (!this.undoPaused) {
+        this.undoPaused = true;
+        this.undoPauseStartedAt = Date.now();
+      }
+      return;
     }
+    if (!this.undoPaused || this.undoPauseStartedAt <= 0 || this.undoQueue.length === 0) {
+      this.resetUndoPause();
+      return;
+    }
+    const now = Date.now();
+    const rawDelta = Math.max(0, now - this.undoPauseStartedAt);
+    const delta = Math.min(rawDelta, AppStore.UNDO_TTL_MS);
+    this.resetUndoPause();
+    this.undoNowMs = now;
+    this.undoQueue = this.undoQueue.map((e) => ({
+      ...e,
+      expiresAt: Math.min(now + AppStore.UNDO_TTL_MS, e.expiresAt + delta),
+    }));
   }
 
   dismissUndo(id?: string) {
     if (!id) {
       this.undoQueue = [];
+      this.resetUndoPause();
     } else {
       this.undoQueue = this.undoQueue.filter((e) => e.id !== id);
+      if (this.undoQueue.length === 0) {
+        this.resetUndoPause();
+      }
     }
   }
 
@@ -634,6 +682,9 @@ export class AppStore {
     const entry = this.undoQueue.find((e) => e.id === id);
     if (!entry) return;
     this.undoQueue = this.undoQueue.filter((e) => e.id !== id);
+    if (this.undoQueue.length === 0) {
+      this.resetUndoPause();
+    }
     await api.reopenItemsBatch(entry.uids);
     triggerHaptic("tap");
     await this.refreshAfterMutation(entry.uids[0]);
@@ -642,6 +693,7 @@ export class AppStore {
   async undoAllPending() {
     const allUids = this.undoQueue.flatMap((e) => e.uids);
     this.undoQueue = [];
+    this.resetUndoPause();
     if (allUids.length === 0) return;
     await api.reopenItemsBatch(allUids);
     triggerHaptic("tap");
@@ -698,6 +750,11 @@ export class AppStore {
           typeof loaded.notifications?.completion_sound_enabled === "boolean"
             ? loaded.notifications.completion_sound_enabled
             : true,
+        toast_auto_hide_secs:
+          typeof loaded.notifications?.toast_auto_hide_secs === "number" &&
+          Number.isFinite(loaded.notifications.toast_auto_hide_secs)
+            ? Math.max(0, Math.min(3600, Math.round(loaded.notifications.toast_auto_hide_secs)))
+            : 0,
       },
       defaults: {
         ...def.defaults,
@@ -738,7 +795,11 @@ export class AppStore {
         typeof loaded.start_minimized_to_tray === "boolean" ? loaded.start_minimized_to_tray : def.start_minimized_to_tray,
       app_lock_enabled: typeof loaded.app_lock_enabled === "boolean" ? loaded.app_lock_enabled : def.app_lock_enabled,
       mcp: { ...def.mcp, ...(loaded.mcp ?? {}) },
-      ai: { ...def.ai, ...(loaded.ai ?? {}) },
+      ai: {
+        ...def.ai,
+        ...(loaded.ai ?? {}),
+        custom_skills: Array.isArray(loaded.ai?.custom_skills) ? loaded.ai.custom_skills : [],
+      },
       obsidian: { ...def.obsidian, ...(loaded.obsidian ?? {}) },
       custom_accent: loaded.custom_accent ?? null,
       custom_background: loaded.custom_background ?? null,
@@ -828,6 +889,15 @@ export class AppStore {
         typeof loaded.jedi_ritual_weekly_time === "string" && loaded.jedi_ritual_weekly_time.trim()
           ? loaded.jedi_ritual_weekly_time.trim()
           : "19:00",
+      show_empty_section_counters: Boolean(loaded.show_empty_section_counters),
+      quick_add_presets_enabled:
+        typeof loaded.quick_add_presets_enabled === "boolean"
+          ? loaded.quick_add_presets_enabled
+          : true,
+      quick_add_date_presets:
+        Array.isArray(loaded.quick_add_date_presets) && loaded.quick_add_date_presets.length > 0
+          ? loaded.quick_add_date_presets.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : def.quick_add_date_presets,
     };
     this.applyTheme(this.appPrefs.theme);
     if (this.appPrefs.jedi_mode !== "off") {
@@ -1536,6 +1606,7 @@ export class AppStore {
 
   async selectItem(uid: string) {
     this.detailDismissed = false;
+    this.aiSideBySideList = false;
     this.selectedUid = uid;
     const detail = await api.getItemDetail(uid);
     if (this.selectedUid === uid && !this.detailDismissed) {
@@ -1762,6 +1833,9 @@ export class AppStore {
       this.playDoneSound();
       triggerHaptic("complete");
       const now = Date.now();
+      if (this.undoQueue.length === 0) {
+        this.resetUndoPause();
+      }
       this.undoNowMs = now;
       const undoUids = [uid, ...cascaded];
       const title =
@@ -1774,7 +1848,7 @@ export class AppStore {
           title,
           uids: undoUids,
           createdAt: now,
-          expiresAt: now + 10_000,
+          expiresAt: now + AppStore.UNDO_TTL_MS,
         },
         ...this.undoQueue.filter((e) => !e.uids.includes(uid)),
       ].slice(0, 6);

@@ -2098,8 +2098,9 @@
   }
   .nav-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 4px 8px 10px;
+    padding: 4px 8px 18px;
     min-width: 0;
   }
   .brand {

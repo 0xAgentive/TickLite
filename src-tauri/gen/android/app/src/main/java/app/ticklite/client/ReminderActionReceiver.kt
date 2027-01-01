@@ -57,7 +57,10 @@ class ReminderActionReceiver : BroadcastReceiver() {
             ReminderScheduler.ACTION_SNOOZE_1H,
             ReminderScheduler.ACTION_SNOOZE_3H,
             ReminderScheduler.ACTION_SNOOZE_TOMORROW -> {
-              val nextMs = when (action) {
+              val extraMins = intent.getIntExtra("snooze_minutes", -1)
+              val nextMs = if (extraMins > 0) {
+                nowMs + extraMins.toLong() * 60_000L
+              } else when (action) {
                 ReminderScheduler.ACTION_SNOOZE_15M -> nowMs + 15L * 60_000L
                 ReminderScheduler.ACTION_SNOOZE_1H -> nowMs + 60L * 60_000L
                 ReminderScheduler.ACTION_SNOOZE_3H -> nowMs + 180L * 60_000L

@@ -8,7 +8,7 @@
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { precisionEditorExtensions } from "../editorTheme";
   import { api, isTauriRuntime, type ItemActivityDto, type ItemDetailDto, type JediTimerSnapshotDto, type ParsedQuickAdd, type PendingPomodoroSummaryDto } from "../api";
-  import { formatDateTimeByPrefs, formatDueBadgeText, isTaskOverdue } from "../dateFormat";
+  import { formatDateTimeByPrefs, formatDueBadgeText, formatDurationHM, isTaskOverdue } from "../dateFormat";
   import { extractUniqueLinks, openParsedTarget, splitTextWithLinks } from "../linkParser";
   import { renderMarkdownReadHtml, toggleCheckboxOnLine } from "../markdownRender";
   import { platform } from "../platform.svelte";
@@ -775,15 +775,153 @@
     }
   }
 
+  // BL-203: lazy TTL-cached VPS blob quota for Attach tooltip
+  let vpsQuotaCache = $state<{ fetchedAt: number; usedMb: string; quotaMb: string; pct: string; offline: boolean } | null>(null);
+  let attachTipOpen = $state(false);
+  let vpsQuotaLoading = false;
+  async function ensureVpsQuotaTooltip() {
+    if (vpsQuotaLoading) return;
+    if (vpsQuotaCache && Date.now() - vpsQuotaCache.fetchedAt < 60_000) return;
+    if (!store.syncConfigured) {
+      vpsQuotaCache = { fetchedAt: Date.now(), usedMb: "0", quotaMb: "0", pct: "0", offline: true };
+      return;
+    }
+    vpsQuotaLoading = true;
+    try {
+      const q = await api.getVpsBlobQuota();
+      vpsQuotaCache = {
+        fetchedAt: Date.now(),
+        usedMb: (q.used_bytes / (1024 * 1024)).toFixed(1),
+        quotaMb: (q.quota_bytes / (1024 * 1024)).toFixed(0),
+        pct: q.percent_used.toFixed(0),
+        offline: false,
+      };
+    } catch {
+      vpsQuotaCache = { fetchedAt: Date.now(), usedMb: "0", quotaMb: "0", pct: "0", offline: true };
+    } finally {
+      vpsQuotaLoading = false;
+    }
+  }
+  let attachQuotaTooltipText = $derived.by(() => {
+    const fmts = isEn()
+      ? "Formats: PDF, DOCX, PNG/JPG/WEBP, ZIP, TXT, MD · Max 10 MB/file"
+      : "Форматы: PDF, DOCX, PNG/JPG/WEBP, ZIP, TXT, MD · До 10 МБ/файл";
+    if (!vpsQuotaCache) return fmts;
+    if (vpsQuotaCache.offline) {
+      return `${fmts} · ${isEn() ? "Local storage (VPS sync off)" : "Локально (VPS sync выключен)"}`;
+    }
+    return `${fmts} · VPS: ${vpsQuotaCache.usedMb}/${vpsQuotaCache.quotaMb} MB (${vpsQuotaCache.pct}%)`;
+  });
+
+  // BL-204: unified compact schedule pill label
+  let schedPopOpen = $state(false);
+  function formatCompactScheduleLabel(): string {
+    const sIso = startDraft ? parseLocalDraftToIso(startDraft, allDayDraft) : null;
+    const dIso = dueDraft ? parseLocalDraftToIso(dueDraft, allDayDraft) : null;
+    if (!sIso && !dIso) return isEn() ? "Date" : "Срок";
+    const sDate = sIso ? new Date(sIso) : null;
+    const dDate = dIso ? new Date(dIso) : null;
+    const curYear = new Date().getFullYear();
+    const fmtD = (d: Date) => {
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      return d.getFullYear() !== curYear ? `${dd}.${mm}.${d.getFullYear()}` : `${dd}.${mm}`;
+    };
+    const fmtT = (d: Date) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    const eff = dDate ?? sDate!;
+    if (!sDate || !dDate || sDate.getTime() === dDate.getTime()) {
+      return allDayDraft ? fmtD(eff) : `${fmtD(eff)} ${fmtT(eff)}`;
+    }
+    const sameDay =
+      sDate.getFullYear() === dDate.getFullYear() &&
+      sDate.getMonth() === dDate.getMonth() &&
+      sDate.getDate() === dDate.getDate();
+    if (sameDay) {
+      return allDayDraft ? fmtD(sDate) : `${fmtD(sDate)} · ${fmtT(sDate)}–${fmtT(dDate)}`;
+    }
+    return `${fmtD(sDate)}–${fmtD(dDate)}`;
+  }
+
+  // BL-213: track clicks inside DetailPane outside editable fields for Ctrl+V / Ctrl+М paste
+  let detailPaneEl: HTMLElement | undefined = $state();
+  let lastClickInDetail = $state(false);
+  let pasteHandledAt = 0;
+  function isEditableTarget(el: EventTarget | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    return Boolean(el.closest("input, textarea, [contenteditable='true'], [contenteditable=''], .cm-editor, select"));
+  }
+  async function attachFromOsClipboard(targetUid: string): Promise<boolean> {
+    if (!isTauriRuntime() || !platform.caps.is_desktop) return false;
+    uploadingAtt = true;
+    try {
+      const updated = await api.attachClipboardFromOs(targetUid);
+      if (updated) {
+        applyDetailIfActive(targetUid, updated);
+        await store.refreshAfterMutation(targetUid);
+        store.showToast(isEn() ? "Attached from clipboard" : "Вложение вставлено из буфера обмена");
+        return true;
+      }
+      return false;
+    } catch (err) {
+      store.showToast(isEn() ? `Clipboard error: ${err}` : `Ошибка вставки: ${err}`);
+      return true;
+    } finally {
+      uploadingAtt = false;
+    }
+  }
+
   async function handleDetailPaste(e: ClipboardEvent) {
     const det = store.selectedDetail;
     if (!det) return;
+    if (isEditableTarget(e.target)) return;
+    if (Date.now() - pasteHandledAt < 120 || uploadingAtt) return;
     const items = Array.from(e.clipboardData?.items ?? []);
-    const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
-    const file = imgItem?.getAsFile();
-    if (!file) return;
+    const fileItems = items.filter((it) => it.kind === "file");
+    const directFiles = Array.from(e.clipboardData?.files ?? []);
+    const files: File[] =
+      directFiles.length > 0
+        ? directFiles
+        : fileItems.map((it) => it.getAsFile()).filter((f): f is File => f !== null);
+    if (files.length === 0) {
+      // Windows Explorer CF_HDROP / Snipping Tool DIB fallback via Rust
+      pasteHandledAt = Date.now();
+      const ok = await attachFromOsClipboard(det.uid);
+      if (ok) e.preventDefault();
+      return;
+    }
+    pasteHandledAt = Date.now();
     e.preventDefault();
-    await uploadImageFile(file);
+    const targetUid = det.uid;
+    const MAX_BYTES = 10 * 1024 * 1024;
+    let attached = 0;
+    for (const f of files.slice(0, 10)) {
+      if (f.size > MAX_BYTES) {
+        store.showToast(isEn() ? `File "${f.name}" exceeds 10 MB limit` : `Файл «${f.name}» превышает лимит 10 МБ`);
+        continue;
+      }
+      if (isImageAttachment(f.type, f.name)) {
+        await uploadImageFile(f);
+        attached += 1;
+      } else {
+        try {
+          uploadingAtt = true;
+          const b64 = await fileToBase64(f);
+          const updated = await api.attachClipboardImage(targetUid, f.name || `file_${Date.now()}.bin`, b64);
+          if (updated) {
+            applyDetailIfActive(targetUid, updated);
+            attached += 1;
+          }
+        } catch (err) {
+          store.showToast(isEn() ? `Attachment error (${f.name}): ${err}` : `Ошибка прикрепления (${f.name}): ${err}`);
+        } finally {
+          uploadingAtt = false;
+        }
+      }
+    }
+    if (attached > 0) {
+      await store.refreshAfterMutation(targetUid);
+      store.showToast(isEn() ? `Attached files: ${attached}` : `Прикреплено файлов: ${attached}`);
+    }
   }
 
   async function handleDetailDrop(e: DragEvent) {
@@ -2167,11 +2305,41 @@
 <svelte:window
   onpointermove={onWindowPointerMove}
   onpointerup={onWindowPointerUp}
+  onpointerdown={(e) => {
+    lastClickInDetail = Boolean(detailPaneEl && e.target instanceof Node && detailPaneEl.contains(e.target));
+  }}
+  onpaste={(e) => {
+    if (
+      !store.selectedDetail ||
+      !(lastClickInDetail || Boolean(detailPaneEl && detailPaneEl.contains(document.activeElement))) ||
+      isEditableTarget(e.target)
+    ) return;
+    void handleDetailPaste(e);
+  }}
   onmouseup={(e) => {
     if (e.button === 3 && canGoBack()) { e.preventDefault(); goHistory(-1); }
     else if (e.button === 4 && canGoForward()) { e.preventDefault(); goHistory(1); }
   }}
   onkeydown={(e) => {
+    const kLow = e.key.toLowerCase();
+    if (
+      store.selectedDetail &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      (e.code === "KeyV" || kLow === "v" || kLow === "м") &&
+      (lastClickInDetail || (detailPaneEl && detailPaneEl.contains(document.activeElement))) &&
+      !isEditableTarget(e.target) &&
+      !isEditableTarget(document.activeElement)
+    ) {
+      // Fallback for Windows Explorer CF_HDROP / bitmap when WebView paste yields no files
+      const targetUid = store.selectedDetail.uid;
+      setTimeout(() => {
+        if (Date.now() - pasteHandledAt > 120 && !uploadingAtt) {
+          void attachFromOsClipboard(targetUid);
+        }
+      }, 60);
+      return;
+    }
     if (e.key === "Escape" && projHintOpen) {
       e.preventDefault();
       projHintOpen = false;
@@ -2220,6 +2388,8 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
+  bind:this={detailPaneEl}
+  tabindex="-1"
   class="detail-pane"
   class:standalone
   class:fullscreen={isFullscreen}
@@ -2228,8 +2398,7 @@
   class:dialog-mode={compactOverlay && dialogMode}
   class:has-mobile-toolbar={toolbarOpen && viewMode === "edit" && !platform.caps.is_desktop}
   class:drag-att={dragOverAtt}
-  style={compactOverlay && dialogMode && sheetDragOffset > 0 ? `transform: translateY(${sheetDragOffset}px);` : undefined}
-  onpaste={(e) => void handleDetailPaste(e)}
+  style={compactOverlay && dialogMode && sheetDragOffset > 0 ? `transform: translateY(${sheetDragOffset}px); outline: none;` : "outline: none;"}
   ondragenter={(e) => {
     if (e.dataTransfer?.types?.includes("Files")) {
       e.preventDefault();
@@ -2843,11 +3012,11 @@
             class:active={det.focus_sessions > 0}
             onclick={() => void handleHeaderPomoClick()}
             title={det.focus_sessions > 0
-              ? (isEn() ? `Start Pomodoro · History: ${det.focus_sessions} sessions (${det.focus_sessions * 25}m)` : `Запустить Помодоро · Всего: ${det.focus_sessions} сессий (${det.focus_sessions * 25}м)`)
+              ? (isEn() ? `Start Pomodoro · History: ${det.focus_sessions} sessions (${formatDurationHM(det.focus_sessions * 25, true)})` : `Запустить Помодоро · Всего: ${det.focus_sessions} сессий (${formatDurationHM(det.focus_sessions * 25, false)})`)
               : (isEn() ? "Start Pomodoro on this task" : "Запустить Помодоро на этой задаче")}
           >
             <Icon name="play" size={11} color="var(--accent-text)" />
-            <span>{det.focus_sessions > 0 ? `${det.focus_sessions} · ${det.focus_sessions * 25}${isEn() ? "m" : "м"}` : "Pomo"}</span>
+            <span>{det.focus_sessions > 0 ? `${det.focus_sessions} · ${formatDurationHM(det.focus_sessions * 25, isEn())}` : "Pomo"}</span>
           </button>
         {/if}
 
@@ -3079,44 +3248,6 @@
             <Icon name="chevron-down" size={11} />
           </button>
         </div>
-        <div
-          class="rec-wrap"
-          use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
-        >
-          <button
-            type="button"
-            class="repeat-pill icon-inline"
-            class:is-set={Boolean(repeatDraft)}
-            onclick={() => (recPickerOpen = !recPickerOpen)}
-            title={repeatDraft ? `${isEn() ? "Repeat" : "Повторение"}: ${formatRruleHuman(repeatDraft)}\n(${repeatDraft})` : (isEn() ? "Configure task repeat" : "Настроить повторение задачи")}
-          >
-            <Icon name="repeat" size={12} color={repeatDraft ? "var(--accent)" : "currentColor"} />
-            <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
-          </button>
-          {#if recPickerOpen}
-            <div class="mob-pop-scrim" role="presentation" onclick={() => (recPickerOpen = false)}></div>
-            <div class="rec-pop-anchor" use:viewportClamp>
-              <RecurrencePicker
-                value={repeatDraft}
-                baseDate={dueDraft || det.due_at || null}
-                repeatMode={det.repeat_mode}
-                onApply={async (nextRrule, nextMode) => {
-                  repeatDraft = nextRrule;
-                  scheduleSave(["repeat_rrule"]);
-                  await flushPendingSave();
-                  if (nextRrule && nextMode) {
-                    await api.setItemJediFlags({ uid: det.uid, repeatMode: nextMode });
-                    await store.refreshAfterMutation(det.uid);
-                  }
-                  if (!saveErrorMsg) {
-                    store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
-                  }
-                }}
-                onClose={() => (recPickerOpen = false)}
-              />
-            </div>
-          {/if}
-        </div>
         {#each det.tags as tg}
           <span class="tag-pill-split">
             <button
@@ -3153,96 +3284,143 @@
         <span class="meta-sched-sep" aria-hidden="true">|</span>
 
         <div class="sched-inline-group">
-        <button
-          type="button"
-          class="all-day-toggle"
-          class:active={allDayDraft}
-          aria-pressed={allDayDraft}
-          onclick={toggleAllDay}
-          title={isEn() ? "Toggle all-day date" : "Переключить режим «Весь день»"}
-        >
-          {isEn() ? "All day" : "Весь день"}
-        </button>
-        <div class="dtp-trigger-wrap" use:popoverScope={{ id: "detail-start-dtp", open: activeDatePop === "start", close: () => (activeDatePop = null) }}>
-          <button
-            type="button"
-            class="dtp-pill tabular"
-            onclick={() => (activeDatePop = activeDatePop === "start" ? null : "start")}
-            title={t("startDate")}
-          >
-            <span>{startDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(startDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Start" : "Начало")}</span>
-          </button>
-          {#if activeDatePop === "start"}
-            <div class="mob-pop-scrim" role="presentation" onclick={() => (activeDatePop = null)}></div>
-            <div class="dtp-pop-anchor" use:viewportClamp>
-              <DateTimePicker
-                value={parseLocalDraftToIso(startDraft, allDayDraft)}
-                allDay={allDayDraft}
-                lang={store.appPrefs.language}
-                showTime={true}
-                showPresets={true}
-                onApply={(iso, isAllDay) => {
-                  allDayDraft = isAllDay;
-                  startDraft = iso ? toLocalInput(iso) : "";
-                  activeDatePop = null;
-                  onStartDraftChange();
-                }}
-                onCancel={() => (activeDatePop = null)}
-              />
-            </div>
-          {/if}
-        </div>
-        <span class="sched-arrow">→</span>
-        <div class="dtp-trigger-wrap" use:popoverScope={{ id: "detail-due-dtp", open: activeDatePop === "due", close: () => (activeDatePop = null) }}>
-          <button
-            type="button"
-            class="dtp-pill tabular"
-            onclick={() => (activeDatePop = activeDatePop === "due" ? null : "due")}
-            title={t("endDate")}
-          >
-            <span>{dueDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(dueDraft, allDayDraft), allDayDraft, store.appPrefs.date_time) : (isEn() ? "Due" : "Срок")}</span>
-          </button>
-          {#if activeDatePop === "due"}
-            <div class="mob-pop-scrim" role="presentation" onclick={() => (activeDatePop = null)}></div>
-            <div class="dtp-pop-anchor" use:viewportClamp>
-              <DateTimePicker
-                value={parseLocalDraftToIso(dueDraft, allDayDraft)}
-                allDay={allDayDraft}
-                lang={store.appPrefs.language}
-                showTime={true}
-                showPresets={true}
-                onApply={(iso, isAllDay) => {
-                  allDayDraft = isAllDay;
-                  dueDraft = iso ? toLocalInput(iso) : "";
-                  activeDatePop = null;
-                  onDueDraftChange();
-                }}
-                onCancel={() => (activeDatePop = null)}
-              />
-            </div>
-          {/if}
-        </div>
-        {#if !allDayDraft && startDraft && dueDraft}
-          <select
-            class="dur-select tabular"
-            aria-label={isEn() ? "Task duration" : "Длительность задачи"}
-            title={isEn() ? "Select duration (updates end time)" : "Выбрать длительность (обновит время окончания)"}
-            value={currentDurationMins() > 0 ? String(currentDurationMins()) : ""}
-            onchange={(e) => {
-              const v = Number((e.currentTarget as HTMLSelectElement).value);
-              if (!Number.isNaN(v)) applyDurationMinutes(v);
-            }}
-          >
-            <option value="">{durationLabel() ? durationLabel() : (isEn() ? "Dur." : "Длит.")}</option>
-            <option value="0">{isEn() ? "0m" : "0м"}</option>
-            {#each [15, 30, 45, 60, 90, 120, 180] as mins}
-              <option value={String(mins)}>{mins < 60 ? `${mins}${isEn() ? "m" : "м"}` : `${mins / 60}${isEn() ? "h" : "ч"}`}</option>
-            {/each}
-            {#if currentDurationMins() > 0 && ![15, 30, 45, 60, 90, 120, 180].includes(currentDurationMins())}
-              <option value={String(currentDurationMins())}>{durationLabel()}</option>
+          <div class="dtp-trigger-wrap" use:popoverScope={{ id: "detail-unified-dtp", open: schedPopOpen, close: () => { schedPopOpen = false; activeDatePop = null; } }}>
+            <button
+              type="button"
+              class="dtp-pill tabular"
+              onclick={() => (schedPopOpen = !schedPopOpen)}
+              title={isEn() ? "Date, time range & All-day" : "Дата, интервал и «Весь день»"}
+            >
+              <Icon name="calendar" size={12} color={startDraft || dueDraft ? "var(--accent-text)" : "currentColor"} />
+              <span>{formatCompactScheduleLabel()}</span>
+            </button>
+            {#if schedPopOpen}
+              <div class="mob-pop-scrim" role="presentation" onclick={() => { schedPopOpen = false; activeDatePop = null; }}></div>
+              <div class="dtp-pop-anchor" use:viewportClamp style="min-width:268px;padding:8px;display:flex;flex-direction:column;gap:8px;background:var(--bg-overlay);border:1px solid var(--border-default);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <span style="font-size:12px;color:var(--ink-secondary);">{isEn() ? "All day" : "Весь день"}</span>
+                  <button
+                    type="button"
+                    class="all-day-toggle"
+                    class:active={allDayDraft}
+                    aria-pressed={allDayDraft}
+                    onclick={toggleAllDay}
+                  >
+                    {allDayDraft ? (isEn() ? "On" : "Вкл") : (isEn() ? "Off" : "Выкл")}
+                  </button>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button
+                    type="button"
+                    class="dtp-pill tabular"
+                    style="flex:1;justify-content:center;"
+                    onclick={() => (activeDatePop = activeDatePop === "start" ? null : "start")}
+                  >
+                    {isEn() ? "Start" : "Начало"}: {startDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(startDraft, allDayDraft), allDayDraft, store.appPrefs.date_time, true) : "—"}
+                  </button>
+                  <button
+                    type="button"
+                    class="dtp-pill tabular"
+                    style="flex:1;justify-content:center;"
+                    onclick={() => (activeDatePop = activeDatePop === "due" ? null : "due")}
+                  >
+                    {isEn() ? "Due" : "Срок"}: {dueDraft ? formatDateTimeByPrefs(parseLocalDraftToIso(dueDraft, allDayDraft), allDayDraft, store.appPrefs.date_time, true) : "—"}
+                  </button>
+                </div>
+                {#if activeDatePop === "start"}
+                  <DateTimePicker
+                    value={parseLocalDraftToIso(startDraft, allDayDraft)}
+                    allDay={allDayDraft}
+                    lang={store.appPrefs.language}
+                    showTime={true}
+                    showPresets={true}
+                    onApply={(iso, isAllDay) => {
+                      allDayDraft = isAllDay;
+                      startDraft = iso ? toLocalInput(iso) : "";
+                      activeDatePop = null;
+                      onStartDraftChange();
+                    }}
+                    onCancel={() => (activeDatePop = null)}
+                  />
+                {:else}
+                  <DateTimePicker
+                    value={parseLocalDraftToIso(dueDraft, allDayDraft)}
+                    allDay={allDayDraft}
+                    lang={store.appPrefs.language}
+                    showTime={true}
+                    showPresets={true}
+                    onApply={(iso, isAllDay) => {
+                      allDayDraft = isAllDay;
+                      dueDraft = iso ? toLocalInput(iso) : "";
+                      activeDatePop = null;
+                      schedPopOpen = false;
+                      onDueDraftChange();
+                    }}
+                    onCancel={() => (schedPopOpen = false)}
+                  />
+                {/if}
+              </div>
             {/if}
-          </select>
-        {/if}
+          </div>
+          {#if !allDayDraft && startDraft && dueDraft}
+            <select
+              class="dur-select tabular"
+              aria-label={isEn() ? "Task duration" : "Длительность задачи"}
+              title={isEn() ? "Select duration (updates end time)" : "Выбрать длительность (обновит время окончания)"}
+              value={currentDurationMins() > 0 ? String(currentDurationMins()) : ""}
+              onchange={(e) => {
+                const v = Number((e.currentTarget as HTMLSelectElement).value);
+                if (!Number.isNaN(v)) applyDurationMinutes(v);
+              }}
+            >
+              <option value="">{durationLabel() ? durationLabel() : (isEn() ? "Dur." : "Длит.")}</option>
+              <option value="0">{isEn() ? "0m" : "0м"}</option>
+              {#each [15, 30, 45, 60, 90, 120, 180] as mins}
+                <option value={String(mins)}>{mins < 60 ? `${mins}${isEn() ? "m" : "м"}` : `${mins / 60}${isEn() ? "h" : "ч"}`}</option>
+              {/each}
+              {#if currentDurationMins() > 0 && ![15, 30, 45, 60, 90, 120, 180].includes(currentDurationMins())}
+                <option value={String(currentDurationMins())}>{durationLabel()}</option>
+              {/if}
+            </select>
+          {/if}
+          <div
+            class="rec-wrap"
+            use:popoverScope={{ id: "detail-rec-pop", open: recPickerOpen, close: () => (recPickerOpen = false) }}
+          >
+            <button
+              type="button"
+              class="repeat-pill icon-inline"
+              class:is-set={Boolean(repeatDraft)}
+              onclick={() => (recPickerOpen = !recPickerOpen)}
+              title={repeatDraft ? `${isEn() ? "Repeat" : "Повторение"}: ${formatRruleHuman(repeatDraft)}\n(${repeatDraft})` : (isEn() ? "Configure task repeat" : "Настроить повторение задачи")}
+            >
+              <Icon name="repeat" size={12} color={repeatDraft ? "var(--accent)" : "currentColor"} />
+              <span>{repeatDraft ? formatRruleHuman(repeatDraft) : t("addRepeat")}</span>
+            </button>
+            {#if recPickerOpen}
+              <div class="mob-pop-scrim" role="presentation" onclick={() => (recPickerOpen = false)}></div>
+              <div class="rec-pop-anchor" use:viewportClamp>
+                <RecurrencePicker
+                  value={repeatDraft}
+                  baseDate={dueDraft || det.due_at || null}
+                  repeatMode={det.repeat_mode}
+                  onApply={async (nextRrule, nextMode) => {
+                    repeatDraft = nextRrule;
+                    scheduleSave(["repeat_rrule"]);
+                    await flushPendingSave();
+                    if (nextRrule && nextMode) {
+                      await api.setItemJediFlags({ uid: det.uid, repeatMode: nextMode });
+                      await store.refreshAfterMutation(det.uid);
+                    }
+                    if (!saveErrorMsg) {
+                      store.showToast(isEn() ? (nextRrule ? `Repeat: ${formatRruleHuman(nextRrule)}` : "Repeat disabled") : (nextRrule ? `Повтор: ${formatRruleHuman(nextRrule)}` : "Повторение отключено"));
+                    }
+                  }}
+                  onClose={() => (recPickerOpen = false)}
+                />
+              </div>
+            {/if}
+          </div>
         </div>
         <div
           class="rem-wrap"
@@ -3481,6 +3659,7 @@
           <button
             type="button"
             class="jedi-help-q"
+            use:jediHelpAction={det.defer_until && det.defer_until > Date.now() ? "hide_7d" : det.jedi_box === "later" ? "later" : "hide_7d"}
             aria-label={isEn() ? "Help: Later vs Hide 7d" : "Справка: В позже vs Скрыть 7д"}
             onclick={(e) => {
               e.stopPropagation();
@@ -3624,7 +3803,7 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleSubtasksCollapsed}>
               <Icon name={subtasksCollapsed ? "chevron-right" : "chevron-down"} size={12} />
-              <span>{t("subtasks")} ({det.subtasks.filter((s) => s.status === "completed").length}/{det.subtasks.length})</span>
+              <span>{t("subtasks")}{det.subtasks.length > 0 || store.appPrefs.show_empty_section_counters ? ` (${det.subtasks.filter((s) => s.status === "completed").length}/${det.subtasks.length})` : ""}</span>
             </button>
             {#if doneSubCount > 0}
               <button
@@ -3853,7 +4032,7 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <button type="button" class="notes-collapse-btn sub-header tabular" onclick={toggleChecklistCollapsed}>
               <Icon name={checklistCollapsed ? "chevron-right" : "chevron-down"} size={12} />
-              <span>{t("checklist")} ({det.checklist.filter((c) => c.completed).length}/{det.checklist.length})</span>
+              <span>{t("checklist")}{det.checklist.length > 0 || store.appPrefs.show_empty_section_counters ? ` (${det.checklist.filter((c) => c.completed).length}/${det.checklist.length})` : ""}</span>
             </button>
             {#if jediEnabled && det.checklist.length > 0}
               <div style="display:flex;align-items:center;gap:4px;font-size:11px;">
@@ -4105,25 +4284,71 @@
 
     {#if !isNoteMode || det.attachments.length > 0}
     <div class="att-box">
-      <div class="att-head-row">
-        <div
-          class="sub-header"
-          title={isEn() ? "Paste (Ctrl+V) or drag & drop images (≤300 KB compressed)" : "Ctrl+V или перетащите фото (≤300 КБ со сжатием)"}
-        >{t("attachments")} ({det.attachments.length})</div>
-        <div class="att-head-actions">
+      {#if det.attachments.length === 0 && !store.appPrefs.show_empty_section_counters}
+        <div class="att-head-row" style="justify-content:flex-start;gap:8px;">
+          <div style="position:relative;display:inline-flex;">
+            <button
+              type="button"
+              class="att-add-mini"
+              onclick={() => void attachFile()}
+              onmouseenter={() => { attachTipOpen = true; void ensureVpsQuotaTooltip(); }}
+              onmouseleave={() => { attachTipOpen = false; }}
+              onfocus={() => { attachTipOpen = true; void ensureVpsQuotaTooltip(); }}
+              onblur={() => { attachTipOpen = false; }}
+              title={attachQuotaTooltipText}
+            >
+              <Icon name="paperclip" size={12} /> <span>{isEn() ? "Attach file" : "Прикрепить вложение"}</span>
+            </button>
+            {#if attachTipOpen}
+              <div
+                class="att-quota-tip"
+                role="tooltip"
+                style="position:absolute;left:0;bottom:calc(100% + 6px);z-index:40;min-width:230px;max-width:300px;padding:7px 9px;border-radius:8px;background:var(--bg-overlay);border:1px solid var(--border-default);box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:11px;line-height:1.35;color:var(--ink-secondary);pointer-events:none;"
+              >
+                {attachQuotaTooltipText}
+              </div>
+            {/if}
+          </div>
           {#if uploadingAtt}
             <span class="att-hint">{isEn() ? "Compressing…" : "Сжатие…"}</span>
           {/if}
-          <button
-            type="button"
-            class="att-add-mini"
-            onclick={() => void attachFile()}
-            title={isEn() ? "Attach file · Paste (Ctrl+V) or drop images (≤300 KB)" : "Прикрепить файл · Ctrl+V или перетащите фото (≤300 КБ)"}
-          >
-            <Icon name="paperclip" size={12} /> <span>{t("attachFile")}</span>
-          </button>
         </div>
-      </div>
+      {:else}
+        <div class="att-head-row">
+          <div
+            class="sub-header"
+            title={attachQuotaTooltipText}
+          >{t("attachments")}{det.attachments.length > 0 || store.appPrefs.show_empty_section_counters ? ` (${det.attachments.length})` : ""}</div>
+          <div class="att-head-actions">
+            {#if uploadingAtt}
+              <span class="att-hint">{isEn() ? "Compressing…" : "Сжатие…"}</span>
+            {/if}
+            <div style="position:relative;display:inline-flex;">
+              <button
+                type="button"
+                class="att-add-mini"
+                onclick={() => void attachFile()}
+                onmouseenter={() => { attachTipOpen = true; void ensureVpsQuotaTooltip(); }}
+                onmouseleave={() => { attachTipOpen = false; }}
+                onfocus={() => { attachTipOpen = true; void ensureVpsQuotaTooltip(); }}
+                onblur={() => { attachTipOpen = false; }}
+                title={attachQuotaTooltipText}
+              >
+                <Icon name="paperclip" size={12} /> <span>{t("attachFile")}</span>
+              </button>
+              {#if attachTipOpen}
+                <div
+                  class="att-quota-tip"
+                  role="tooltip"
+                  style="position:absolute;right:0;bottom:calc(100% + 6px);z-index:40;min-width:230px;max-width:300px;padding:7px 9px;border-radius:8px;background:var(--bg-overlay);border:1px solid var(--border-default);box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:11px;line-height:1.35;color:var(--ink-secondary);pointer-events:none;"
+                >
+                  {attachQuotaTooltipText}
+                </div>
+              {/if}
+            </div>
+          </div>
+        </div>
+      {/if}
       {#if uploadingAtt}
         <div class="att-uploading-row" role="status" aria-live="polite">
           <span class="att-spinner" aria-hidden="true"></span>
@@ -4439,6 +4664,10 @@
   }
   .detail-pane.compact-beside-ai {
     min-width: 380px;
+  }
+  .detail-pane.compact-beside-ai .detail-top {
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
   .icon-inline {
     display: inline-flex;

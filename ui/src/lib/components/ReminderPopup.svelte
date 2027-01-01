@@ -10,7 +10,27 @@
   import Icon from "./Icon.svelte";
 
   let queue = $state<DueReminderDto[]>([]);
+  let hovered = $state(false);
+  let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenReminder: UnlistenFn | null = null;
+
+  function clearAutoHideTimer() {
+    if (autoHideTimer) {
+      clearTimeout(autoHideTimer);
+      autoHideTimer = null;
+    }
+  }
+
+  $effect(() => {
+    clearAutoHideTimer();
+    const head = queue[0];
+    const secs = Math.max(0, Math.round(Number(store.appPrefs.notifications.toast_auto_hide_secs ?? 0)));
+    if (!head || hovered || secs <= 0) return;
+    autoHideTimer = setTimeout(() => {
+      dismiss(head.id);
+    }, secs * 1000);
+    return () => clearAutoHideTimer();
+  });
 
   onMount(async () => {
     if (!isTauriRuntime()) return;
@@ -30,6 +50,7 @@
   });
 
   onDestroy(() => {
+    clearAutoHideTimer();
     unlistenReminder?.();
   });
 
@@ -38,22 +59,33 @@
   }
 
   function formatSnoozeLabel(mins: number): string {
+    if (mins % 10080 === 0) return isEn() ? `+${mins / 10080}w` : `+${mins / 10080} нед`;
     if (mins % 1440 === 0) return isEn() ? `+${mins / 1440}d` : `+${mins / 1440} д`;
     if (mins >= 60 && mins % 60 === 0) return isEn() ? `+${mins / 60}h` : `+${mins / 60} ч`;
     return isEn() ? `+${mins}m` : `+${mins} мин`;
   }
 
   let presets = $derived(
-    store.appPrefs.notifications.snooze_presets?.length > 0
+    (store.appPrefs.notifications.snooze_presets?.length > 0
       ? store.appPrefs.notifications.snooze_presets
-      : [5, 15, 60, 180],
+      : [5, 15, 60, 180]
+    ).slice(0, 6),
   );
 
-  let configuredActions = $derived<NotifQuickActionId[]>(
-    store.appPrefs.notifications.quick_actions?.length
-      ? store.appPrefs.notifications.quick_actions.slice(0, 3)
-      : ["complete", "snooze_15m", "snooze_1h"],
-  );
+  // BL-198: Deduplicate Row 1 (primary actions + prominent Start Pomodoro, NO snooze_*) from Row 2 (all snooze_presets)
+  let primaryActions = $derived.by<NotifQuickActionId[]>(() => {
+    const raw = store.appPrefs.notifications.quick_actions?.length
+      ? store.appPrefs.notifications.quick_actions
+      : (["complete", "start_focus"] as NotifQuickActionId[]);
+    const nonSnooze = raw.filter((id) => !id.startsWith("snooze_"));
+    const out: NotifQuickActionId[] = [];
+    if (!nonSnooze.includes("complete")) out.push("complete");
+    for (const id of nonSnooze) {
+      if (!out.includes(id)) out.push(id);
+    }
+    if (!out.includes("start_focus")) out.push("start_focus");
+    return out;
+  });
 
   let hideDetails = $derived(store.appPrefs.notifications.show_details === "hide");
   let showDesc = $derived(!hideDetails && store.appPrefs.notifications.show_description !== false);
@@ -74,7 +106,7 @@
       case "snooze_1h": return isEn() ? "+1 hr" : "+1 час";
       case "snooze_3h": return isEn() ? "+3 hr" : "+3 часа";
       case "snooze_tomorrow": return isEn() ? "Tomorrow 09:00" : "Завтра 09:00";
-      case "start_focus": return isEn() ? "Focus" : "Фокус";
+      case "start_focus": return isEn() ? "Start Pomodoro" : "Запустить Помодоро";
       case "wont_do": return isEn() ? "Won't Do" : "Не буду";
     }
   }
@@ -114,7 +146,7 @@
 
   async function openInPopout(rem: DueReminderDto) {
     try {
-      await api.openPopoutWindow("item", rem.item_uid, rem.title, false);
+      await api.openPopoutWindow("item", rem.item_uid, rem.title, false, true);
       dismiss(rem.id);
     } catch (err) {
       store.showToast(String(err));
@@ -157,7 +189,23 @@
 {#if queue.length > 0 && store.appPrefs.notifications.mode !== "off"}
   <div class="rem-stack">
     {#each queue as rem (rem.id)}
-      <div class="rem-card hairline-panel">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="rem-card hairline-panel"
+        onmouseenter={() => (hovered = true)}
+        onmouseleave={() => (hovered = false)}
+        ondblclick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button, a, input, select")) return;
+          if (platform.caps.multi_window) {
+            void openInPopout(rem);
+          } else {
+            store.activeTab = "tasks";
+            void store.openDetailOverlay(rem.item_uid);
+            dismiss(rem.id);
+          }
+        }}
+      >
         <div class="rem-top">
           <span class="rem-badge">
             <Icon name="flag" size={13} color={prioColor(rem.priority)} filled={rem.priority === "high" || rem.priority === "medium"} />
@@ -222,10 +270,11 @@
         {/if}
 
         <div class="rem-actions">
-          {#each configuredActions as actId (actId)}
+          {#each primaryActions as actId (actId)}
             <button
               class="r-btn"
               class:ok={actId === "complete"}
+              class:pomo={actId === "start_focus"}
               class:danger={actId === "wont_do"}
               onclick={() => void runAction(rem, actId)}
             >
@@ -236,7 +285,7 @@
         </div>
 
         <div class="rem-snooze-row">
-          {#each presets.slice(0, 4) as mins (mins)}
+          {#each presets as mins (mins)}
             <button class="r-snz" onclick={() => void snooze(rem, mins)}>{formatSnoozeLabel(mins)}</button>
           {/each}
         </div>
@@ -395,6 +444,13 @@
   .r-btn.danger {
     color: var(--danger);
     border-color: rgba(255, 77, 109, 0.35);
+  }
+  .r-btn.pomo {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .r-btn.pomo:hover {
+    background: var(--accent-soft);
   }
   .rem-snooze-row {
     display: flex;

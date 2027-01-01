@@ -144,14 +144,26 @@
     navCollapsedManual !== null ? navCollapsedManual : layoutTier !== "wide",
   );
   let sidebarOccupiedW = $derived(navCollapsed ? RAIL_W : effectiveSidebarWidth);
+  let aiAnchoredToList = $derived(
+    store.activeTab === "tasks" && !["task", "note"].includes(store.aiContextScope.scope),
+  );
+  let aiCollapseDetailForList = $derived(
+    store.aiPanelOpen &&
+      !isCompactLayout &&
+      !isMobileUi &&
+      store.activeTab === "tasks" &&
+      store.aiSideBySideList &&
+      aiAnchoredToList,
+  );
   let aiBesideDetail = $derived(
     store.aiPanelOpen &&
+      !aiCollapseDetailForList &&
       !isCompactLayout &&
       !isMobileUi &&
       store.activeTab === "tasks" &&
       !store.detailDismissed &&
       Boolean(store.selectedDetail) &&
-      windowWidth >= Math.max(1480, sidebarOccupiedW + LIST_MIN + 380 + 420 + 20),
+      windowWidth >= Math.max(1420, sidebarOccupiedW + LIST_MIN + 360 + 380 + 16),
   );
   let aiReplaceDetail = $derived(
     store.aiPanelOpen && !isAiOverlay && !aiBesideDetail && !isCompactLayout && store.activeTab === "tasks",
@@ -162,7 +174,7 @@
   let hasRightPane = $derived(hasInlineDetail || aiReplaceDetail);
   let effectiveListWidth = $derived.by(() => {
     if (!hasRightPane) return listWidth;
-    const reservedRight = aiBesideDetail ? 380 + 420 : aiReplaceDetail ? 400 : DETAIL_MIN;
+    const reservedRight = aiBesideDetail ? 360 + 440 : aiReplaceDetail ? 400 : DETAIL_MIN;
     const maxAllowed = Math.min(720, Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - reservedRight - 12));
     return Math.max(LIST_MIN, Math.min(listWidth, maxAllowed));
   });
@@ -206,7 +218,7 @@
   }
 
   function updateListWidth(dx: number) {
-    const reservedRight = aiBesideDetail ? 380 + 420 : aiReplaceDetail ? 400 : DETAIL_MIN;
+    const reservedRight = aiBesideDetail ? 360 + 440 : aiReplaceDetail ? 400 : DETAIL_MIN;
     const maxByWindow = hasRightPane
       ? Math.max(LIST_MIN, windowWidth - sidebarOccupiedW - reservedRight - 12)
       : 720;
@@ -873,7 +885,7 @@
   }
 </script>
 
-<svelte:window bind:innerWidth={windowWidth} onkeydown={handleKeydown} />
+<svelte:window bind:innerWidth={windowWidth} onkeydown={handleKeydown} onblur={() => store.setUndoHover(false)} />
 
 {#if isWindowDock}
   {@const WindowDockComp = lazyComps.WindowDock}
@@ -913,7 +925,23 @@
         />
       {/if}
       {#if !isCompactLayout && !aiReplaceDetail}
-        {#if !store.detailDismissed && store.selectedDetail}
+        {#if aiBesideDetail && aiAnchoredToList && lazyComps.AiAgentPanel}
+          {@const AiCenterComp = lazyComps.AiAgentPanel}
+          <ResizeHandle onDelta={updateListWidth} onReset={resetListWidth} label={store.appPrefs.language === "en" ? "Task list width" : "Ширина списка задач"} />
+          <AiCenterComp
+            overlayMode={false}
+            replaceDetailMode={false}
+            centeredMode={true}
+            onSwitchToDetail={() => (store.aiPanelOpen = false)}
+          />
+          {#if !store.detailDismissed && store.selectedDetail}
+            <DetailPane
+              isExpanded={detailExpanded}
+              compactBesideAi={true}
+              onToggleExpand={() => (detailExpanded = !detailExpanded)}
+            />
+          {/if}
+        {:else if !store.detailDismissed && store.selectedDetail}
           {#if !detailExpanded}
             <ResizeHandle onDelta={updateListWidth} onReset={resetListWidth} label={store.appPrefs.language === "en" ? "Task list width" : "Ширина списка задач"} />
           {/if}
@@ -957,7 +985,7 @@
         {#if StatsComp}<StatsComp active={store.activeTab === "statistics"} />{/if}
       </div>
     {/if}
-    {#if store.aiPanelOpen && !aiReplaceDetail && lazyComps.AiAgentPanel}
+    {#if store.aiPanelOpen && !aiReplaceDetail && !(aiBesideDetail && aiAnchoredToList) && lazyComps.AiAgentPanel}
       {@const AiComp = lazyComps.AiAgentPanel}
       <AiComp
         overlayMode={isAiOverlay}

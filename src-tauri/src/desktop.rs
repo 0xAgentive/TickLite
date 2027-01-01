@@ -889,8 +889,29 @@ pub fn open_popout_window(
     target_id: &str,
     title: &str,
     always_on_top: bool,
+    spacious: bool,
 ) -> Result<String, String> {
-    open_popout_window_with_bounds(app, target_kind, target_id, title, always_on_top, None)
+    let bounds = if spacious && target_kind == "item" {
+        let (lw, lh, px, py) = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let s = m.scale_factor().max(1.0);
+                let mw = m.size().width as f64 / s;
+                let mh = m.size().height as f64 / s;
+                let w = (mw * 0.55).clamp(720.0, 1120.0);
+                let h = (mh * 0.85).clamp(640.0, 960.0);
+                let x = m.position().x + ((m.size().width as f64 - w * s) / 2.0).round() as i32;
+                let y = m.position().y + ((m.size().height as f64 - h * s) / 2.0).round() as i32;
+                ((w * s).round() as u32, (h * s).round() as u32, x, y)
+            })
+            .unwrap_or((860, 760, 120, 80));
+        Some(PopoutBounds { x: px, y: py, width: lw, height: lh, maximized: false })
+    } else {
+        None
+    };
+    open_popout_window_with_bounds(app, target_kind, target_id, title, always_on_top, bounds)
 }
 
 pub fn open_popout_window_with_bounds(
@@ -1238,6 +1259,52 @@ fn url_hash_encode(s: &str) -> String {
 // ============================================================================
 
 #[cfg(target_os = "windows")]
+const DOCK_SUBCLASS_ID: usize = 0x544C_444B; // "TLDK"
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn dock_clamp_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_MOVING, WM_NCDESTROY};
+
+    if msg == WM_MOVING && lparam != 0 {
+        let prc = lparam as *mut RECT;
+        let r = *prc;
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
+        let (cx, cy) = clamp_rect_to_work_area(r.left, r.top, w as u32, h as u32);
+        (*prc).left = cx;
+        (*prc).top = cy;
+        (*prc).right = cx + w;
+        (*prc).bottom = cy + h;
+        return 1;
+    }
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(dock_clamp_subclass_proc), uid_subclass);
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(target_os = "windows")]
+fn install_dock_clamp_subclass(win: &WebviewWindow) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = raw.0 as HWND;
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(dock_clamp_subclass_proc), DOCK_SUBCLASS_ID, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn apply_dock_noactivate_style(win: &WebviewWindow, show_noactivate: bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1257,6 +1324,7 @@ fn apply_dock_noactivate_style(win: &WebviewWindow, show_noactivate: bool) {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         }
     }
+    install_dock_clamp_subclass(win);
 }
 
 pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Option<(i32, i32)>) {
@@ -1293,8 +1361,7 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
                 ((sw / 2).saturating_sub(dock_w_phys as i32 / 2), 10)
             };
             let (raw_x, raw_y) = saved_pos.unwrap_or((base_x, base_y));
-            let (cx, cy, _, _) = clamp_to_virtual_screen(raw_x, raw_y, dock_w_phys, dock_h_phys);
-            (cx, cy)
+            clamp_rect_to_work_area(raw_x, raw_y, dock_w_phys, dock_h_phys)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1308,8 +1375,8 @@ pub fn sync_window_dock_visibility(app: &AppHandle, visible: bool, saved_pos: Op
         #[cfg(target_os = "windows")]
         {
             if let (Ok(pos), Ok(sz)) = (dock.outer_position(), dock.outer_size()) {
-                let (cx, cy, _, _) = clamp_to_virtual_screen(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
-                if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+                let (cx, cy) = clamp_rect_to_work_area(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
+                if (cx - pos.x).abs() > 1 || (cy - pos.y).abs() > 1 {
                     let _ = dock.set_position(tauri::PhysicalPosition::new(cx, cy));
                 }
             }
@@ -1357,8 +1424,8 @@ pub fn resize_window_dock(app: &AppHandle, width: f64, height: f64) -> Result<()
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         if let (Ok(pos), Ok(sz)) = (dock.outer_position(), dock.outer_size()) {
-            let (cx, cy, _, _) = clamp_to_virtual_screen(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
-            if (cx - pos.x).abs() > 2 || (cy - pos.y).abs() > 2 {
+            let (cx, cy) = clamp_rect_to_work_area(pos.x, pos.y, sz.width.max(90), sz.height.max(30));
+            if (cx - pos.x).abs() > 1 || (cy - pos.y).abs() > 1 {
                 let _ = dock.set_position(tauri::PhysicalPosition::new(cx, cy));
             }
         }
@@ -1590,8 +1657,8 @@ fn trim_ticklite_webview2_working_sets() {
 // ============================================================================
 
 const TOAST_W_LOGICAL: f64 = 360.0;
-const TOAST_H_LOGICAL: f64 = 156.0;
-const TOAST_H_RICH_LOGICAL: f64 = 240.0;
+const TOAST_H_LOGICAL: f64 = 196.0;
+const TOAST_H_RICH_LOGICAL: f64 = 292.0;
 
 fn toast_desired_height(payload: &ToastOverlayPayload) -> f64 {
     if payload.desc_preview.is_some()
@@ -2747,6 +2814,68 @@ fn is_group_fully_on_top(app: &AppHandle, live_hwnds: &[isize], ignore_main: boo
     true
 }
 
+/// Pure clamping math keeping a rectangle of size `(w, h)` strictly inside `[left, right) x [top, bottom)`.
+pub fn clamp_xy_to_rect(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> (i32, i32) {
+    let max_x = right.saturating_sub(w as i32).max(left);
+    let max_y = bottom.saturating_sub(h as i32).max(top);
+    (x.clamp(left, max_x), y.clamp(top, max_y))
+}
+
+/// Clamps `(x, y)` of a window with physical size `(w, h)` strictly inside the nearest monitor's `rcWork`
+/// (excluding taskbar), multi-monitor safe.
+#[cfg(target_os = "windows")]
+pub fn clamp_rect_to_work_area(x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let req = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w as i32),
+        bottom: y.saturating_add(h as i32),
+    };
+    unsafe {
+        let hmon = MonitorFromRect(&req, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+                return clamp_xy_to_rect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                );
+            }
+        }
+    }
+    let (cx, cy, _, _) = clamp_to_virtual_screen(x, y, w, h);
+    (cx, cy)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clamp_rect_to_work_area(x: i32, y: i32, _w: u32, _h: u32) -> (i32, i32) {
+    (x, y)
+}
+
 #[cfg(target_os = "windows")]
 fn clamp_to_virtual_screen(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, i32, i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2762,6 +2891,31 @@ fn clamp_to_virtual_screen(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, i32, i3
         let cx = x.clamp(vx, vx + vw - 120);
         let cy = y.clamp(vy, vy + vh - 80);
         (cx, cy, cw, ch)
+    }
+}
+
+#[cfg(test)]
+mod dock_clamp_tests {
+    use super::clamp_xy_to_rect;
+
+    #[test]
+    fn clamp_xy_to_rect_enforces_all_four_edges() {
+        // Primary 1920x1080 with 40px taskbar -> work (0,0,1920,1040)
+        assert_eq!(clamp_xy_to_rect(-50, -20, 280, 36, 0, 0, 1920, 1040), (0, 0));
+        assert_eq!(clamp_xy_to_rect(1800, 1020, 280, 36, 0, 0, 1920, 1040), (1640, 1004));
+        assert_eq!(clamp_xy_to_rect(500, 200, 280, 36, 0, 0, 1920, 1040), (500, 200));
+    }
+
+    #[test]
+    fn clamp_xy_to_rect_supports_secondary_monitor_negative_origin() {
+        // Secondary monitor to the left: (-1920, 0, 0, 1040)
+        assert_eq!(clamp_xy_to_rect(-2000, 1100, 280, 36, -1920, 0, 0, 1040), (-1920, 1004));
+        assert_eq!(clamp_xy_to_rect(-100, 50, 280, 36, -1920, 0, 0, 1040), (-280, 50));
+    }
+
+    #[test]
+    fn clamp_xy_to_rect_handles_oversized_window() {
+        assert_eq!(clamp_xy_to_rect(100, 100, 2000, 1200, 0, 0, 1920, 1040), (0, 0));
     }
 }
 
@@ -3818,7 +3972,7 @@ pub fn open_window_group_editor_win(app: &AppHandle, group_id: Option<String>) -
     let tid = group_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "new".to_string());
-    open_popout_window(app, "window-group-editor", &tid, "Настройка группы окон", true)
+    open_popout_window(app, "window-group-editor", &tid, "Настройка группы окон", true, false)
 }
 
 fn parse_hotkey_to_shortcut(raw: &str) -> Option<Shortcut> {

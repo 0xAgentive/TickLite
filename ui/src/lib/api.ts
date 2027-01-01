@@ -858,6 +858,7 @@ export interface NotificationPrefsDto {
   show_checklist?: boolean;
   show_subtasks?: boolean;
   quick_actions?: NotifQuickActionId[];
+  toast_auto_hide_secs?: number;
 }
 
 export type MobileSwipeActionId =
@@ -990,6 +991,15 @@ export interface RemoteAiWorkerStatusDto {
   last_seen_ms: number | null;
 }
 
+export interface AiSkillDto {
+  id: string;
+  name: string;
+  scope: string;
+  prompt: string;
+  icon?: string | null;
+  sort_order: number;
+}
+
 export interface AiPrefsDto {
   provider_kind: AiProviderKind;
   model_id: string;
@@ -1007,6 +1017,7 @@ export interface AiPrefsDto {
   remote_relay_enabled?: boolean;
   show_reasoning?: boolean;
   history_limit?: number;
+  custom_skills?: AiSkillDto[];
 }
 
 export interface AiModelDto {
@@ -1388,6 +1399,9 @@ export interface AppPrefsDto {
   jedi_ritual_weekly_ping_enabled?: boolean;
   jedi_ritual_weekly_day?: number;
   jedi_ritual_weekly_time?: string;
+  show_empty_section_counters?: boolean;
+  quick_add_presets_enabled?: boolean;
+  quick_add_date_presets?: string[];
 }
 
 export const DEFAULT_POPOUT_TOOLBAR_ACTIONS: string[] = [
@@ -1723,6 +1737,7 @@ export function defaultAppPrefs(): AppPrefsDto {
       remote_relay_enabled: true,
       show_reasoning: true,
       history_limit: 20,
+      custom_skills: [],
     },
     obsidian: {
       vault_dir: "",
@@ -1745,6 +1760,7 @@ export function defaultAppPrefs(): AppPrefsDto {
       show_checklist: true,
       show_subtasks: true,
       quick_actions: ["complete", "snooze_15m", "snooze_1h"],
+      toast_auto_hide_secs: 0,
     },
     defaults: {
       default_date: "none",
@@ -1828,6 +1844,9 @@ export function defaultAppPrefs(): AppPrefsDto {
     jedi_ritual_weekly_ping_enabled: false,
     jedi_ritual_weekly_day: 0,
     jedi_ritual_weekly_time: "19:00",
+    show_empty_section_counters: false,
+    quick_add_presets_enabled: true,
+    quick_add_date_presets: ["today", "evening", "tomorrow", "plus_7d"],
   };
 }
 
@@ -2131,6 +2150,7 @@ export interface QuickAddOptions {
   priority?: string;
   tags?: string[];
   repeatRrule?: string | null;
+  reminders?: string[] | null;
   ignoreViewContext?: boolean;
   parentUid?: string | null;
   existingCreatedUid?: string | null;
@@ -2192,6 +2212,7 @@ export const api = {
       priority: opts.priority ?? null,
       tags: opts.tags ?? null,
       repeatRrule: opts.repeatRrule ?? null,
+      reminders: opts.reminders ?? null,
     });
   },
   async previewQuickAdd(text: string): Promise<ParsedQuickAdd> {
@@ -2316,6 +2337,10 @@ export const api = {
   async attachClipboardImage(itemUid: string, fileName: string | null, base64Data: string): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return previewDetail;
     return invoke("attach_clipboard_image", { itemUid, fileName, base64Data });
+  },
+  async attachClipboardFromOs(itemUid: string): Promise<ItemDetailDto | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("attach_clipboard_from_os", { itemUid });
   },
   async deleteAttachment(itemUid: string, attId: string): Promise<ItemDetailDto | null> {
     if (!isTauriRuntime()) return previewDetail;
@@ -2543,9 +2568,10 @@ export const api = {
     targetId: string,
     title: string,
     alwaysOnTop = false,
+    spacious = false,
   ): Promise<string> {
     if (!isTauriRuntime()) return "preview";
-    return invoke("open_popout_window", { targetKind, targetId, title, alwaysOnTop });
+    return invoke("open_popout_window", { targetKind, targetId, title, alwaysOnTop, spacious });
   },
   async updatePopoutTarget(label: string, targetKind: string, targetId: string): Promise<void> {
     if (!isTauriRuntime()) return;

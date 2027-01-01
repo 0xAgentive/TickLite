@@ -403,15 +403,49 @@
               <button
                 type="button"
                 class="ctx-row"
+                onclick={async () => {
+                  const uid = item.uid;
+                  const ref = refreshTargetUid(uid);
+                  const isDeferred = Boolean(item.defer_until && item.defer_until > Date.now());
+                  close();
+                  try {
+                    if (isDeferred) {
+                      await api.setItemJediFlags({ uid, clearDeferUntil: true });
+                      store.showToast(isEn() ? "Returned from hidden" : "Возвращено из скрытых");
+                    } else {
+                      await api.moveItemJediBox(uid, "later", Date.now() + 7 * 86_400_000);
+                      store.showToast(isEn() ? "Hidden for 7 days" : "Скрыто на 7 дней");
+                    }
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    store.showToast(String(err));
+                  }
+                }}
+              >
+                <span class="ctx-left">
+                  <span class="ctx-ico-slot"><Icon name="clock" size={14} color={item.defer_until && item.defer_until > Date.now() ? "var(--accent-text)" : "currentColor"} /></span>
+                  <span>{item.defer_until && item.defer_until > Date.now() ? (isEn() ? "Return from hidden" : "Вернуть из скрытых") : (isEn() ? "Hide 7d" : "Скрыть 7д")}</span>
+                </span>
+              </button>
+              <span class="pin-action-spacer" aria-hidden="true"></span>
+            </div>
+            <div class="ctx-item-wrap">
+              <button
+                type="button"
+                class="ctx-row"
                 onclick={() => {
                   const d = new Date(Date.now() + 7 * 86_400_000);
                   fairyDateInput = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
                   subMode = "fairy";
                 }}
               >
-                <span class="ctx-left"><span>📅</span><span>{t("jediFairyHideUntil")}</span></span>
+                <span class="ctx-left">
+                  <span class="ctx-ico-slot"><Icon name="calendar" size={14} /></span>
+                  <span>{t("jediFairyHideUntil")}</span>
+                </span>
                 <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
               </button>
+              <span class="pin-action-spacer" aria-hidden="true"></span>
             </div>
           {/if}
           <div class="ctx-item-wrap">
@@ -432,11 +466,57 @@
                 }
               }}
             >
-              <span class="ctx-left"><span class="ctx-green-dot" class:on={Boolean(item.is_green)}></span><span>{t("jediGreenToggle").replace(/^🟢\s*/, "")}</span></span>
+              <span class="ctx-left">
+                <span class="ctx-ico-slot"><span class="ctx-green-dot" class:on={Boolean(item.is_green)}></span></span>
+                <span>{t("jediGreenToggle").replace(/^🟢\s*/, "")}</span>
+              </span>
               {#if item.is_green}<span class="acc"><Icon name="check" size={13} /></span>{/if}
             </button>
+            <span class="pin-action-spacer" aria-hidden="true"></span>
           </div>
           {#if (store.appPrefs.jedi_mode ?? "off") !== "off"}
+            <div class="ctx-item-wrap">
+              <button
+                type="button"
+                class="ctx-row"
+                onclick={async () => {
+                  const uid = item.uid;
+                  const nextProj = !item.is_project;
+                  const ref = refreshTargetUid(uid);
+                  close();
+                  try {
+                    await api.setItemJediFlags({ uid, isProject: nextProj });
+                    await store.refreshAfterMutation(ref);
+                  } catch (err) {
+                    store.showToast(String(err));
+                  }
+                }}
+              >
+                <span class="ctx-left">
+                  <span class="ctx-ico-slot"><Icon name="folder" size={14} color={item.is_project ? "var(--accent-text)" : "currentColor"} /></span>
+                  <span>{isEn() ? "Project" : "Проект"}</span>
+                </span>
+                {#if item.is_project}<span class="acc"><Icon name="check" size={13} /></span>{/if}
+              </button>
+              <span class="pin-action-spacer" aria-hidden="true"></span>
+            </div>
+            <div class="ctx-item-wrap">
+              <button
+                type="button"
+                class="ctx-row"
+                onclick={() => {
+                  const target = item;
+                  close();
+                  store.jediRadishRequest = target;
+                }}
+              >
+                <span class="ctx-left">
+                  <span class="ctx-ico-slot"><Icon name="sparkles" size={14} color="var(--accent-text)" /></span>
+                  <span>{isEn() ? "Simplify step" : "Упростить шаг"}</span>
+                </span>
+              </button>
+              <span class="pin-action-spacer" aria-hidden="true"></span>
+            </div>
             <div class="ctx-item-wrap">
               <button
                 type="button"
@@ -457,8 +537,12 @@
                   }
                 }}
               >
-                <span class="ctx-left"><span>🤝</span><span class="truncate">{t("jediCreateWaitingFollowup")}</span></span>
+                <span class="ctx-left">
+                  <span class="ctx-ico-slot"><Icon name="users" size={14} /></span>
+                  <span class="truncate">{t("jediCreateWaitingFollowup")}</span>
+                </span>
               </button>
+              <span class="pin-action-spacer" aria-hidden="true"></span>
             </div>
           {/if}
         {/if}
@@ -564,9 +648,16 @@
           </div>
 
           <div class="ctx-item-wrap">
-            <button class="ctx-row" onclick={() => (subMode = "focus")}>
+            <button
+              class="ctx-row"
+              onclick={async () => {
+                const target = item;
+                close();
+                store.focus = await api.focusAction("start_focus", target.uid, target.title);
+                store.activeTab = "pomodoro";
+              }}
+            >
               <span class="ctx-left"><Icon name="pomodoro" size={14} /><span>{isEn() ? "Focus" : "Сфокусируйся"}</span></span>
-              <Icon name="chevron-right" size={13} color="var(--ink-muted)" />
             </button>
             <button class="pin-action-btn" class:pinned={isPinnedAction("focus")} onclick={() => togglePinnedQuickAction("focus")} title={isEn() ? "Pin to quick actions" : "Закрепить в быстрых действиях"}>
               <Icon name="paperclip" size={12} />
@@ -992,9 +1083,21 @@
     gap: 8px;
     min-width: 0;
   }
+  .ctx-ico-slot {
+    width: 14px;
+    height: 14px;
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .pin-action-spacer {
+    width: 24px;
+    height: 26px;
+    flex-shrink: 0;
+  }
   .ctx-green-dot {
-    width: 12px;
-    height: 12px;
+    width: 11px;
+    height: 11px;
     border-radius: 999px;
     border: 1.5px solid var(--ink-muted);
     background: transparent;

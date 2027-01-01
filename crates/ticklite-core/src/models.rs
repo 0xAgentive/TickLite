@@ -796,6 +796,15 @@ fn default_notif_quick_actions() -> Vec<String> {
     vec!["complete".into(), "snooze_15m".into(), "snooze_1h".into()]
 }
 
+fn default_quick_add_date_presets() -> Vec<String> {
+    vec![
+        "today".into(),
+        "evening".into(),
+        "tomorrow".into(),
+        "plus_7d".into(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationPrefsDto {
@@ -816,6 +825,8 @@ pub struct NotificationPrefsDto {
     pub show_subtasks: bool,
     #[serde(default = "default_notif_quick_actions")]
     pub quick_actions: Vec<String>,
+    #[serde(default)]
+    pub toast_auto_hide_secs: u32, // 0 = manual close via ×
 }
 
 impl Default for NotificationPrefsDto {
@@ -832,6 +843,7 @@ impl Default for NotificationPrefsDto {
             show_checklist: true,
             show_subtasks: true,
             quick_actions: default_notif_quick_actions(),
+            toast_auto_hide_secs: 0,
         }
     }
 }
@@ -1266,6 +1278,17 @@ pub fn default_window_dock_actions() -> Vec<String> {
     ]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiSkillDto {
+    pub id: String,
+    pub name: String,
+    pub scope: String, // "all" | "today" | "inbox" | "projects" | "task" | "notes" | "habits" | "statistics" | "selected"
+    pub prompt: String,
+    pub icon: Option<String>,
+    pub sort_order: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiPrefsDto {
@@ -1295,6 +1318,8 @@ pub struct AiPrefsDto {
     pub show_reasoning: bool,
     #[serde(default = "default_ai_history_limit")]
     pub history_limit: usize,
+    #[serde(default)]
+    pub custom_skills: Vec<AiSkillDto>,
 }
 
 impl Default for AiPrefsDto {
@@ -1316,6 +1341,7 @@ impl Default for AiPrefsDto {
             remote_relay_enabled: true,
             show_reasoning: true,
             history_limit: default_ai_history_limit(),
+            custom_skills: Vec::new(),
         }
     }
 }
@@ -1473,6 +1499,12 @@ pub struct AppPrefsDto {
     pub jedi_ritual_weekly_day: u8, // 0 = Sunday .. 6 = Saturday
     #[serde(default = "default_jedi_ritual_weekly_time")]
     pub jedi_ritual_weekly_time: String,
+    #[serde(default)]
+    pub show_empty_section_counters: bool,
+    #[serde(default = "default_true")]
+    pub quick_add_presets_enabled: bool,
+    #[serde(default = "default_quick_add_date_presets")]
+    pub quick_add_date_presets: Vec<String>,
 }
 
 fn default_jedi_ritual_morning_time() -> String {
@@ -1582,6 +1614,9 @@ impl Default for AppPrefsDto {
             jedi_ritual_weekly_ping_enabled: false,
             jedi_ritual_weekly_day: 0,
             jedi_ritual_weekly_time: default_jedi_ritual_weekly_time(),
+            show_empty_section_counters: false,
+            quick_add_presets_enabled: true,
+            quick_add_date_presets: default_quick_add_date_presets(),
         }
     }
 }

@@ -11,7 +11,7 @@
     type StatsHeatmapCell,
     type StatsReportDto,
   } from "../api";
-  import { localIsoDate } from "../dateFormat";
+  import { formatDurationHM, localIsoDate } from "../dateFormat";
   import { isEn, localeCode, t } from "../i18n.svelte";
   import { FATIGUE_GUIDE_EN, FATIGUE_GUIDE_RU, isAiConfigured } from "../jedi";
   import { platform } from "../platform.svelte";
@@ -199,11 +199,7 @@
   });
 
   function fmtHm(mins: number): string {
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    const hs = isEn() ? "h" : "ч";
-    const ms = isEn() ? "m" : "м";
-    return h > 0 ? `${h}${hs} ${m}${ms}` : `${m}${ms}`;
+    return formatDurationHM(mins, isEn());
   }
 
   function deltaBadge(cur: number, prev: number, suffix = ""): { text: string; positive: boolean; neutral: boolean } {
@@ -1119,6 +1115,61 @@
               {/if}
             </div>
           </div>
+
+          {#if recentReflections.length > 0}
+            {@const sortedEnergy = [...recentReflections].sort((a, b) => a.day_key.localeCompare(b.day_key)).slice(-14)}
+            {@const tiredCnt = sortedEnergy.filter((r) => r.morning_freshness !== null && r.morning_freshness <= 4).length}
+            {@const okCnt = sortedEnergy.filter((r) => r.morning_freshness !== null && r.morning_freshness >= 5 && r.morning_freshness <= 7).length}
+            {@const freshCnt = sortedEnergy.filter((r) => r.morning_freshness !== null && r.morning_freshness >= 8).length}
+            {@const trendByKey = new Map((b.overview.trends ?? []).map((tp) => [tp.key, tp]))}
+            {@const freshDays = sortedEnergy.filter((r) => r.morning_freshness !== null && r.morning_freshness >= 8 && trendByKey.has(r.day_key)).map((r) => trendByKey.get(r.day_key)!)}
+            {@const tiredDays = sortedEnergy.filter((r) => r.morning_freshness !== null && r.morning_freshness <= 4 && trendByKey.has(r.day_key)).map((r) => trendByKey.get(r.day_key)!)}
+            {@const avgFreshDone = freshDays.length > 0 ? freshDays.reduce((s, d) => s + d.completed, 0) / freshDays.length : null}
+            {@const avgFreshMin = freshDays.length > 0 ? freshDays.reduce((s, d) => s + d.focus_minutes, 0) / freshDays.length : null}
+            {@const avgTiredDone = tiredDays.length > 0 ? tiredDays.reduce((s, d) => s + d.completed, 0) / tiredDays.length : null}
+            {@const avgTiredMin = tiredDays.length > 0 ? tiredDays.reduce((s, d) => s + d.focus_minutes, 0) / tiredDays.length : null}
+            <div class="panel-card" style="padding:12px 14px;">
+              <div class="panel-head">
+                <h3>{isEn() ? "Energy & Rhythm (14 days)" : "Энергия и ритм (14 дней)"}</h3>
+                <span class="kpi-hint tabular">
+                  {isEn()
+                    ? `Fresh: ${freshCnt} · Okay: ${okCnt} · Tired: ${tiredCnt}`
+                    : `Свежий: ${freshCnt} · Норм: ${okCnt} · Устал: ${tiredCnt}`}
+                </span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                {#each sortedEnergy as ref (ref.day_key)}
+                  {@const score = ref.morning_freshness}
+                  {@const lbl = score === null ? "—" : score <= 4 ? (isEn() ? "Tired" : "Устал") : score <= 7 ? (isEn() ? "Okay" : "Норм") : (isEn() ? "Fresh" : "Свежий")}
+                  {@const col = score === null ? "var(--border-default)" : score <= 4 ? "var(--danger)" : score <= 7 ? "var(--warn)" : "var(--ok)"}
+                  <span
+                    class="tabular"
+                    title={`${ref.day_key}: ${lbl}`}
+                    style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;border:1px solid var(--border-subtle);background:var(--bg-void);font-size:11px;color:var(--ink-secondary);"
+                  >
+                    <span style="width:7px;height:7px;border-radius:50%;background:{col};display:inline-block;"></span>
+                    <span>{ref.day_key.slice(5)}</span>
+                    <span style="color:var(--ink-muted);">{lbl}</span>
+                  </span>
+                {/each}
+              </div>
+              {#if avgFreshDone !== null || avgTiredDone !== null}
+                <div class="kpi-hint tabular" style="margin-top:8px;font-size:11px;color:var(--ink-secondary);">
+                  {#if avgFreshDone !== null && avgFreshMin !== null}
+                    {isEn()
+                      ? `Fresh days avg: ${avgFreshDone.toFixed(1)} tasks · ${fmtHm(Math.round(avgFreshMin))}`
+                      : `Свежие дни (среднее): ${avgFreshDone.toFixed(1)} задач · ${fmtHm(Math.round(avgFreshMin))}`}
+                  {/if}
+                  {#if avgFreshDone !== null && avgTiredDone !== null} · {/if}
+                  {#if avgTiredDone !== null && avgTiredMin !== null}
+                    {isEn()
+                      ? `Tired days avg: ${avgTiredDone.toFixed(1)} tasks · ${fmtHm(Math.round(avgTiredMin))}`
+                      : `Уставшие дни (среднее): ${avgTiredDone.toFixed(1)} задач · ${fmtHm(Math.round(avgTiredMin))}`}
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           {#if lowFreshDays >= 7}
             <div class="jedi-fatigue-alert" role="note">

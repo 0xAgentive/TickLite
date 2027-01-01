@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { api, isTauriRuntime, type FocusLogEntryDto, type ItemSummaryDto, type JediTimerSnapshotDto, type PendingPomodoroSummaryDto, type SearchResultItem } from "../api";
-  import { formatDateByPrefs, formatTimeByPrefs, localDateTimeInput } from "../dateFormat";
+  import { formatDateByPrefs, formatDurationHM, formatTimeByPrefs, localDateTimeInput } from "../dateFormat";
   import { popoverScope } from "../popover.svelte";
   import { pinkNoise } from "../pinkNoise.svelte";
   import { isEn, localeCode, t } from "../i18n.svelte";
@@ -1092,7 +1092,7 @@
           </div>
           <div class="ov-card">
             <div class="ov-lbl">{t("todayFocusTime")}</div>
-            <div class="ov-val tabular">{f.today_minutes}{t("focusMinutesShort")}</div>
+            <div class="ov-val tabular">{formatDurationHM(f.today_minutes, isEn())}</div>
           </div>
           <div class="ov-card">
             <div class="ov-lbl">{t("totalPomo")}</div>
@@ -1135,7 +1135,7 @@
                       <div class="log-time tabular">{timeRange(entry.started_at, entry.ended_at)}</div>
                       <div class="log-title">{entry.item_title ?? t("freeFocus")}</div>
                     </div>
-                    <span class="log-dur tabular">{Math.max(1, Math.round(entry.duration_sec / 60))}{t("focusMinutesShort")}</span>
+                    <span class="log-dur tabular">{formatDurationHM(Math.max(1, Math.round(entry.duration_sec / 60)), isEn())}</span>
                     <button
                       class="log-del"
                       onclick={async () => { await api.deleteFocusRecord(entry.id); await store.notifyMutated({ sync: true, invalidate: true, focus: true }); }}

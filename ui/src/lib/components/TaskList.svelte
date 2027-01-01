@@ -471,7 +471,54 @@
   let qaSectionUid = $state<string | null>(null);
   let qaGroupChipLabel = $state<string | null>(null);
   let qaRepeatRrule = $state<string | null>(null);
-  let qaPicker = $state<"date" | "prio" | "tags" | "list" | "repeat" | "tpl" | null>(null);
+  let qaPicker = $state<"date" | "prio" | "tags" | "list" | "repeat" | "tpl" | "rem" | null>(null);
+  let qaReminders = $state<string[]>([]);
+  let bulkAiMenuOpen = $state(false);
+  let selectionScopeLabel = $state<string | null>(null);
+  const QA_REM_PRESETS = [
+    { val: "TRIGGER:PT0S", ru: "Вовремя", en: "At time" },
+    { val: "TRIGGER:-PT15M", ru: "За 15 мин", en: "15m before" },
+    { val: "TRIGGER:-PT1H", ru: "За 1 ч", en: "1h before" },
+    { val: "TRIGGER:-P1D", ru: "За 1 день", en: "1d before" },
+  ];
+  function toggleQaReminder(val: string) {
+    qaReminders = qaReminders.includes(val) ? qaReminders.filter((x) => x !== val) : [...qaReminders, val];
+  }
+  function formatQaRemLabel(val: string): string {
+    const en = isEn();
+    const hit = QA_REM_PRESETS.find((p) => p.val === val);
+    if (hit) return en ? hit.en : hit.ru;
+    return val.replace(/^TRIGGER:/i, "");
+  }
+  function applyQaPresetById(id: string) {
+    if (id === "today") applyQaDayOffset(0);
+    else if (id === "evening") applyQaDayOffset(0, 19);
+    else if (id === "tomorrow") applyQaDayOffset(1);
+    else if (id === "plus_3d") applyQaDayOffset(3);
+    else if (id === "plus_7d") applyQaDayOffset(7);
+    else if (id === "next_week") {
+      const d = new Date();
+      const delta = ((8 - d.getDay()) % 7) || 7;
+      applyQaDayOffset(delta);
+    } else if (id === "no_date") {
+      qaDueAt = null;
+      qaAllDay = true;
+      qaPicker = null;
+    }
+  }
+  function qaPresetLabel(id: string): string {
+    const en = isEn();
+    switch (id) {
+      case "today": return t("today");
+      case "evening": return t("eveningPreset");
+      case "tomorrow": return t("tomorrow");
+      case "plus_3d": return en ? "+3d" : "+3д";
+      case "plus_7d": return t("plus7d");
+      case "next_week": return en ? "Next Mon" : "Пн";
+      case "no_date": return en ? "No date" : "Без даты";
+      default: return id;
+    }
+  }
   let qaTagQuery = $state("");
   let qaListQuery = $state("");
   let qaCustomDate = $state("");
@@ -487,6 +534,7 @@
     return (store.sidebar?.lists ?? []).find((l) => l.uid === view.uid) ?? null;
   });
   let isNoteListView = $derived(Boolean(activeListObj?.kind === "note"));
+  let isNoteOnlyView = $derived(store.currentView.kind === "notes" || isNoteListView);
 
   let normalizedQaTagQuery = $derived(qaTagQuery.trim().replace(/^#+/, "").trim());
   let filteredQaTags = $derived.by(() => {
@@ -873,18 +921,143 @@
     }
   });
 
-  function selectAllInCurrentView() {
-    const next: Record<string, boolean> = {};
-    for (const it of mergedItems) {
-      next[it.uid] = true;
+  function allVisibleUids(): string[] {
+    const out = new Set<string>();
+    if (jediTodayActive) {
+      if (jediMustExpanded) {
+        for (const it of jediBuckets.mustToday) out.add(it.uid);
+      }
+      if (jediCanWeekExpanded) {
+        for (const it of jediBuckets.canWeek) out.add(it.uid);
+      }
+      if (jediTailsExpanded) {
+        for (const it of jediBuckets.tails) out.add(it.uid);
+      }
+      return Array.from(out);
     }
-    for (const list of Object.values(subtaskTreeMap)) {
-      for (const s of list) {
-        next[s.uid] = true;
+    if (jediProjectsActive) {
+      for (const grp of jediProjectGroups) {
+        const isCol = store.viewPrefs.group_by !== "none" && Boolean(collapsedGroups[`jproj:${grp.key}`]);
+        if (!isCol) {
+          for (const it of grp.items) out.add(it.uid);
+        }
+      }
+      if (jediPausedProjectsExpanded) {
+        for (const it of jediProjectsSplit.paused) out.add(it.uid);
+      }
+      return Array.from(out);
+    }
+    if (jediLaterActive) {
+      for (const grp of jediLaterGroups) {
+        const isCol = store.viewPrefs.group_by !== "none" && Boolean(collapsedGroups[`jlater:${grp.key}`]);
+        if (!isCol) {
+          for (const it of grp.items) out.add(it.uid);
+        }
+      }
+      return Array.from(out);
+    }
+    for (const r of flatRows.rows) {
+      if (r.kind === "item") out.add(r.item.uid);
+    }
+    return Array.from(out);
+  }
+
+  function findActiveSectionScope(): { label: string; uids: string[] } | null {
+    const anchor = store.selectedUid ?? lastClickedUid;
+    if (!anchor) return null;
+    if (jediTodayActive) {
+      if (jediBuckets.mustToday.some((x) => x.uid === anchor)) {
+        return { label: t("jediMustToday"), uids: jediBuckets.mustToday.map((x) => x.uid) };
+      }
+      if (jediBuckets.canWeek.some((x) => x.uid === anchor)) {
+        return { label: t("jediCanWeek"), uids: jediBuckets.canWeek.map((x) => x.uid) };
+      }
+      if (jediBuckets.tails.some((x) => x.uid === anchor)) {
+        return { label: t("jediTailsTitle"), uids: jediBuckets.tails.map((x) => x.uid) };
       }
     }
+    // Classic grouped sections via flatRows
+    let curLabel: string | null = null;
+    let curUids: string[] = [];
+    let foundLabel: string | null = null;
+    let foundUids: string[] = [];
+    for (const row of flatRows.rows) {
+      if (row.kind === "group") {
+        if (foundLabel) break;
+        curLabel = row.title;
+        curUids = [];
+      } else if (row.kind === "item") {
+        curUids.push(row.item.uid);
+        if (row.item.uid === anchor && curLabel) {
+          foundLabel = curLabel;
+          foundUids = curUids;
+        }
+      }
+    }
+    if (foundLabel && foundUids.length > 0 && foundUids.length < mergedItems.length) {
+      return { label: foundLabel, uids: foundUids };
+    }
+    return null;
+  }
+
+  function selectAllInCurrentView() {
+    const next: Record<string, boolean> = {};
+    for (const uid of allVisibleUids()) {
+      next[uid] = true;
+    }
     selectedUids = next;
+    selectionScopeLabel = null;
     window.getSelection()?.removeAllRanges();
+  }
+
+  function handleSmartSelectAll() {
+    const sec = findActiveSectionScope();
+    const allUids = allVisibleUids();
+    if (sec && sec.uids.length > 0 && sec.uids.length < allUids.length) {
+      const secAllSelected = sec.uids.every((uid) => Boolean(selectedUids[uid]));
+      const totalSelected = Object.keys(selectedUids).filter((k) => selectedUids[k]).length;
+      if (!secAllSelected || totalSelected !== sec.uids.length) {
+        const next: Record<string, boolean> = {};
+        for (const uid of sec.uids) next[uid] = true;
+        selectedUids = next;
+        selectionScopeLabel = sec.label;
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
+    }
+    selectAllInCurrentView();
+  }
+
+  function openBulkAiAction(mode: "simplify3" | "triage" | "split" | "custom") {
+    bulkAiMenuOpen = false;
+    const uids = [...selectedList];
+    if (uids.length === 0) return;
+    const capped = uids.slice(0, 15);
+    const en = isEn();
+    const label = en ? `Selected (${capped.length})` : `Выбранные (${capped.length})`;
+    const scopeId = capped.join(",");
+    if (mode === "custom") {
+      store.openAiPanel("selected", scopeId, label, "", false, { selectedUids: capped, batchMode: null });
+      return;
+    }
+    if (mode === "simplify3") {
+      const prompt = en
+        ? `For each selected task (${capped.length}), emit EXACTLY 3 update_task ops with the same uid proposing 3 distinct concrete 10–15 minute physical first-step titles. Keep all details safe and never delete tasks.`
+        : `Для каждой выбранной задачи (${capped.length}) верни РОВНО 3 операции update_task с тем же uid — 3 разных понятных физических первых шага на 10–15 мин. Ничего не удаляй.`;
+      store.openAiPanel("selected", scopeId, label, prompt, true, { selectedUids: capped, batchMode: "simplify3" });
+      return;
+    }
+    if (mode === "triage") {
+      const prompt = en
+        ? `Triage the ${capped.length} selected tasks calmly into Focus Today (must_today), This Week (can_week), or Later (later) using update_task. Never delete tasks.`
+        : `Бережно разложи ${capped.length} выбранных задач по коробкам: «Главные на сегодня» (must_today), «На этой неделе» (can_week) или «Позже» (later) через update_task. Ничего не удаляй.`;
+      store.openAiPanel("selected", scopeId, label, prompt, true, { selectedUids: capped, batchMode: "triage" });
+      return;
+    }
+    const prompt = en
+      ? `Break each of the ${capped.length} selected tasks into 2–4 concrete checklist steps or subtasks using split_checklist / create_subtask. Never delete tasks.`
+      : `Разбей каждую из ${capped.length} выбранных задач на 2–4 конкретных шага чек-листа или подзадачи (split_checklist / create_subtask). Ничего не удаляй.`;
+    store.openAiPanel("selected", scopeId, label, prompt, true, { selectedUids: capped, batchMode: "split" });
   }
 
   let lastSelectAllSeq = 0;
@@ -1637,6 +1810,7 @@
       qaPriority,
       qaTags,
       qaRepeatRrule,
+      qaReminders,
       ignoreViewContext,
       parentUid,
     });
@@ -1648,6 +1822,7 @@
       priority: qaPriority !== "none" ? qaPriority : undefined,
       tags: qaTags.length > 0 ? [...qaTags] : undefined,
       repeatRrule: qaRepeatRrule ?? undefined,
+      reminders: qaReminders.length > 0 ? [...qaReminders] : undefined,
       ignoreViewContext: ignoreViewContext || undefined,
       parentUid: parentUid ?? undefined,
       existingCreatedUid: pendingQaCreated?.sig === sig ? pendingQaCreated.uid : undefined,
@@ -1672,6 +1847,7 @@
       qaSectionUid = null;
       qaGroupChipLabel = null;
       qaRepeatRrule = null;
+      qaReminders = [];
       qaPicker = null;
       ignoreViewContext = false;
       store.clearSubtaskQuickAdd();
@@ -1718,7 +1894,7 @@
     if (e.shiftKey) {
       e.preventDefault();
       window.getSelection()?.removeAllRanges();
-      const orderedUids = flatRows.rows.filter((r): r is Extract<FlatRow, { kind: "item" }> => r.kind === "item").map((r) => r.item.uid);
+      const orderedUids = allVisibleUids();
       const anchorUid = lastClickedUid ?? store.selectedUid;
       const idxA = anchorUid ? orderedUids.indexOf(anchorUid) : -1;
       const idxB = orderedUids.indexOf(item.uid);
@@ -1751,6 +1927,7 @@
     selectedUids = {};
     bulkSubMode = "none";
     lastClickedUid = item.uid;
+    if (store.aiSideBySideList) store.aiSideBySideList = false;
     store.selectItem(item.uid);
     if (compactDrawerMode && onOpenCompactDetail) {
       onOpenCompactDetail();
@@ -1758,6 +1935,7 @@
   }
 
   function openJediRow(uid: string) {
+    if (store.aiSideBySideList) store.aiSideBySideList = false;
     store.selectItem(uid);
     if (compactDrawerMode && onOpenCompactDetail) {
       onOpenCompactDetail();
@@ -1818,6 +1996,13 @@
     typeof localStorage !== "undefined" ? localStorage.getItem("ticklite_jedi_guide_dismissed_day") : null,
   );
   let jediRadishItem = $state<ItemSummaryDto | null>(null);
+  $effect(() => {
+    const req = store.jediRadishRequest;
+    if (req) {
+      store.jediRadishRequest = null;
+      openJediRadish(req);
+    }
+  });
   let jediRadishDraft = $state("");
   let jediRadishGoal = $state("");
   let jediRadishBracketMode = $state(false);
@@ -2428,10 +2613,11 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A")) {
-      const target = e.target as HTMLElement | null;
+    const kLow = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyA" || kLow === "a" || kLow === "ф")) {
+      const target = e.target instanceof Element ? e.target : null;
       const inEditable = Boolean(
-        target?.closest('input, textarea, select, [contenteditable="true"], .cm-editor, .modal-backdrop, .cp-backdrop, .ai-drawer'),
+        target?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], .cm-editor, .modal-backdrop, .cp-backdrop, .ai-drawer'),
       );
       if (
         !inEditable &&
@@ -2445,7 +2631,7 @@
         !platform.caps.is_mobile
       ) {
         e.preventDefault();
-        selectAllInCurrentView();
+        handleSmartSelectAll();
         return;
       }
     }
@@ -2454,7 +2640,9 @@
         store.clearSubtaskQuickAdd();
       } else if (selectedCount > 0) {
         selectedUids = {};
+        selectionScopeLabel = null;
         bulkSubMode = "none";
+        bulkAiMenuOpen = false;
         store.mobileSelectMode = false;
       }
     }
@@ -2782,17 +2970,42 @@
             </span>
           {/if}
           {#if qaDueAt}
-            <span class="qa-chip accent">
+            <span
+              class="qa-chip accent"
+              role="presentation"
+              oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }}
+              title={isEn() ? "Right-click to open calendar" : "ПКМ — открыть календарь"}
+            >
               <Icon name="clock" size={11} />
               <span>{formatQaDateChip(qaDueAt, qaAllDay)}</span>
               <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
             </span>
           {:else if nlpPreview?.due_at}
-            <span class="qa-chip accent">
+            <span
+              class="qa-chip accent"
+              role="presentation"
+              oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }}
+              title={isEn() ? "Right-click to open calendar" : "ПКМ — открыть календарь"}
+            >
               <Icon name="clock" size={11} />
               <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatQaDateChip(nlpPreview.due_at, nlpPreview.all_day)}</span>
+              <button
+                type="button"
+                class="chip-x"
+                onclick={() => (qaPicker = qaPicker === "rem" ? null : "rem")}
+                title={isEn() ? "Set reminder" : "Напомнить"}
+              >
+                <Icon name="bell" size={10} color={qaReminders.length > 0 ? "var(--accent-text)" : "currentColor"} />
+              </button>
             </span>
           {/if}
+          {#each qaReminders as remVal (remVal)}
+            <span class="qa-chip">
+              <Icon name="bell" size={10} color="var(--accent-text)" />
+              <span>{formatQaRemLabel(remVal)}</span>
+              <button type="button" class="chip-x" onclick={() => toggleQaReminder(remVal)}><Icon name="close" size={10} /></button>
+            </span>
+          {/each}
           {#if qaPriority !== "none"}
             <span class="qa-chip">
               <Icon name="flag" size={11} color={prioColor(qaPriority)} filled={true} />
@@ -2845,9 +3058,19 @@
             class="qa-tool-btn"
             class:active={qaPicker === "date" || !!qaDueAt || !!nlpPreview?.due_at}
             onclick={() => (qaPicker = qaPicker === "date" ? null : "date")}
-            title={isEn() ? "Date & time" : "Дата и время"}
+            oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }}
+            title={isEn() ? "Date & time (right-click opens calendar)" : "Дата и время (ПКМ — календарь)"}
           >
             <Icon name="calendar-plus" size={15} />
+          </button>
+          <button
+            type="button"
+            class="qa-tool-btn"
+            class:active={qaPicker === "rem" || qaReminders.length > 0}
+            onclick={() => (qaPicker = qaPicker === "rem" ? null : "rem")}
+            title={isEn() ? "Reminders" : "Напоминание"}
+          >
+            <Icon name="bell" size={15} color={qaReminders.length > 0 ? "var(--accent-text)" : "currentColor"} />
           </button>
           <button
             type="button"
@@ -2897,6 +3120,22 @@
         </div>
         <button type="submit" class="add-btn">{t("add")}</button>
       </div>
+      {#if store.appPrefs.quick_add_presets_enabled !== false && (qaFocused || quickInput.length > 0)}
+        {@const activeDeskQaPresets = store.appPrefs.quick_add_date_presets?.length ? store.appPrefs.quick_add_date_presets : ["today", "evening", "tomorrow", "plus_7d"]}
+        <div class="qa-presets-strip" style="display:flex;flex-wrap:wrap;gap:4px;padding:4px 0 0;">
+          {#each activeDeskQaPresets as pid (pid)}
+            <button
+              type="button"
+              class="qa-chip"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyQaPresetById(pid)}
+              style="cursor:pointer;"
+            >
+              {qaPresetLabel(pid)}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </form>
 
     {#if qaPicker}
@@ -2916,6 +3155,28 @@
               }}
               onCancel={() => (qaPicker = null)}
             />
+          </div>
+        {:else if qaPicker === "rem"}
+          <div class="qa-pop-list rem-list">
+            {#each QA_REM_PRESETS as rp (rp.val)}
+              {@const on = qaReminders.includes(rp.val)}
+              <button type="button" class:active={on} onclick={() => toggleQaReminder(rp.val)}>
+                <Icon name={on ? "check" : "bell"} size={13} color={on ? "var(--accent-text)" : "currentColor"} />
+                <span>{isEn() ? rp.en : rp.ru}</span>
+              </button>
+            {/each}
+            {#each (store.appPrefs.defaults.recent_custom_reminders ?? []) as rc (rc)}
+              {@const on = qaReminders.includes(rc)}
+              <button type="button" class:active={on} onclick={() => toggleQaReminder(rc)}>
+                <Icon name={on ? "check" : "clock"} size={13} color={on ? "var(--accent-text)" : "currentColor"} />
+                <span>{formatQaRemLabel(rc)}</span>
+              </button>
+            {/each}
+            {#if qaReminders.length > 0}
+              <button type="button" onclick={() => { qaReminders = []; qaPicker = null; }}>
+                <Icon name="ban" size={13} /> <span>{isEn() ? "Clear" : "Очистить"}</span>
+              </button>
+            {/if}
           </div>
         {:else if qaPicker === "prio"}
           <div class="qa-pop-list">
@@ -3143,6 +3404,24 @@
     </div>
   {/if}
 
+  {#snippet jediPinnedActs(item: ItemSummaryDto)}
+    {#if pinnedActions.length > 0}
+      <div class="jedi-pinned-acts" role="presentation" onclick={(e) => e.stopPropagation()}>
+        {#each pinnedActions as qa (qa.id)}
+          <button
+            type="button"
+            class="jedi-pin-btn"
+            onclick={(e) => { e.stopPropagation(); runQuickAction(qa.id, item, e); }}
+            title={qa.label}
+            aria-label={qa.label}
+          >
+            <Icon name={qa.icon} size={14} strokeWidth={1.7} color={qa.color ?? "currentColor"} />
+          </button>
+        {/each}
+      </div>
+    {/if}
+  {/snippet}
+
   {#if jediTodayActive}
     <div class="jedi-monkey-scroll">
       {#if jediNoListDay}
@@ -3231,6 +3510,7 @@
               <button
                 type="button"
                 class="jedi-head-q"
+                use:jediHelpAction={"must_today"}
                 aria-label={isEn() ? "Help: Focus Today" : "Справка: Главные на сегодня"}
                 onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("must_today", e.currentTarget); }}
               >?</button>
@@ -3268,13 +3548,14 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 class:jedi-dragging={jediDragUid === item.uid}
                 draggable={!platform.caps.is_mobile}
                 ondragstart={(e) => startJediDrag(e, item.uid, "must_today")}
                 ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3301,6 +3582,7 @@
                   </div>
                 </div>
                 <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
                   {#if parsedStep}
                     <button
                       type="button"
@@ -3322,8 +3604,9 @@
                     class="jedi-green-btn"
                     class:is-green={Boolean(item.is_green)}
                     use:jediHelpAction={"green_goal"}
+                    aria-label={t("jediGreenToggle")}
                     onclick={(e) => void jediToggleGreen(item, e)}
-                  >{item.is_green ? "🟢" : "○"}</button>
+                  ><span class="jedi-green-dot" class:on={Boolean(item.is_green)}></span></button>
                 </div>
               </div>
             {:else}
@@ -3355,6 +3638,7 @@
               <button
                 type="button"
                 class="jedi-head-q"
+                use:jediHelpAction={"can_week"}
                 aria-label={isEn() ? "Help: This Week" : "Справка: На этой неделе"}
                 onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("can_week", e.currentTarget); }}
               >?</button>
@@ -3366,13 +3650,14 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 class:jedi-dragging={jediDragUid === item.uid}
                 draggable={!platform.caps.is_mobile}
                 ondragstart={(e) => startJediDrag(e, item.uid, "can_week")}
                 ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3399,6 +3684,7 @@
                   </div>
                 </div>
                 <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
                   <button
                     type="button"
                     class="jedi-mini-act hover-show promote"
@@ -3417,8 +3703,9 @@
                     class="jedi-green-btn"
                     class:is-green={Boolean(item.is_green)}
                     use:jediHelpAction={"green_goal"}
+                    aria-label={t("jediGreenToggle")}
                     onclick={(e) => void jediToggleGreen(item, e)}
-                  >{item.is_green ? "🟢" : "○"}</button>
+                  ><span class="jedi-green-dot" class:on={Boolean(item.is_green)}></span></button>
                 </div>
               </div>
             {/each}
@@ -3437,6 +3724,7 @@
               <button
                 type="button"
                 class="jedi-head-q"
+                use:jediHelpAction={"tails"}
                 aria-label={isEn() ? "Help: Stalled tails" : "Справка: Зависшие хвосты"}
                 onclick={(e) => { e.stopPropagation(); jediHelp.togglePinned("tails", e.currentTarget); }}
               >?</button>
@@ -3452,13 +3740,14 @@
               <div
                 class="jedi-task-row tail-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 class:jedi-dragging={jediDragUid === item.uid}
                 draggable={!platform.caps.is_mobile}
                 ondragstart={(e) => startJediDrag(e, item.uid, "tails")}
                 ondragend={endJediDrag}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3480,6 +3769,7 @@
                 ></button>
                 <span class="truncate jedi-row-body">{item.title}</span>
                 <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
                   <button type="button" class="jedi-mini-act muted" title={t("jediRadishBtn")} onclick={(e) => openJediRadish(item, e)}>✎</button>
                   <button type="button" class="jedi-mini-act hover-show" onclick={(e) => void jediMoveBox(item.uid, "must_today", e)}>{t("jediToMust")}</button>
                 </div>
@@ -3514,6 +3804,7 @@
                   <div
                     class="jedi-task-row done-row"
                     class:selected={store.selectedUid === dt.uid}
+                    class:multi-selected={Boolean(selectedUids[dt.uid])}
                     role="button"
                     tabindex="0"
                     onclick={() => openJediRow(dt.uid)}
@@ -3582,7 +3873,7 @@
                       onclick={(e) => { e.stopPropagation(); void store.toggleComplete(dt.uid); }}
                       aria-label={t("restore")}
                     >✓</button>
-                    <span class="truncate jedi-row-body jedi-done-title">{#if dt.is_green}🟢 {/if}{dt.title}</span>
+                    <span class="truncate jedi-row-body jedi-done-title">{#if dt.is_green}<span class="jedi-green-dot on" style="display:inline-block;vertical-align:middle;margin-right:5px;"></span>{/if}{dt.title}</span>
                   </div>
                 {/each}
               </div>
@@ -3626,9 +3917,10 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3650,7 +3942,7 @@
                 ></button>
                 <div class="jedi-row-body">
                   <div class="jedi-row-title-line">
-                    <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
+                    <span class="truncate">{#if item.is_green}<span class="jedi-green-dot on" style="display:inline-block;vertical-align:middle;margin-right:5px;"></span>{/if}{item.title}</span>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                       {#if item.subtask_total > 0}
                         <span class="jedi-parent-crumb tabular">{item.subtask_done}/{item.subtask_total}</span>
@@ -3662,6 +3954,7 @@
                   </div>
                 </div>
                 <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
                   <button
                     type="button"
                     class="jedi-mini-act hover-show"
@@ -3696,9 +3989,10 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3712,18 +4006,21 @@
                 }}
               >
                 <span class="truncate jedi-row-body" style="color: var(--ink-muted);">⏸ {item.title}</span>
-                <span class="jedi-bucket-cnt tabular">
-                  {item.defer_until ? new Date(item.defer_until).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" }) : ""}
-                </span>
-                <button
-                  type="button"
-                  class="jedi-triage-btn"
-                  onclick={async (e) => {
-                    e.stopPropagation();
-                    await api.setItemJediFlags({ uid: item.uid, clearDeferUntil: true });
-                    await store.refreshAfterMutation(item.uid);
-                  }}
-                >{t("jediResumeProject")}</button>
+                <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
+                  <span class="jedi-bucket-cnt tabular">
+                    {item.defer_until ? new Date(item.defer_until).toLocaleDateString(localeCode(), { day: "2-digit", month: "2-digit" }) : ""}
+                  </span>
+                  <button
+                    type="button"
+                    class="jedi-triage-btn"
+                    onclick={async (e) => {
+                      e.stopPropagation();
+                      await api.setItemJediFlags({ uid: item.uid, clearDeferUntil: true });
+                      await store.refreshAfterMutation(item.uid);
+                    }}
+                  >{t("jediResumeProject")}</button>
+                </div>
               </div>
             {/each}
           {/if}
@@ -3754,9 +4051,10 @@
               <div
                 class="jedi-task-row"
                 class:selected={store.selectedUid === item.uid}
+                class:multi-selected={Boolean(selectedUids[item.uid])}
                 role="button"
                 tabindex="0"
-                onclick={() => openJediRow(item.uid)}
+                onclick={(e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) { handleRowClick(e, item); } else { openJediRow(item.uid); } }}
                 ondblclick={(e) => {
                   if (!platform.caps.multi_window) return;
                   if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
@@ -3778,7 +4076,7 @@
                 ></button>
                 <div class="jedi-row-body">
                   <div class="jedi-row-title-line">
-                    <span class="truncate">{item.is_green ? "🟢 " : ""}{item.title}</span>
+                    <span class="truncate">{#if item.is_green}<span class="jedi-green-dot on" style="display:inline-block;vertical-align:middle;margin-right:5px;"></span>{/if}{item.title}</span>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                       {#if parentTitle}
                         <span class="jedi-parent-crumb truncate">← {parentTitle}</span>
@@ -3792,6 +4090,7 @@
                   </div>
                 </div>
                 <div class="jedi-row-acts">
+                  {@render jediPinnedActs(item)}
                   <button
                     type="button"
                     class="jedi-mini-act"
@@ -4112,9 +4411,11 @@
                   {/if}
                 </span>
                 {#if item.kind === "note"}
-                  <span class="note-chk-spacer" title={isEn() ? "Note" : "Заметка"}>
-                    <Icon name="note" size={14} color="var(--accent-text)" />
-                  </span>
+                  {#if !isNoteOnlyView}
+                    <span class="note-chk-spacer" title={isEn() ? "Note" : "Заметка"}>
+                      <Icon name="note" size={14} color="var(--accent-text)" />
+                    </span>
+                  {/if}
                 {:else}
                   <button
                     type="button"
@@ -4141,8 +4442,7 @@
                   <div class="row-title">
                     {#if item.pinned}<span class="pin"><Icon name="pin" size={12} color="var(--accent-text)" /></span>{/if}
                     {#if item.ai_protected}<span class="pin" title={isEn() ? "Protected by AI shield" : "Защищено щитом AI"}><Icon name="shield" size={11} color="var(--accent-text)" /></span>{/if}
-                    {#if item.kind === "note"}<span class="kind-pill"><Icon name="note" size={12} color="var(--accent-text)" /></span>{/if}
-                    {#if item.kind !== "note" && item.is_green}<span class="pin" title={t("jediGreenToggle")}>🟢</span>{/if}
+                    {#if item.kind !== "note" && item.is_green}<span class="pin" title={t("jediGreenToggle")}><span class="jedi-green-dot on"></span></span>{/if}
                     <span class="title-text" class:note-clamp={item.kind === "note"}>{item.title}</span>
                   </div>
                   {#if store.viewPrefs.show_details || !platform.caps.is_desktop}
@@ -4350,15 +4650,35 @@
       onclick={(e) => e.stopPropagation()}
     >
       <div class="bulk-bar-head">
-        <span class="bulk-cnt tabular">{isEn() ? "Selected:" : "Выбрано:"} {selectedCount}</span>
+        <span class="bulk-cnt tabular">
+          {isEn() ? "Selected:" : "Выбрано:"} {selectedCount}
+          {#if selectionScopeLabel}
+            <span style="opacity:0.75;font-weight:500;"> · {selectionScopeLabel}</span>
+          {/if}
+        </span>
         <button type="button" class="bulk-head-btn" onclick={selectAllInCurrentView} title={isEn() ? "Select all in view (Ctrl+A)" : "Выделить все в списке (Ctrl+A)"}>
-          <Icon name="check-square" size={15} /> {isEn() ? "All" : "Все"}
+          <Icon name="check-square" size={15} /> {selectionScopeLabel ? (isEn() ? `All sections (${allVisibleUids().length})` : `Все разделы (${allVisibleUids().length})`) : (isEn() ? "All" : "Все")}
         </button>
-        <button type="button" class="bulk-head-btn clear-btn" onclick={() => { selectedUids = {}; bulkSubMode = "none"; }} aria-label={isEn() ? "Clear selection" : "Снять выделение"} title={isEn() ? "Clear selection (Esc)" : "Снять выделение (Esc)"}>
+        <button type="button" class="bulk-head-btn clear-btn" onclick={() => { selectedUids = {}; selectionScopeLabel = null; bulkSubMode = "none"; bulkAiMenuOpen = false; }} aria-label={isEn() ? "Clear selection" : "Снять выделение"} title={isEn() ? "Clear selection (Esc)" : "Снять выделение (Esc)"}>
           <Icon name="close" size={16} />
         </button>
       </div>
       <div class="bulk-bar-actions">
+        {#if store.appPrefs.enabled_modules.ai_agent}
+          <div class="bulk-pop-wrap">
+            <button type="button" onclick={() => (bulkAiMenuOpen = !bulkAiMenuOpen)} title={isEn() ? "Bulk AI actions on selected tasks" : "Массовые AI-действия по выбранным"}>
+              <Icon name="sparkles" size={15} color="var(--accent-text)" /> <span>{isEn() ? "AI" : "ИИ"}</span>
+            </button>
+            {#if bulkAiMenuOpen}
+              <div class="bulk-pop hairline-panel" style="min-width:230px;" use:viewportClamp use:popoverScope={{ id: "bulk-ai-pop", open: bulkAiMenuOpen, close: () => (bulkAiMenuOpen = false) }}>
+                <button type="button" onclick={() => openBulkAiAction("simplify3")}>{isEn() ? "Simplify step (3 options)" : "Упростить шаг (3 варианта)"}</button>
+                <button type="button" onclick={() => openBulkAiAction("triage")}>{isEn() ? "Sort into Jedi boxes" : "Разложить по коробкам"}</button>
+                <button type="button" onclick={() => openBulkAiAction("split")}>{isEn() ? "Split into steps / subtasks" : "Разбить на подзадачи / чек-лист"}</button>
+                <button type="button" onclick={() => openBulkAiAction("custom")}>{isEn() ? `Custom prompt (${Math.min(selectedCount, 15)})` : `Свой запрос по выбранным (${Math.min(selectedCount, 15)})`}</button>
+              </div>
+            {/if}
+          </div>
+        {/if}
         <button type="button" onclick={() => { const d = new Date(); d.setHours(0, 0, 0, 0); void runBulk("set_due", { due_at: d.toISOString(), all_day: true }); }} title={isEn() ? "Set for today" : "На сегодня"}>
           <Icon name="sun" size={16} /> <span>{isEn() ? "Today" : "Сегодня"}</span>
         </button>
@@ -4583,7 +4903,7 @@
                 }}
               />
               <span style="display:flex;flex-direction:column;min-width:0;flex:1;">
-                <span class="truncate">{it.is_green ? "🟢 " : ""}{it.title}</span>
+                <span class="truncate">{#if it.is_green}<span class="jedi-green-dot on" style="display:inline-block;vertical-align:middle;margin-right:5px;"></span>{/if}{it.title}</span>
                 {#if pTitle}<span class="jedi-parent-crumb truncate">← {pTitle}</span>{/if}
               </span>
             </label>
@@ -4711,17 +5031,42 @@
             </span>
           {/if}
           {#if qaDueAt}
-            <span class="qa-chip accent">
+            <span
+              class="qa-chip accent"
+              role="presentation"
+              oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }}
+              title={isEn() ? "Right-click to open calendar" : "ПКМ — открыть календарь"}
+            >
               <Icon name="clock" size={11} />
               <span>{formatQaDateChip(qaDueAt, qaAllDay)}</span>
               <button type="button" class="chip-x" onclick={() => (qaDueAt = null)}><Icon name="close" size={10} /></button>
             </span>
           {:else if nlpPreview?.due_at}
-            <span class="qa-chip accent">
+            <span
+              class="qa-chip accent"
+              role="presentation"
+              oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }}
+              title={isEn() ? "Right-click to open calendar" : "ПКМ — открыть календарь"}
+            >
               <Icon name="clock" size={11} />
               <span>{nlpPreview.matched_text ? `«${nlpPreview.matched_text}» → ` : ""}{formatQaDateChip(nlpPreview.due_at, nlpPreview.all_day)}</span>
+              <button
+                type="button"
+                class="chip-x"
+                onclick={() => (qaPicker = qaPicker === "rem" ? null : "rem")}
+                title={isEn() ? "Set reminder" : "Напомнить"}
+              >
+                <Icon name="bell" size={10} color={qaReminders.length > 0 ? "var(--accent-text)" : "currentColor"} />
+              </button>
             </span>
           {/if}
+          {#each qaReminders as remVal (remVal)}
+            <span class="qa-chip">
+              <Icon name="bell" size={10} color="var(--accent-text)" />
+              <span>{formatQaRemLabel(remVal)}</span>
+              <button type="button" class="chip-x" onclick={() => toggleQaReminder(remVal)}><Icon name="close" size={10} /></button>
+            </span>
+          {/each}
           {#if qaPriority !== "none" || (nlpPreview && nlpPreview.priority !== "none")}
             {@const p = qaPriority !== "none" ? qaPriority : nlpPreview?.priority ?? "none"}
             <span class="qa-chip" style="border-color: {prioColor(p)}; color: {prioColor(p)}">
@@ -4749,13 +5094,27 @@
         </div>
       {/if}
       <div class="mqa-tools">
-        <button type="button" class="mqa-tool" class:active={qaPicker === "date" || !!qaDueAt} onclick={() => (qaPicker = qaPicker === "date" ? null : "date")} aria-label={t("dueDate")}><Icon name="calendar" size={18} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "date" || !!qaDueAt} onclick={() => (qaPicker = qaPicker === "date" ? null : "date")} oncontextmenu={(e) => { e.preventDefault(); qaPicker = "date"; }} aria-label={t("dueDate")}><Icon name="calendar" size={18} /></button>
+        <button type="button" class="mqa-tool" class:active={qaPicker === "rem" || qaReminders.length > 0} onclick={() => (qaPicker = qaPicker === "rem" ? null : "rem")} aria-label={isEn() ? "Reminders" : "Напоминание"}><Icon name="bell" size={18} color={qaReminders.length > 0 ? "var(--accent-text)" : "currentColor"} /></button>
         <button type="button" class="mqa-tool" class:active={qaPicker === "prio" || qaPriority !== "none"} onclick={() => (qaPicker = qaPicker === "prio" ? null : "prio")} aria-label={t("priority")}><Icon name="flag" size={18} color={qaPriority !== "none" ? prioColor(qaPriority) : "currentColor"} /></button>
         <button type="button" class="mqa-tool" class:active={qaPicker === "list" || !!qaListUid} onclick={() => (qaPicker = qaPicker === "list" ? null : "list")} aria-label={t("list")}><Icon name="folder" size={18} /></button>
         <button type="button" class="mqa-tool" class:active={qaPicker === "tags" || qaTags.length > 0} onclick={() => (qaPicker = qaPicker === "tags" ? null : "tags")} aria-label={t("tags")}><Icon name="tag" size={18} /></button>
         <button type="button" class="mqa-tool" class:active={qaPicker === "repeat" || !!qaRepeatRrule} onclick={() => (qaPicker = qaPicker === "repeat" ? null : "repeat")} aria-label={t("repeat")}><Icon name="repeat" size={18} /></button>
       </div>
-      {#if qaPicker === "date"}
+      {#if qaPicker === "rem"}
+        <div class="mqa-sub">
+          {#each QA_REM_PRESETS as rp (rp.val)}
+            {@const on = qaReminders.includes(rp.val)}
+            <button type="button" class:active={on} onclick={() => toggleQaReminder(rp.val)}>
+              <Icon name={on ? "check" : "bell"} size={14} color={on ? "var(--accent-text)" : "currentColor"} />
+              <span>{isEn() ? rp.en : rp.ru}</span>
+            </button>
+          {/each}
+          {#if qaReminders.length > 0}
+            <button type="button" onclick={() => { qaReminders = []; qaPicker = null; }}>{isEn() ? "Clear" : "Очистить"}</button>
+          {/if}
+        </div>
+      {:else if qaPicker === "date"}
         <div class="mqa-sub mqa-date-sub" style="display:flex;justify-content:center;">
           <DateTimePicker
             value={qaDueAt}
@@ -4867,12 +5226,14 @@
           {/each}
         </div>
       {/if}
-      <div class="mqa-presets">
-        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(0)}>{t("today")}</button>
-        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(0, 19)}>{t("eveningPreset")}</button>
-        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(1)}>{t("tomorrow")}</button>
-        <button type="button" class="mqa-pill" onclick={() => applyQaDayOffset(7)}>{t("plus7d")}</button>
-      </div>
+      {#if store.appPrefs.quick_add_presets_enabled !== false}
+        {@const activeQaPresets = store.appPrefs.quick_add_date_presets?.length ? store.appPrefs.quick_add_date_presets : ["today", "evening", "tomorrow", "plus_7d"]}
+        <div class="mqa-presets">
+          {#each activeQaPresets as pid (pid)}
+            <button type="button" class="mqa-pill" onclick={() => applyQaPresetById(pid)}>{qaPresetLabel(pid)}</button>
+          {/each}
+        </div>
+      {/if}
       <div class="mqa-footer">
         <button type="button" class="mqa-cancel" onclick={() => store.closeMobileQuickAdd()}>{t("cancel")}</button>
         <button type="submit" class="mqa-submit">
@@ -5039,6 +5400,36 @@
     background: var(--accent-soft);
     box-shadow: inset 2px 0 0 var(--accent);
     border-color: transparent;
+  }
+  .jedi-task-row.multi-selected {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: var(--accent-border);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .jedi-pinned-acts {
+    display: none;
+    align-items: center;
+    gap: 2px;
+  }
+  .jedi-task-row:hover .jedi-pinned-acts,
+  .jedi-task-row:focus-within .jedi-pinned-acts {
+    display: inline-flex;
+  }
+  .jedi-pin-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    color: var(--ink-secondary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+  .jedi-pin-btn:hover {
+    background: var(--bg-interactive);
+    color: var(--ink-primary);
   }
   .jedi-row-body { flex: 1; min-width: 0; font-size: 13px; color: var(--ink-primary); }
   .jedi-row-title-line { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
@@ -5511,6 +5902,9 @@
     background: var(--bg-interactive);
     color: var(--ink-primary);
   }
+  .qa-pop-list.rem-list button {
+    justify-content: flex-start;
+  }
   .qa-combo-row {
     display: flex;
     align-items: center;
@@ -5881,12 +6275,13 @@
     border-color: rgba(255, 77, 109, 0.45);
   }
   .bulk-pop-wrap {
-    position: relative;
+    position: static;
   }
   .bulk-pop {
     position: absolute;
-    bottom: 32px;
-    left: 0;
+    bottom: calc(100% + 6px);
+    top: auto;
+    left: 10px;
     width: 190px;
     max-height: 220px;
     overflow-y: auto;
@@ -6174,16 +6569,31 @@
   .jedi-rest-form { display: flex; gap: 6px; width: 100%; }
   .jedi-rest-acts { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
   .jedi-green-btn {
-    width: 26px;
+    width: 24px;
     height: 24px;
+    padding: 0;
     border-radius: 6px;
-    font-size: 13px;
     display: inline-grid;
     place-items: center;
     color: var(--ink-muted);
     background: transparent;
     border: 1px solid transparent;
     cursor: pointer;
+    flex-shrink: 0;
+  }
+  .jedi-green-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    border: 1.5px solid var(--ink-muted);
+    background: transparent;
+    display: block;
+    box-sizing: border-box;
+  }
+  .jedi-green-dot.on {
+    background: #22c55e;
+    border-color: #22c55e;
+    box-shadow: 0 0 6px rgba(34, 197, 94, 0.45);
   }
   .jedi-green-btn:hover {
     background: rgba(34, 197, 94, 0.12);
@@ -6251,6 +6661,11 @@
     border-radius: 6px;
     padding: 0 6px;
     font-size: 10.5px;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 1;
   }
   .pin,
   .kind-pill,

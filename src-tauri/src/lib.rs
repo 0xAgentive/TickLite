@@ -329,6 +329,7 @@ fn quick_add_item(
     priority: Option<String>,
     tags: Option<Vec<String>>,
     repeat_rrule: Option<String>,
+    reminders: Option<Vec<String>>,
 ) -> Result<ItemDetailDto, String> {
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
     let prefs = db.get_app_prefs().unwrap_or_default();
@@ -407,7 +408,27 @@ fn quick_add_item(
         }
     });
     let final_title = apply_smart_recog_title(&text, &parsed, &recog, prefs.language == "en");
-    let reminders = if raw_start.is_some() {
+    let explicit_rems: Option<Vec<String>> = reminders.map(|list| {
+        let mut out: Vec<String> = Vec::new();
+        for s in list {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canon = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("TRIGGER:") {
+                format!("TRIGGER:{}", trimmed[8..].trim())
+            } else {
+                format!("TRIGGER:{trimmed}")
+            };
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&canon)) {
+                out.push(canon);
+            }
+        }
+        out
+    });
+    let final_reminders = if let Some(list) = explicit_rems {
+        list
+    } else if raw_start.is_some() {
         let trig = if final_all_day {
             match prefs.defaults.all_day_reminder.as_str() {
                 "morning_9" => Some("TRIGGER:PT9H".to_string()),
@@ -444,7 +465,7 @@ fn quick_add_item(
             all_day: Some(final_all_day),
             timezone: Some("Europe/Moscow".into()),
             repeat_rrule: final_repeat,
-            reminders: Some(reminders),
+            reminders: Some(final_reminders),
         })
         .map_err(|e| {
             diag::log_err("cmd.quick_add_item", &e);
@@ -786,6 +807,168 @@ async fn attach_clipboard_image(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S")));
     attach_prepared_bytes_helper(&app, &state, &item_uid, &fname, &raw_bytes).await
+}
+
+#[cfg(target_os = "windows")]
+fn read_os_clipboard_files_or_image() -> Result<Vec<(String, Vec<u8>)>, String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    const CF_DIB: u32 = 8;
+
+    struct ClipGuard;
+    impl Drop for ClipGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Ok(Vec::new());
+        }
+        let _guard = ClipGuard;
+
+        // 1) Explorer copied files (CF_HDROP)
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let h = GetClipboardData(CF_HDROP);
+            if !h.is_null() {
+                let hdrop = h as HDROP;
+                let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0).min(10);
+                let mut out = Vec::new();
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                    if written == 0 {
+                        continue;
+                    }
+                    let path_str = String::from_utf16_lossy(&buf[..written as usize]);
+                    let p = PathBuf::from(&path_str);
+                    if p.is_file() {
+                        let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+                        if meta.len() > attachments::MAX_RAW_FILE_BYTES as u64 {
+                            return Err(format!(
+                                "Файл «{}» превышает лимит 10 МБ ({:.1} МБ)",
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                                meta.len() as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                        let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+                        let fname = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("attachment.bin")
+                            .to_string();
+                        out.push((fname, bytes));
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+
+        // 2) Registered "PNG" clipboard format (preserves lossless screenshot/alpha from Snipping Tool / browsers)
+        let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        let cf_png = RegisterClipboardFormatW(png_name.as_ptr());
+        if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
+            let h = GetClipboardData(cf_png);
+            if !h.is_null() {
+                let sz = GlobalSize(h);
+                if sz > 0 && sz <= attachments::MAX_RAW_FILE_BYTES {
+                    let ptr = GlobalLock(h) as *const u8;
+                    if !ptr.is_null() {
+                        let slice = std::slice::from_raw_parts(ptr, sz);
+                        let data = slice.to_vec();
+                        let _ = GlobalUnlock(h);
+                        let fname = format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S"));
+                        return Ok(vec![(fname, data)]);
+                    }
+                }
+            }
+        }
+
+        // 3) CF_DIB fallback -> prepend 14-byte BITMAPFILEHEADER so `image` decodes BMP cleanly
+        if IsClipboardFormatAvailable(CF_DIB) != 0 {
+            let h = GetClipboardData(CF_DIB);
+            if !h.is_null() {
+                let sz = GlobalSize(h);
+                if sz >= 40 && sz <= attachments::MAX_RAW_FILE_BYTES {
+                    let ptr = GlobalLock(h) as *const u8;
+                    if !ptr.is_null() {
+                        let dib = std::slice::from_raw_parts(ptr, sz);
+                        let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+                        let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+                        let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+                        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+                        let palette_entries = if clr_used > 0 {
+                            clr_used
+                        } else if bpp <= 8 {
+                            1u32 << bpp
+                        } else if compression == 3 && bi_size == 40 {
+                            3
+                        } else {
+                            0
+                        };
+                        let bf_off = 14u32.saturating_add(bi_size).saturating_add(palette_entries * 4);
+                        let total = 14usize.saturating_add(sz);
+                        let mut bmp = Vec::with_capacity(total);
+                        bmp.extend_from_slice(b"BM");
+                        bmp.extend_from_slice(&(total as u32).to_le_bytes());
+                        bmp.extend_from_slice(&0u32.to_le_bytes());
+                        bmp.extend_from_slice(&bf_off.to_le_bytes());
+                        bmp.extend_from_slice(dib);
+                        let _ = GlobalUnlock(h);
+                        let fname = format!("screenshot_{}.bmp", Local::now().format("%Y%m%d_%H%M%S"));
+                        return Ok(vec![(fname, bmp)]);
+                    }
+                }
+            }
+        }
+
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+async fn attach_clipboard_from_os(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    item_uid: String,
+) -> Result<Option<ItemDetailDto>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let entries = tokio::task::spawn_blocking(read_os_clipboard_files_or_image)
+            .await
+            .map_err(|e| e.to_string())??;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut last: Option<ItemDetailDto> = None;
+        for (fname, bytes) in entries {
+            if let Some(det) = attach_prepared_bytes_helper(&app, &state, &item_uid, &fname, &bytes).await? {
+                last = Some(det);
+            }
+        }
+        Ok(last)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, item_uid);
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -1264,6 +1447,7 @@ async fn open_popout_window(
     target_id: String,
     title: String,
     always_on_top: Option<bool>,
+    spacious: Option<bool>,
 ) -> Result<String, String> {
     #[cfg(desktop)]
     {
@@ -1275,12 +1459,13 @@ async fn open_popout_window(
                 &target_id,
                 &title,
                 always_on_top.unwrap_or(false),
+                spacious.unwrap_or(false),
             ),
         )
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, target_kind, target_id, title, always_on_top);
+        let _ = (app, target_kind, target_id, title, always_on_top, spacious);
         Err("Multi-window unavailable on mobile".into())
     }
 }
@@ -4436,9 +4621,27 @@ async fn resize_window_dock(app: AppHandle, width: f64, height: f64) -> Result<(
 }
 
 #[tauri::command]
-fn save_window_dock_pos(state: State<'_, SharedState>, x: i32, y: i32) -> Result<(), String> {
+fn save_window_dock_pos(app: AppHandle, state: State<'_, SharedState>, x: i32, y: i32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let (cx, cy) = {
+        let win_opt = app.get_webview_window("window_dock");
+        let (w, h) = win_opt
+            .as_ref()
+            .and_then(|win| win.outer_size().ok().map(|s| (s.width.max(90), s.height.max(30))))
+            .unwrap_or((280, 36));
+        let (clamped_x, clamped_y) = desktop::clamp_rect_to_work_area(x, y, w, h);
+        if let Some(win) = win_opt {
+            if (clamped_x - x).abs() > 1 || (clamped_y - y).abs() > 1 {
+                let _ = win.set_position(tauri::PhysicalPosition::new(clamped_x, clamped_y));
+            }
+        }
+        (clamped_x, clamped_y)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (cx, cy) = (x, y);
+    let _ = &app;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.set_setting("window_dock_pos", &format!("{x},{y}"))
+    db.set_setting("window_dock_pos", &format!("{cx},{cy}"))
         .map_err(|e| e.to_string())
 }
 
@@ -5822,6 +6025,7 @@ pub fn run() {
             duplicate_item,
             attach_file_to_item,
             attach_clipboard_image,
+            attach_clipboard_from_os,
             delete_attachment,
             get_attachment_preview,
             open_attachment,

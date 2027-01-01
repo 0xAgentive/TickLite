@@ -9,6 +9,7 @@
     type AiPrefsDto,
     type AiProposalResponseDto,
     type AiRunRecordDto,
+    type AiSkillDto,
     type RemoteAiWorkerStatusDto,
   } from "../api";
   import { isEn, t } from "../i18n.svelte";
@@ -21,10 +22,11 @@
   interface Props {
     overlayMode?: boolean;
     replaceDetailMode?: boolean;
+    centeredMode?: boolean;
     onSwitchToDetail?: () => void;
   }
 
-  let { overlayMode = false, replaceDetailMode = false, onSwitchToDetail }: Props = $props();
+  let { overlayMode = false, replaceDetailMode = false, centeredMode = false, onSwitchToDetail }: Props = $props();
 
   let tab = $state<"assist" | "audit">("assist");
   let historyBucket = $state<"all" | "pending" | "processed">("all");
@@ -57,6 +59,77 @@
   let applying = $state(false);
   let runsHistory = $state<AiRunRecordDto[]>([]);
   let showReasoning = $derived(store.appPrefs.ai.show_reasoning !== false);
+  // BL-196: Custom AI skills/scenarios CRUD per scope
+  let skillEditorOpen = $state(false);
+  let editingSkillId = $state<string | null>(null);
+  let skillNameDraft = $state("");
+  let skillScopeDraft = $state("today");
+  let skillPromptDraft = $state("");
+  let customSkills = $derived<AiSkillDto[]>(
+    [...(store.appPrefs.ai.custom_skills ?? [])].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
+  );
+  let scopedCustomSkills = $derived(
+    customSkills.filter((sk) => sk.scope === "all" || sk.scope === selectedScope),
+  );
+  // BL-205: Batch 3-variant selection per task UID
+  let batchVariantPick = $state<Record<string, number>>({});
+  let batchKeepOrig = $state<Record<string, boolean>>({});
+  let batchCustomTitle = $state<Record<string, string>>({});
+
+  function openNewSkillEditor() {
+    editingSkillId = null;
+    skillNameDraft = "";
+    skillScopeDraft = selectedScope || "today";
+    skillPromptDraft = "";
+    skillEditorOpen = true;
+  }
+
+  function openEditSkill(sk: AiSkillDto) {
+    editingSkillId = sk.id;
+    skillNameDraft = sk.name;
+    skillScopeDraft = sk.scope || "all";
+    skillPromptDraft = sk.prompt;
+    skillEditorOpen = true;
+  }
+
+  async function saveCustomSkill() {
+    const nm = skillNameDraft.trim();
+    const pr = skillPromptDraft.trim();
+    if (!nm || !pr) return;
+    const cur = [...customSkills];
+    if (editingSkillId) {
+      const idx = cur.findIndex((s) => s.id === editingSkillId);
+      if (idx >= 0) {
+        cur[idx] = { ...cur[idx], name: nm, scope: skillScopeDraft, prompt: pr };
+      }
+    } else {
+      cur.push({
+        id: `sk_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+        name: nm,
+        scope: skillScopeDraft,
+        prompt: pr,
+        icon: "sparkles",
+        sort_order: cur.length > 0 ? Math.max(...cur.map((x) => x.sort_order ?? 0)) + 10 : 10,
+      });
+    }
+    await persistAiPatch({ custom_skills: cur });
+    skillEditorOpen = false;
+    store.showToast(isEn() ? "Scenario saved" : "Сценарий сохранён");
+  }
+
+  async function deleteCustomSkill(id: string) {
+    await persistAiPatch({ custom_skills: customSkills.filter((s) => s.id !== id) });
+  }
+
+  async function moveCustomSkill(id: string, dir: -1 | 1) {
+    const cur = [...customSkills];
+    const idx = cur.findIndex((s) => s.id === id);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= cur.length) return;
+    [cur[idx], cur[swap]] = [cur[swap], cur[idx]];
+    const normalized = cur.map((s, i) => ({ ...s, sort_order: (i + 1) * 10 }));
+    await persistAiPatch({ custom_skills: normalized });
+  }
   // BL-101 post-apply feedback card
   let lastAppliedSummary = $state<{
     runId: string;
@@ -175,6 +248,9 @@
 
   // Live reactive scope ID — never gets stuck on a previous collapsed/switched task!
   let effectiveScopeId = $derived.by((): string | null => {
+    if (selectedScope === "selected") {
+      return store.aiSelectedUids.slice(0, 15).join(",") || null;
+    }
     if (selectedScope === "task") {
       return store.selectedDetail?.uid ?? (store.aiContextScope.scope === "task" ? store.aiContextScope.scopeId : null);
     }
@@ -393,8 +469,17 @@
     const unmatchedOps = allOps.filter((op) => !assigned.has(op.index));
     return { blocks, unmatchedOps, hasMatches: assigned.size > 0 };
   });
+  let batchVariantOpIndices = $derived.by(() => {
+    const s = new Set<number>();
+    for (const g of batchVariantGroups) {
+      for (const o of g.opts) s.add(o.idx);
+    }
+    return s;
+  });
   let remainingOps = $derived(
-    inlineAdvisoryData.hasMatches ? inlineAdvisoryData.unmatchedOps : effectiveDiffOps,
+    (inlineAdvisoryData.hasMatches ? inlineAdvisoryData.unmatchedOps : effectiveDiffOps).filter(
+      (op) => !batchVariantOpIndices.has(op.index),
+    ),
   );
 
   // Reset reasoning buffer when a new run starts
@@ -404,6 +489,32 @@
       bufferedReasoningText = "";
     }
   });
+
+  let batchVariantGroups = $derived.by(() => {
+    if (!proposal) return [] as Array<{ uid: string; origTitle: string; opts: Array<{ idx: number; title: string }> }>;
+    const byUid = new Map<string, { origTitle: string; opts: Array<{ idx: number; title: string }> }>();
+    proposal.changeset.ops.forEach((op, idx) => {
+      if (op.op === "update_task" && op.uid && op.title) {
+        const d = proposal?.diff.ops.find((x) => x.index === idx);
+        if (!d?.allowed) return;
+        const entry = byUid.get(op.uid) ?? { origTitle: d.target_title || op.uid, opts: [] };
+        entry.opts.push({ idx, title: op.title });
+        byUid.set(op.uid, entry);
+      }
+    });
+    return Array.from(byUid.entries())
+      .filter(([, v]) => v.opts.length >= 2)
+      .map(([uid, v]) => ({ uid, origTitle: v.origTitle, opts: v.opts }));
+  });
+
+  function pickBatchVariant(uid: string, chosenIdx: number, allIdxs: number[]) {
+    batchVariantPick = { ...batchVariantPick, [uid]: chosenIdx };
+    const nextSel = { ...selectedOps };
+    for (const idx of allIdxs) {
+      nextSel[idx] = idx === chosenIdx;
+    }
+    selectedOps = nextSel;
+  }
 
   let selectedAllowedCount = $derived.by(() => {
     if (!proposal) return 0;
@@ -1489,6 +1600,10 @@
   let scopeOptionsOrdered = $derived.by(() => {
     const en = isEn();
     const list: { value: string; label: string }[] = [];
+    if (store.aiSelectedUids.length > 0) {
+      const cnt = Math.min(store.aiSelectedUids.length, 15);
+      list.push({ value: "selected", label: en ? `Selected (${cnt})` : `Выбранные (${cnt})` });
+    }
     if (store.selectedDetail) {
       list.push({ value: "task", label: `${en ? "Task" : "Задача"}: ${store.selectedDetail.title.slice(0, 32)}` });
     }
@@ -1580,6 +1695,13 @@
   $effect(() => {
     if (store.aiPanelOpen && selectedScope === "task" && !store.selectedDetail && !effectiveScopeId) {
       selectedScope = store.currentView.kind === "list" ? "list" : "today";
+    }
+  });
+
+  // BL-215 / BL-197: Keep store.aiContextScope.scope synced with manual dropdown changes
+  $effect(() => {
+    if (store.aiPanelOpen && selectedScope && store.aiContextScope.scope !== selectedScope) {
+      store.aiContextScope = { ...store.aiContextScope, scope: selectedScope };
     }
   });
 
@@ -1795,8 +1917,34 @@
       };
       const initSel: Record<number, boolean> = {};
       const initExpand: Record<number, boolean> = {};
+      const pickedUidSet = new Map<string, number[]>();
+      if (store.aiBatchMode === "simplify3" || selectedScope === "selected") {
+        // Group duplicate target update_task ops by uid for interactive 3-variant picking (BL-205)
+        for (const op of res.changeset.ops) {
+          if (op.op === "update_task" && op.uid && op.title) {
+            const arr = pickedUidSet.get(op.uid) ?? [];
+            arr.push(res.changeset.ops.indexOf(op));
+            pickedUidSet.set(op.uid, arr);
+          }
+        }
+      }
+      const nextPick: Record<string, number> = {};
+      for (const [uid, idxs] of pickedUidSet) {
+        if (idxs.length >= 2) nextPick[uid] = idxs[0];
+      }
+      batchVariantPick = nextPick;
+      batchKeepOrig = {};
+      batchCustomTitle = {};
       for (const op of res.diff.ops) {
-        if (op.allowed) initSel[op.index] = true;
+        if (op.allowed) {
+          const rawOp = res.changeset.ops[op.index];
+          const group = rawOp?.uid ? pickedUidSet.get(rawOp.uid) : undefined;
+          if (group && group.length >= 2 && rawOp?.op === "update_task") {
+            initSel[op.index] = op.index === group[0];
+          } else {
+            initSel[op.index] = true;
+          }
+        }
         if ((op.detail_lines?.length ?? 0) > 0) initExpand[op.index] = true;
       }
       selectedOps = initSel;
@@ -1882,10 +2030,21 @@
       return;
     }
     pendingApplyWarn = false;
-    const chosenOps = proposal.changeset.ops.filter((_, idx) => {
-      const d = proposal?.diff.ops.find((x) => x.index === idx);
-      return Boolean(d?.allowed) && selectedOps[idx] !== false;
-    });
+    const chosenOps = proposal.changeset.ops
+      .map((op, idx) => {
+        const d = proposal?.diff.ops.find((x) => x.index === idx);
+        if (!d?.allowed || selectedOps[idx] === false) return null;
+        if (op.op === "update_task" && op.uid) {
+          const custom = batchCustomTitle[op.uid]?.trim();
+          const nextBase = custom || op.title;
+          if (nextBase && batchKeepOrig[op.uid] && d.target_title && !nextBase.includes(`(${d.target_title})`)) {
+            return { ...op, title: `${nextBase} (${d.target_title})` };
+          }
+          if (custom) return { ...op, title: custom };
+        }
+        return op;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
     if (chosenOps.length === 0) return;
 
     const appliedChangeLines = (proposal.diff.ops ?? [])
@@ -1964,6 +2123,7 @@
     class="ai-drawer"
     class:overlay={overlayMode}
     class:replace-detail={replaceDetailMode && !overlayMode}
+    class:centered-beside={centeredMode && !overlayMode}
     aria-label={t("aiAgent")}
     style={platform.caps.is_mobile && sheetOffset > 0 ? `transform: translateY(${sheetOffset}px);` : undefined}
   >
@@ -1981,7 +2141,7 @@
         <Icon name="chevron-down" size={26} strokeWidth={2.4} color="var(--ink-secondary)" />
       </button>
     {/if}
-    <header class="ai-head" class:with-wc={isTauriRuntime() && platform.caps.is_desktop} data-tauri-drag-region>
+    <header class="ai-head" class:with-wc={isTauriRuntime() && platform.caps.is_desktop && !centeredMode} data-tauri-drag-region>
       <div class="ai-title-row" data-tauri-drag-region>
         <span class="ai-logo-dot" class:ok={providerReady} title={platform.caps.is_desktop ? (agyPath ?? providerLabel) : providerLabel}>
           <Icon name="sparkles" size={14} color="var(--accent-text)" />
@@ -2045,6 +2205,18 @@
         </button>
       </div>
       <div class="ai-sub-right">
+        {#if !platform.caps.is_mobile && !overlayMode && store.activeTab === "tasks" && !["task", "note"].includes(selectedScope)}
+          <button
+            type="button"
+            class="sys-pill"
+            class:active={store.aiSideBySideList}
+            aria-pressed={store.aiSideBySideList}
+            onclick={() => (store.aiSideBySideList = !store.aiSideBySideList)}
+            title={isEn() ? "Place AI beside task list (collapses task card)" : "Рядом со списком (сворачивает карточку задачи)"}
+          >
+            {isEn() ? "Beside list" : "Рядом со списком"}
+          </button>
+        {/if}
         {#if hasCustomSysPrompt}
           <button
             type="button"
@@ -2388,6 +2560,69 @@
               </div>
             {/if}
 
+            {#if batchVariantGroups.length > 0}
+              <div class="diff-ops" style="margin-bottom:8px;">
+                <div class="other-ops-head">
+                  {isEn() ? `Pick 1 variant per task (${batchVariantGroups.length})` : `Выберите 1 вариант для каждой задачи (${batchVariantGroups.length})`}
+                </div>
+                {#each batchVariantGroups as vg (vg.uid)}
+                  {@const allIdxs = vg.opts.map((o) => o.idx)}
+                  {@const curPick = batchVariantPick[vg.uid] ?? vg.opts[0].idx}
+                  <div class="diff-op" style="display:flex;flex-direction:column;gap:6px;">
+                    <div class="op-title-wrap" style="font-size:12px;font-weight:600;">{vg.origTitle}</div>
+                    <div style="display:flex;flex-direction:column;gap:4px;">
+                      {#each vg.opts as opt (opt.idx)}
+                        <button
+                          type="button"
+                          class="fu-chip"
+                          class:checked={curPick === opt.idx && selectedOps[opt.idx] !== false}
+                          onclick={() => pickBatchVariant(vg.uid, opt.idx, allIdxs)}
+                          style="justify-content:flex-start;text-align:left;"
+                        >
+                          <span>{curPick === opt.idx && selectedOps[opt.idx] !== false ? "●" : "○"}</span>
+                          <span>{opt.title}</span>
+                        </button>
+                      {/each}
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--ink-secondary);">
+                      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(batchKeepOrig[vg.uid])}
+                          onchange={(e) => (batchKeepOrig = { ...batchKeepOrig, [vg.uid]: (e.currentTarget as HTMLInputElement).checked })}
+                        />
+                        <span>{isEn() ? "Keep original in parentheses" : "Оставить исходное в скобках"}</span>
+                      </label>
+                      <button
+                        type="button"
+                        class="ai-tool-btn"
+                        onclick={() => {
+                          const nextSel = { ...selectedOps };
+                          for (const idx of allIdxs) nextSel[idx] = false;
+                          selectedOps = nextSel;
+                        }}
+                      >
+                        {isEn() ? "Skip" : "Пропустить"}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={batchCustomTitle[vg.uid] ?? ""}
+                      oninput={(e) => {
+                        const val = (e.currentTarget as HTMLInputElement).value;
+                        batchCustomTitle = { ...batchCustomTitle, [vg.uid]: val };
+                        if (val.trim().length > 0 && !allIdxs.some((idx) => selectedOps[idx] !== false)) {
+                          pickBatchVariant(vg.uid, allIdxs[0], allIdxs);
+                        }
+                      }}
+                      placeholder={isEn() ? "Or type custom wording..." : "Или своя формулировка..."}
+                      style="width:100%;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--bg-void);color:var(--ink-primary);font-size:11.5px;"
+                    />
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
             {#if remainingOps.length > 0}
               {#if inlineAdvisoryData.hasMatches}
                 <div class="other-ops-head">
@@ -2536,8 +2771,75 @@
           </div>
         {:else if !running}
           <div class="qa-section">
-            <div class="qa-sec-title">{isEn() ? "Quick scenarios (tap to run)" : "Быстрые сценарии (клик — сразу запуск)"}</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+              <div class="qa-sec-title" style="margin:0;">{isEn() ? "Quick scenarios (tap to run)" : "Быстрые сценарии (клик — сразу запуск)"}</div>
+              <button
+                type="button"
+                class="ai-tool-btn"
+                onclick={openNewSkillEditor}
+                title={isEn() ? "Create custom AI scenario" : "Создать свой AI-сценарий"}
+              >
+                + {isEn() ? "Scenario" : "Сценарий"}
+              </button>
+            </div>
+            {#if skillEditorOpen}
+              <div class="adv-card" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;padding:10px;">
+                <input
+                  type="text"
+                  bind:value={skillNameDraft}
+                  placeholder={isEn() ? "Scenario title..." : "Название сценария..."}
+                  style="width:100%;height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-default);background:var(--bg-void);color:var(--ink-primary);font-size:12px;"
+                />
+                <select
+                  bind:value={skillScopeDraft}
+                  style="height:28px;border-radius:7px;border:1px solid var(--border-default);background:var(--bg-void);color:var(--ink-primary);font-size:12px;padding:0 6px;"
+                >
+                  <option value="all">{isEn() ? "All scopes" : "Все разделы"}</option>
+                  <option value="today">{isEn() ? "Today" : "Сегодня"}</option>
+                  <option value="inbox">{isEn() ? "Inbox" : "Входящие"}</option>
+                  <option value="projects">{isEn() ? "Projects" : "Проекты"}</option>
+                  <option value="task">{isEn() ? "Task" : "Задача"}</option>
+                  <option value="selected">{isEn() ? "Selected" : "Выбранные"}</option>
+                  <option value="notes">{isEn() ? "Notes" : "Заметки"}</option>
+                  <option value="habits">{isEn() ? "Habits" : "Привычки"}</option>
+                  <option value="statistics">{isEn() ? "Statistics" : "Статистика"}</option>
+                </select>
+                <textarea
+                  rows="3"
+                  bind:value={skillPromptDraft}
+                  placeholder={isEn() ? "Prompt template..." : "Текст промпта для сценария..."}
+                  style="width:100%;padding:6px 8px;border-radius:7px;border:1px solid var(--border-default);background:var(--bg-void);color:var(--ink-primary);font-size:12px;resize:vertical;"
+                ></textarea>
+                <div style="display:flex;justify-content:flex-end;gap:6px;">
+                  <button type="button" class="btn-tui" onclick={() => (skillEditorOpen = false)}>{t("cancel")}</button>
+                  <button type="button" class="btn-run sm" disabled={!skillNameDraft.trim() || !skillPromptDraft.trim()} onclick={() => void saveCustomSkill()}>
+                    {t("save")}
+                  </button>
+                </div>
+              </div>
+            {/if}
             <div class="qa-grid">
+              {#each scopedCustomSkills as sk (sk.id)}
+                <div class="qa-card-wrap">
+                  <button type="button" class="qa-card" onclick={() => void runProposal(sk.prompt)}>
+                    <span class="qa-ico"><Icon name="sparkles" size={14} color="var(--accent-text)" /></span>
+                    <div class="qa-txt">
+                      <span class="qa-lbl">{sk.name}</span>
+                      <span class="qa-sub truncate">{sk.prompt.slice(0, 72)}</span>
+                    </div>
+                  </button>
+                  <div style="display:flex;flex-direction:column;gap:2px;">
+                    <button type="button" class="qa-edit-btn" title={isEn() ? "Edit scenario" : "Изменить"} onclick={() => openEditSkill(sk)}>
+                      <Icon name="edit" size={11} />
+                    </button>
+                    <button type="button" class="qa-edit-btn" title={isEn() ? "Move up" : "Выше"} onclick={() => void moveCustomSkill(sk.id, -1)}>↑</button>
+                    <button type="button" class="qa-edit-btn" title={isEn() ? "Move down" : "Ниже"} onclick={() => void moveCustomSkill(sk.id, 1)}>↓</button>
+                    <button type="button" class="qa-edit-btn" title={isEn() ? "Delete" : "Удалить"} onclick={() => void deleteCustomSkill(sk.id)}>
+                      <Icon name="close" size={11} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
               {#each quickActions as qa}
                 <div class="qa-card-wrap">
                   <button type="button" class="qa-card" onclick={() => void runProposal(qa.prompt)}>
@@ -3125,6 +3427,9 @@
     flex: 1 1 0%;
     min-width: 380px;
     max-width: none;
+  }
+  .ai-drawer.centered-beside {
+    width: clamp(320px, 24vw, 380px);
   }
   .ai-drawer.overlay {
     position: fixed;

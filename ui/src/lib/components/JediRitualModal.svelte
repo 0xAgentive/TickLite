@@ -32,6 +32,10 @@
   let gratitudeDraft = $state(store.jediTodayReflection?.gratitude_yesterday ?? "");
   let selectedEnergy = $state<number | null>(store.jediTodayReflection?.morning_freshness ?? null);
   let selectedGreenUid = $state<string | null>(null);
+  let focus15TargetUid = $state<string>("__planning__");
+  let morningWeekOpen = $state(false);
+  let morningInboxOpen = $state(false);
+  let weekPoolItems = $state<ItemSummaryDto[]>([]);
   let keepSelection = $state<Record<string, boolean>>({});
   let mustItems = $state<ItemSummaryDto[]>([]);
   let inboxItems = $state<ItemSummaryDto[]>([]);
@@ -139,6 +143,40 @@
       }
       parentTitleMap = tMap;
       mustItems = filterAndSortMustToday(todayRows);
+      const mustSet = new Set(mustItems.map((x) => x.uid));
+      const nowD = new Date();
+      const startOfTodayMs = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+      const todayEndMs = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate(), 23, 59, 59, 999).getTime();
+      const hideParents = store.appPrefs.jedi_hide_parents_in_monkey_view !== false;
+      const vac = Boolean(store.appPrefs.jedi_vacation_mode);
+      const listMap = new Map(
+        (store.sidebar?.lists ?? []).map((l) => [
+          l.uid,
+          { hidden: l.smart_list_visibility === "hide", isWork: Boolean(l.is_work_scope) },
+        ]),
+      );
+      weekPoolItems = todayRows
+        .filter((i) => {
+          if (i.status !== "open" || i.kind === "note") return false;
+          if (mustSet.has(i.uid) || i.jedi_box === "later") return false;
+          if (i.list_uid === "inbox" || i.list_uid.startsWith("inbox")) return false;
+          const lm = listMap.get(i.list_uid);
+          if (lm?.hidden) return false;
+          if (vac && lm?.isWork) return false;
+          if (i.defer_until && i.defer_until > todayEndMs) return false;
+          const activeSubs = i.subtask_active ?? Math.max(0, i.subtask_total - i.subtask_done);
+          if (hideParents && (i.is_project || activeSubs > 0)) return false;
+          if (i.due_at && i.jedi_box !== "can_week") {
+            const ms = Date.parse(i.due_at);
+            if (!Number.isNaN(ms)) {
+              const d = new Date(ms);
+              const dayMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+              if (dayMs < startOfTodayMs) return false;
+            }
+          }
+          return true;
+        })
+        .slice(0, 20);
       const nextKeep: Record<string, boolean> = {};
       for (const it of mustItems.slice(0, effectiveLimit)) nextKeep[it.uid] = true;
       keepSelection = nextKeep;
@@ -316,15 +354,30 @@
   }
 
   async function startFocus15() {
-    const target = mustItems.find((i) => i.uid === selectedGreenUid) ?? mustItems[0] ?? null;
+    const picked =
+      focus15TargetUid === "__planning__"
+        ? null
+        : mustItems.find((i) => i.uid === focus15TargetUid) ?? null;
+    const planLabel = isEn() ? "Morning Start / Planning" : "Утренний старт / Планирование";
     closeModal();
     store.activeTab = "pomodoro";
-    if (target) {
-      store.focus = await api.focusAction("start_focus", target.uid, target.title, 15 * 60);
+    if (picked) {
+      store.focus = await api.focusAction("start_focus", picked.uid, picked.title, 15 * 60);
     } else {
-      store.focus = await api.focusAction("start_focus", undefined, undefined, 15 * 60);
+      store.focus = await api.focusAction("start_focus", undefined, planLabel, 15 * 60);
     }
     await store.refreshFocus();
+  }
+
+  async function promoteToMustToday(it: ItemSummaryDto, fromInbox = false) {
+    await api.moveItemJediBox(it.uid, "must_today");
+    if (fromInbox) inboxItems = inboxItems.filter((x) => x.uid !== it.uid);
+    weekPoolItems = weekPoolItems.filter((x) => x.uid !== it.uid);
+    if (!mustItems.some((x) => x.uid === it.uid)) {
+      mustItems = [...mustItems, { ...it, jedi_box: "must_today" }];
+    }
+    await store.refreshAfterMutation(it.uid, false, true);
+    store.showToast(isEn() ? "Added to Focus Today" : "Добавлено в «Главные на сегодня»");
   }
 
   async function moveInboxToWeek(uid: string) {
@@ -395,6 +448,15 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeModal();
+    }
+  }}
+/>
+
 <div
   class="jrm-backdrop"
   role="presentation"
@@ -453,7 +515,20 @@
     <div class="jrm-body">
       {#if activeTab === "morning"}
         <section class="jrm-sec">
-          <h4>{isEn() ? "1. How did you wake up?" : "1. Как проснулись?"}</h4>
+          <div class="jrm-sec-head">
+            <h4>{isEn() ? "1. How did you wake up?" : "1. Как проснулись?"}</h4>
+            <button
+              type="button"
+              class="jrm-mini"
+              title={isEn() ? "14-day Energy & Rhythm history is tracked in Statistics → Overview" : "История энергии за 14 дней сохраняется в Статистике → Обзор"}
+              onclick={() => {
+                closeModal();
+                store.activeTab = "statistics";
+              }}
+            >
+              {isEn() ? "Energy in Statistics →" : "В Статистике →"}
+            </button>
+          </div>
           <div class="jrm-energy-row">
             <button type="button" class="jrm-chip" class:active={selectedEnergy !== null && selectedEnergy <= 4} onclick={() => void saveEnergy(3)}>
               <span class="jrm-dot tired"></span>
@@ -541,12 +616,82 @@
               <div class="jrm-muted">{t("emptyTasks")}</div>
             {/each}
           </div>
+          {#if inboxItems.length > 0 || weekPoolItems.length > 0}
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+              {#if inboxItems.length > 0}
+                <button type="button" class="jrm-mini" onclick={() => (morningInboxOpen = !morningInboxOpen)}>
+                  {morningInboxOpen ? "▾" : "▸"} {isEn() ? `Inbox (${inboxItems.length})` : `Входящие (${inboxItems.length})`}
+                </button>
+              {/if}
+              {#if weekPoolItems.length > 0}
+                <button type="button" class="jrm-mini" onclick={() => (morningWeekOpen = !morningWeekOpen)}>
+                  {morningWeekOpen ? "▾" : "▸"} {isEn() ? `This Week (${weekPoolItems.length})` : `На этой неделе (${weekPoolItems.length})`}
+                </button>
+              {/if}
+            </div>
+            {#if morningInboxOpen && inboxItems.length > 0}
+              <div class="jrm-list" style="margin-top:6px;">
+                {#each inboxItems.slice(0, 6) as ib (ib.uid)}
+                  <div class="jrm-row wrap-acts">
+                    <span class="truncate jrm-row-title">{ib.title}</span>
+                    <div class="jrm-row-btns">
+                      <button type="button" class="jrm-mini" onclick={() => void promoteToMustToday(ib, true)}>{isEn() ? "+ Today" : "+ Сегодня"}</button>
+                      <button type="button" class="jrm-mini" onclick={() => void moveInboxToWeek(ib.uid)}>{isEn() ? "Week" : "Неделя"}</button>
+                      <button
+                        type="button"
+                        class="jrm-mini"
+                        onclick={async () => {
+                          await api.moveItemJediBox(ib.uid, "later");
+                          inboxItems = inboxItems.filter((x) => x.uid !== ib.uid);
+                          await store.refreshAfterMutation(ib.uid, false, true);
+                        }}
+                      >{isEn() ? "Later" : "Позже"}</button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if morningWeekOpen && weekPoolItems.length > 0}
+              <div class="jrm-list" style="margin-top:6px;">
+                {#each weekPoolItems.slice(0, 8) as wk (wk.uid)}
+                  <div class="jrm-row wrap-acts">
+                    <span class="truncate jrm-row-title">{wk.title}</span>
+                    <button type="button" class="jrm-mini" onclick={() => void promoteToMustToday(wk, false)}>
+                      {isEn() ? "+ To Must Today" : "+ В главные"}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+        </section>
+
+        <section class="jrm-sec" style="padding-top:4px;">
+          <label class="jrm-muted" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>{isEn() ? "15m target:" : "Цель на 15 мин:"}</span>
+            <select
+              bind:value={focus15TargetUid}
+              style="flex:1;min-width:170px;height:28px;border-radius:7px;border:1px solid var(--border-default);background:var(--bg-void);color:var(--ink-primary);font-size:12px;padding:0 8px;"
+            >
+              <option value="__planning__">{isEn() ? "Morning Start / Planning" : "Утренний старт / Планирование"}</option>
+              {#each mustItems as mi (mi.uid)}
+                <option value={mi.uid}>{mi.is_green ? "● " : ""}{mi.title}</option>
+              {/each}
+            </select>
+          </label>
         </section>
 
         <div class="jrm-cta-row">
           <button type="button" class="jrm-btn pri" onclick={() => void startFocus15()}>
             <Icon name="pomodoro" size={14} />
-            <span>{isEn() ? "Start 15 min focus" : "Начать 15 мин"}</span>
+            <span>
+              {#if focus15TargetUid === "__planning__"}
+                {isEn() ? "Start 15m · Planning" : "Начать 15 мин · Планирование"}
+              {:else}
+                {@const tObj = mustItems.find((i) => i.uid === focus15TargetUid)}
+                {isEn() ? `Start 15m · ${tObj?.title?.slice(0, 22) ?? "Task"}` : `15 мин · ${tObj?.title?.slice(0, 22) ?? "Задача"}`}
+              {/if}
+            </span>
           </button>
           <button type="button" class="jrm-btn" onclick={closeModal}>{t("done")}</button>
         </div>

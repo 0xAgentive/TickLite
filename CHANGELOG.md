@@ -3,6 +3,30 @@
 All notable changes to **TickLite** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.5] - 2027-01-01
+
+### Added
+- **Custom AI Skills & Scenarios Editor (`BL-196`):** create, edit, reorder (`↑`/`↓`), and delete user-authored prompt templates per scope (`all`, `today`, `inbox`, `projects`, `task`, `selected`, `notes`, `habits`, `statistics`) synced via `AiPrefsDto.custom_skills` with zero DB migrations.
+- **Side-by-Side AI Layout Toggle & Context-Adjacent Placement (`BL-197`, `BL-215`):** opening AI Assistant from `TaskList` places it centered beside the list (shifting `DetailPane` right across `1440×900`+ and `1920×1080` with balanced widths and zero header clipping); optional `"Beside list"` toggle collapses `DetailPane` and restores it cleanly when toggled off or when selecting a task.
+- **Multi-Select Bulk AI Hub & Batched `"3 options with AI"` (`BL-205`):** unified `✨ AI` menu in `.bulk-bar` (opening cleanly above the bar) with 4 batch actions packing up to 15 deduped tasks in a single compact LLM context (excluding `ai_protected`), plus interactive per-task 3-variant picker with custom wording and atomic `Undo Agent Run` rollback.
+- **Configurable Quick-Add Preset Strip, Quick Reminders & RMB Calendar (`BL-206`):** synced `quick_add_presets_enabled` and reorderable `quick_add_date_presets`; inline `🔔` quick-reminder picker on Desktop & Mobile with canonical `"TRIGGER:"` prefix + dedup in Rust `quick_add_item`; right-click on Quick-Add date preview or calendar button opens `DateTimePicker`.
+- **Configurable Toast Auto-Dismiss (`BL-209`):** synced `notifications.toast_auto_hide_secs` defaulting to `0` (manual `×` close so reminders are never missed), honored consistently by `ToastOverlayWindow` and `ReminderPopup`, hiding the numeric seconds input when manual mode is selected.
+- **DetailPane Empty Counters Toggle & Attach Quota Tooltip (`BL-203`):** synced `show_empty_section_counters` (default `false`) hides `(0/0)`/`(0)` on empty sections; left-aligned empty Attach button with 60s TTL-cached VPS blob quota and supported formats tooltip.
+- **Energy & Rhythm History & Morning Ritual Triage (`BL-202`):** Morning `Daily Rhythm` modal now includes `Inbox` and `This Week` triage drawers with strict visibility/vacation/defer/non-overdue filtering, `Escape` close, explicit 15-min planning/focus target selector, and a 14-day `Energy & Rhythm` strip with Fresh-vs-Tired correlation averages in `StatisticsView`.
+
+### Fixed
+- **Snooze Ordering, Deduplicated Alerts & Double-Click Spacious Popout (`BL-198`):** HTML5 DnD + arrow reorder for `snooze_presets` (no auto-sort), unit dropdown (`min | h | d | w`), deduplicated Row 1 (primary actions + prominent `Start Pomodoro`) and Row 2 (up to 6 presets), `rebuild_all_pending_reminders_tx` preserves future `snoozed_until`, Android `ReminderActionReceiver` honors `snooze_minutes`, `ToastOverlayWindow` auto-resizes via rAF (`196`/`292` baseline), and double-clicking toast/reminder opens a spacious half-screen popout.
+- **Floating Mini-Dock Monitor Work-Area Clamp (`BL-199`):** Win32 `WM_MOVING` subclass + `MonitorFromRect`/`GetMonitorInfoW` `rcWork` clamping on drag, show, resize, and save (`clamp_xy_to_rect` unit tests).
+- **Smart RU/EN `Ctrl+A`/`Ctrl+Ф` & Jedi Multi-Select (`BL-200`):** `KeyA` RU/EN support with `Element` guard on `window` `keydown`, visible `.multi-selected` highlights on all Jedi rows, strict `allVisibleUids()` reused by `Shift+Click`, and section-scoped selection with `"All sections (N)"`.
+- **Undo Snackbar Timer Freeze & `5184s` Jump (`BL-210`):** reset `undoPaused` / `undoPauseStartedAt` on empty/dismiss/blur and clamped hover-resume delta to `UNDO_TTL_MS = 10s`.
+- **Jedi Today Anchor Leak (`BL-211`):** removed `week_pool` backfill from `get_jedi_today_anchor` so `"Already in Focus Today:"` strictly matches `MustToday`.
+- **Jedi `?` Hover Help, Pinned Quick Actions & Menu Symmetry (`BL-201`, `BL-207`, `BL-208`):** attached `use:jediHelpAction` to all `?` help triggers; shared `{#snippet jediPinnedActs}` across all 6 Jedi row templates; 1-click `Focus` (direct Pomodoro); added `Hide 7d`, `Project`, `Simplify step` to `TaskContextMenu` with symmetric `14px` icon slots and centered `24×24` `.jedi-green-dot`.
+- **Compact Schedule Pill & Repeat Placement (`BL-204`):** unified Start/End + `All day` inside popover and moved `+ Repeat` after Duration.
+- **Comprehensive RU/EN SmartDate Parsing (`BL-212`):** strips trailing `г.`/`года`/`year`, supports RU/EN ordinals, inflections, relative phrases, `HH.MM` after `в`/`at`, and strict 2-digit `DD.MM` avoiding version-number false positives.
+- **DetailPane Click-Anywhere `Ctrl+V`/`Ctrl+М` Paste (`BL-213`):** single `<svelte:window onpaste>` with `pasteHandledAt` guard (zero double-paste) + Rust OS clipboard fallback (`CF_HDROP`, `PNG`, `CF_DIB` with RAII `CloseClipboard`).
+- **Hours + Minutes Focus Formatting & Clean Note Icons (`BL-214`, `BL-216`):** `formatDurationHM` formats `>= 60m` as `9ч 35м` / `9h 35m` across `DetailPane`, `PomodoroView`, and `StatisticsView`; removed duplicate note icons and redundant markers inside note-only views.
+- **Layout Polish:** `.meta-tag` ellipsis truncation and `.nav-scroll` `min-height: 0; padding-bottom: 18px;` in `Sidebar.svelte`.
+
 ## [0.9.4] - 2026-12-29
 
 ### Added

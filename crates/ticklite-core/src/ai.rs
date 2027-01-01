@@ -174,6 +174,7 @@ pub fn build_context_payload(
     let now_ms = Utc::now().timestamp_millis();
     let mut task_entries: Vec<Value> = Vec::new();
     let mut list_sections: Option<Vec<Value>> = None;
+    let mut skipped_protected_count: usize = 0;
 
     if scope == "task" {
         let uid = scope_id
@@ -296,6 +297,102 @@ pub fn build_context_payload(
             obj.insert("subtasks".into(), json!(subs));
         }
         task_entries.push(Value::Object(obj));
+    } else if scope == "selected" {
+        let raw_ids = scope_id.unwrap_or("");
+        let mut seen = HashSet::new();
+        let mut uids: Vec<&str> = Vec::new();
+        for part in raw_ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(part) {
+                uids.push(part);
+                if uids.len() >= 15 {
+                    break;
+                }
+            }
+        }
+        if uids.is_empty() {
+            return Err(anyhow!("Для области scope='selected' требуется минимум один UID задачи"));
+        }
+        let list_names: HashMap<String, String> = counts
+            .lists
+            .iter()
+            .map(|l| (l.uid.clone(), l.name.clone()))
+            .collect();
+        for uid in uids {
+            let Some(detail) = db.get_item_detail(uid)? else {
+                continue;
+            };
+            let is_prot = detail.ai_protected
+                || protected_lists.contains(&detail.list_uid)
+                || detail
+                    .tags
+                    .iter()
+                    .any(|t| protected_tags.contains(&t.to_lowercase()));
+            if exclude_protected && is_prot {
+                skipped_protected_count += 1;
+                continue;
+            }
+            let mut obj = Map::new();
+            obj.insert("uid".into(), json!(detail.uid));
+            obj.insert("title".into(), json!(detail.title));
+            obj.insert("list_uid".into(), json!(detail.list_uid));
+            if let Some(lname) = list_names.get(&detail.list_uid) {
+                obj.insert("list".into(), json!(lname));
+            }
+            if let Some(puid) = &detail.parent_uid {
+                if let Ok(Some(parent)) = db.get_item_detail(puid) {
+                    if !exclude_protected || !parent.ai_protected {
+                        obj.insert("parent_title".into(), json!(truncate_str(&parent.title, 80)));
+                    }
+                }
+            }
+            if let Some(d) = &detail.due_at {
+                obj.insert("due".into(), json!(d));
+            }
+            if let Some(jb) = &detail.jedi_box {
+                obj.insert("jedi_box".into(), json!(jb));
+            }
+            if detail.is_green {
+                obj.insert("is_green".into(), json!(true));
+            }
+            if detail.is_project || detail.subtasks.iter().any(|s| s.status == "open" && s.kind != "note") {
+                obj.insert("project".into(), json!(true));
+            }
+            let body = detail
+                .content
+                .as_deref()
+                .or(detail.desc.as_deref())
+                .unwrap_or("")
+                .trim();
+            if !body.is_empty() {
+                obj.insert("notes_snippet".into(), json!(truncate_str(body, 160)));
+            }
+            let chk_open: Vec<String> = detail
+                .checklist
+                .iter()
+                .filter(|c| !c.completed)
+                .take(3)
+                .map(|c| truncate_str(&c.title, 60))
+                .collect();
+            if !chk_open.is_empty() {
+                obj.insert("checklist_open".into(), json!(chk_open));
+            }
+            let sub_open: Vec<String> = detail
+                .subtasks
+                .iter()
+                .filter(|s| s.status == "open" && s.kind != "note")
+                .take(3)
+                .map(|s| truncate_str(&s.title, 60))
+                .collect();
+            if !sub_open.is_empty() {
+                obj.insert("subtasks_open".into(), json!(sub_open));
+            }
+            task_entries.push(Value::Object(obj));
+        }
+        if task_entries.is_empty() && skipped_protected_count > 0 {
+            return Err(anyhow!(
+                "Все выбранные задачи ({skipped_protected_count}) защищены щитом AI (ai_protected)."
+            ));
+        }
     } else {
         let items: Vec<ItemSummaryDto> = if scope == "overdue" {
             let today_start_ms = Utc::now()
@@ -421,6 +518,9 @@ pub fn build_context_payload(
     }
     root.insert("tags".into(), json!(visible_tags));
     root.insert("items".into(), json!(task_entries));
+    if skipped_protected_count > 0 {
+        root.insert("skipped_protected_count".into(), json!(skipped_protected_count));
+    }
     if jedi_active {
         root.insert("jedi_mode".into(), json!(jedi_mode));
         if let Ok(jm) = crate::jedi::compute_jedi_metrics(db, None) {
@@ -3966,5 +4066,66 @@ mod tests {
         assert!(!op0.after.contains("can_week"));
         assert!(!op0.after.contains("update_task"));
         assert!(!op0.after.contains("is_green"));
+    }
+
+    #[test]
+    fn bl205_selected_scope_packs_compact_slices_and_excludes_protected() {
+        let mut db = Database::open_in_memory("test_bl205_selected").unwrap();
+        db.ensure_default_inbox().unwrap();
+        let lst = db.create_list("Proj", None, Some("task")).unwrap();
+        let t1 = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("sel_1".into()),
+                kind: Some("task".into()),
+                title: "Big vague task".into(),
+                desc: None,
+                content: Some("A".repeat(300)),
+                list_uid: lst.uid.clone(),
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        for idx in 0..5 {
+            db.add_checklist_item(&t1.uid, &format!("Step {idx}")).unwrap();
+        }
+        let t2 = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("sel_prot".into()),
+                kind: Some("task".into()),
+                title: "Secret protected task".into(),
+                desc: None,
+                content: None,
+                list_uid: lst.uid,
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: None,
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        db.set_entity_ai_protected("item", &t2.uid, true).unwrap();
+
+        let payload = build_context_payload(&db, "selected", Some("sel_1,sel_prot,sel_1"), true, 20).unwrap();
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["uid"], "sel_1");
+        assert!(items[0]["notes_snippet"].as_str().unwrap().chars().count() <= 165);
+        assert_eq!(items[0]["checklist_open"].as_array().unwrap().len(), 3);
+        assert_eq!(payload["skipped_protected_count"], 1);
     }
 }

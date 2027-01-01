@@ -106,6 +106,17 @@ export function isTaskOverdue(
   return effectiveAllDay ? targetDayStart < startToday : d < now;
 }
 
+export function formatDurationHM(totalMinutes: number, en: boolean): string {
+  const mins = Math.max(0, Math.round(Number.isFinite(totalMinutes) ? totalMinutes : 0));
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  const hs = en ? "h" : "ч";
+  const ms = en ? "m" : "м";
+  if (h === 0) return `${m}${ms}`;
+  if (m === 0) return `${h}${hs}`;
+  return `${h}${hs} ${m}${ms}`;
+}
+
 export function formatDueBadgeText(
   iso: string | null | undefined,
   allDay: boolean,

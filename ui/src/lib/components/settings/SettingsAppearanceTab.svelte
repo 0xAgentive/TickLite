@@ -666,6 +666,18 @@
         onchange={(e) => store.saveAppPrefs({ show_title_links: (e.currentTarget as HTMLInputElement).checked })}
       />
     </div>
+    <div class="st-row" style="padding:4px 0 8px;">
+      <div>
+        <div class="st-row-lbl">{isEn() ? "Show empty (0/0) section counters" : "Показывать пустые счётчики (0/0) в карточке"}</div>
+        <div class="st-note">{isEn() ? "Off by default — hides (0/0) and (0) when Checklist, Subtasks, or Attachments are empty." : "По умолчанию выключено — скрывает (0/0) и (0), когда Чек-лист, Подзадачи или Вложения пусты."}</div>
+      </div>
+      <input
+        type="checkbox"
+        class="p5-switch"
+        checked={Boolean(store.appPrefs.show_empty_section_counters)}
+        onchange={(e) => store.saveAppPrefs({ show_empty_section_counters: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </div>
     <div class="st-note">{isEn() ? "Controls global section order across main window, popouts, and mobile (Notes, Checklist, Subtasks)." : "Задаёт глобальный порядок секций в главном окне, отдельных окнах и на телефоне («Заметки», «Чек-лист», «Подзадачи»)."}</div>
     <div class="sec-order-list">
       {#each currentDetailOrder() as secId, i (secId)}

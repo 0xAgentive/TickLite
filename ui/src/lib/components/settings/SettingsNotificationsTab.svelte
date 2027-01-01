@@ -49,7 +49,10 @@
   }: Props = $props();
 
   let notifTesting = $state(false);
-  let customSnoozeMin = $state(45);
+  let customSnoozeVal = $state(45);
+  let customSnoozeUnit = $state<"min" | "h" | "d" | "w">("min");
+  let dragSnoozeIdx = $state<number | null>(null);
+  let dragOverSnoozeIdx = $state<number | null>(null);
   let tgShowToken = $state(false);
   let tgSmartPaste = $state("");
   let tgGuideOpen = $state(false);
@@ -166,17 +169,37 @@
 
   function formatSnoozeChip(mins: number): string {
     const en = isEn();
+    if (mins % 10080 === 0) return `${mins / 10080} ${en ? "w" : "нед"}`;
     if (mins % 1440 === 0) return `${mins / 1440} ${en ? "d" : "д"}`;
     if (mins >= 60 && mins % 60 === 0) return `${mins / 60} ${en ? "h" : "ч"}`;
     return `${mins} ${en ? "min" : "мин"}`;
   }
 
+  function unitMultiplier(u: "min" | "h" | "d" | "w"): number {
+    if (u === "w") return 10080;
+    if (u === "d") return 1440;
+    if (u === "h") return 60;
+    return 1;
+  }
+
   function addSnoozePreset(mins: number) {
     const clean = Math.max(1, Math.min(43200, Math.round(mins)));
-    const cur = store.appPrefs.notifications.snooze_presets ?? [5, 15, 60, 180];
+    const cur = [...(store.appPrefs.notifications.snooze_presets ?? [5, 15, 60, 180])];
     if (cur.includes(clean)) return;
-    const next = [...cur, clean].sort((a, b) => a - b).slice(0, 6);
-    void updateNotifications({ snooze_presets: next });
+    if (cur.length >= 6) {
+      store.showToast(isEn() ? "Maximum 6 snooze presets" : "Максимум 6 пресетов откладывания");
+      return;
+    }
+    // BL-198: Preserve user-defined order (NO auto-sort)
+    void updateNotifications({ snooze_presets: [...cur, clean] });
+  }
+
+  function moveSnoozePreset(idx: number, toIdx: number) {
+    const cur = [...(store.appPrefs.notifications.snooze_presets ?? [5, 15, 60, 180])];
+    if (idx < 0 || toIdx < 0 || idx >= cur.length || toIdx >= cur.length || idx === toIdx) return;
+    const [item] = cur.splice(idx, 1);
+    cur.splice(toIdx, 0, item);
+    void updateNotifications({ snooze_presets: cur });
   }
 
   function removeSnoozePreset(mins: number) {
@@ -578,16 +601,71 @@
       <span class="vol-num tabular">{store.appPrefs.notifications.volume}%</span>
     </div>
   </div>
+  <div class="st-row">
+    <div>
+      <div class="st-row-lbl">{isEn() ? "Toast auto-dismiss timer" : "Автосворачивание уведомлений"}</div>
+      <div class="st-note">{isEn() ? "Default is manual close (×) so notifications are never missed." : "По умолчанию закрывается вручную (×), чтобы ничего не пропустить."}</div>
+    </div>
+    <div class="st-ctrl">
+      <select
+        class="st-select"
+        value={String(store.appPrefs.notifications.toast_auto_hide_secs ?? 0)}
+        onchange={(e) => void updateNotifications({ toast_auto_hide_secs: Number((e.currentTarget as HTMLSelectElement).value) })}
+      >
+        <option value="0">{isEn() ? "Manual (close with ×)" : "Вручную (по крестику)"}</option>
+        <option value="10">{isEn() ? "10 sec" : "10 с"}</option>
+        <option value="15">{isEn() ? "15 sec" : "15 с"}</option>
+        <option value="30">{isEn() ? "30 sec" : "30 с"}</option>
+        <option value="60">{isEn() ? "60 sec" : "60 с"}</option>
+        {#if ![0, 10, 15, 30, 60].includes(store.appPrefs.notifications.toast_auto_hide_secs ?? 0)}
+          <option value={String(store.appPrefs.notifications.toast_auto_hide_secs)}>{store.appPrefs.notifications.toast_auto_hide_secs} {isEn() ? "sec" : "с"}</option>
+        {/if}
+      </select>
+      {#if (store.appPrefs.notifications.toast_auto_hide_secs ?? 0) > 0}
+        <input
+          class="st-num"
+          style="width:62px"
+          type="number"
+          min="1"
+          max="3600"
+          value={store.appPrefs.notifications.toast_auto_hide_secs ?? 0}
+          title={isEn() ? "1–3600 seconds" : "1–3600 секунд"}
+          onchange={(e) => {
+            const v = Math.max(0, Math.min(3600, Math.round(Number((e.currentTarget as HTMLInputElement).value) || 0)));
+            void updateNotifications({ toast_auto_hide_secs: v });
+          }}
+        />
+        <span class="unit">{isEn() ? "s" : "с"}</span>
+      {/if}
+    </div>
+  </div>
 </div>
 
 <div class="st-card">
-  <div class="card-title">{isEn() ? "Snooze presets" : "Режимы временного откладывания (Snooze)"}</div>
-  <div class="st-note">{isEn() ? "Quick reschedule buttons in the reminder popup (up to 6 options)." : "Кнопки быстрого переноса срока в окне напоминания (до 6 вариантов)."}</div>
+  <div class="card-title">{isEn() ? "Snooze presets (drag to reorder)" : "Режимы временного откладывания (Snooze · перетаскивание)"}</div>
+  <div class="st-note">{isEn() ? "Quick reschedule buttons in exact order shown in reminders (up to 6 options)." : "Порядок кнопок быстрого переноса в напоминаниях (до 6 вариантов, без авто-сортировки)."}</div>
   <div class="qa-chips-preview">
-    {#each store.appPrefs.notifications.snooze_presets ?? [5, 15, 60, 180] as mins (mins)}
-      <span class="qa-pill tabular">
+    {#each store.appPrefs.notifications.snooze_presets ?? [5, 15, 60, 180] as mins, idx (mins)}
+      <span
+        class="qa-pill tabular"
+        draggable="true"
+        role="listitem"
+        style={dragOverSnoozeIdx === idx && dragSnoozeIdx !== idx ? "outline: 1.5px solid var(--accent); outline-offset: 1px;" : undefined}
+        ondragstart={() => (dragSnoozeIdx = idx)}
+        ondragover={(e) => { e.preventDefault(); dragOverSnoozeIdx = idx; }}
+        ondragleave={() => { if (dragOverSnoozeIdx === idx) dragOverSnoozeIdx = null; }}
+        ondrop={(e) => {
+          e.preventDefault();
+          if (dragSnoozeIdx !== null) moveSnoozePreset(dragSnoozeIdx, idx);
+          dragSnoozeIdx = null;
+          dragOverSnoozeIdx = null;
+        }}
+        ondragend={() => { dragSnoozeIdx = null; dragOverSnoozeIdx = null; }}
+      >
         <Icon name="clock" size={13} color="var(--accent-text)" />
         <span>+{formatSnoozeChip(mins)}</span>
+        <button type="button" disabled={idx === 0} onclick={() => moveSnoozePreset(idx, idx - 1)} title={isEn() ? "Move left" : "Влево"} style="opacity:{idx === 0 ? 0.3 : 1};font-size:10px;padding:0 2px;">←</button>
+        <button type="button" disabled={idx === (store.appPrefs.notifications.snooze_presets?.length ?? 1) - 1} onclick={() => moveSnoozePreset(idx, idx + 1)} title={isEn() ? "Move right" : "Вправо"} style="opacity:{idx === (store.appPrefs.notifications.snooze_presets?.length ?? 1) - 1 ? 0.3 : 1};font-size:10px;padding:0 2px;">→</button>
         {#if (store.appPrefs.notifications.snooze_presets?.length ?? 0) > 1}
           <button type="button" onclick={() => removeSnoozePreset(mins)} title={isEn() ? "Remove preset" : "Убрать пресет"}>
             <Icon name="close" size={11} />
@@ -609,9 +687,24 @@
     {/each}
   </div>
   <div class="st-ctrl">
-    <input class="st-num" type="number" min="1" max="43200" bind:value={customSnoozeMin} />
-    <span class="unit">{t("minSuffix")}</span>
-    <button type="button" class="btn sm primary" onclick={() => addSnoozePreset(customSnoozeMin)}>{isEn() ? "+ Add interval" : "+ Добавить интервал"}</button>
+    <input
+      class="st-num"
+      type="number"
+      min="1"
+      max={customSnoozeUnit === "min" ? 1440 : customSnoozeUnit === "h" ? 168 : customSnoozeUnit === "d" ? 30 : 4}
+      bind:value={customSnoozeVal}
+    />
+    <select class="st-select" bind:value={customSnoozeUnit}>
+      <option value="min">{isEn() ? "min" : "мин"}</option>
+      <option value="h">{isEn() ? "hours" : "ч"}</option>
+      <option value="d">{isEn() ? "days" : "д"}</option>
+      <option value="w">{isEn() ? "weeks" : "нед"}</option>
+    </select>
+    <button
+      type="button"
+      class="btn sm primary"
+      onclick={() => addSnoozePreset(customSnoozeVal * unitMultiplier(customSnoozeUnit))}
+    >{isEn() ? "+ Add interval" : "+ Добавить интервал"}</button>
   </div>
 </div>
 

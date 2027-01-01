@@ -1056,7 +1056,6 @@ pub fn get_jedi_today_anchor(
     }
 
     let mut must_pool: Vec<(bool, bool, i64, i32, JediTodayAnchorTaskDto)> = Vec::new();
-    let mut week_pool: Vec<(bool, bool, i64, i32, JediTodayAnchorTaskDto)> = Vec::new();
     {
         let mut s = db.conn.prepare(
             "SELECT i.uid, i.title, i.kind, i.status, i.list_uid, i.priority, i.due_at, i.created_at,
@@ -1143,7 +1142,6 @@ pub fn get_jedi_today_anchor(
             };
             match bucket {
                 TaskBucket::MustToday => must_pool.push((is_green, pinned, sort_order, prio_i, dto)),
-                TaskBucket::CanWeek => week_pool.push((is_green, pinned, sort_order, prio_i, dto)),
                 _ => {}
             }
         }
@@ -1159,17 +1157,11 @@ pub fn get_jedi_today_anchor(
             .then_with(|| a.4.id.cmp(&b.4.id))
     };
     must_pool.sort_by(cmp_entry);
-    week_pool.sort_by(cmp_entry);
 
+    // BL-211: Strictly populate anchor tasks from MustToday ONLY — never leak CanWeek tasks.
     let mut tasks: Vec<JediTodayAnchorTaskDto> = Vec::with_capacity(eff_limit);
     for (_, _, _, _, t) in must_pool.into_iter().take(eff_limit) {
         tasks.push(t);
-    }
-    if tasks.len() < eff_limit {
-        let need = eff_limit - tasks.len();
-        for (_, _, _, _, t) in week_pool.into_iter().take(need) {
-            tasks.push(t);
-        }
     }
 
     let formatted_anchor = if tasks.is_empty() {
@@ -2283,6 +2275,35 @@ mod tests {
         let anchor = get_jedi_today_anchor(&db, 3, None).unwrap();
         let ids: Vec<&str> = anchor.tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["ord_green_latest", "ord_plain_early", "ord_red_late"]);
+
+        // BL-211: Add 5 future-dated CanWeek tasks and assert anchor never leaks them into MustToday.
+        let future_due = civil_to_utc_rfc3339(today + Duration::days(3), NaiveTime::from_hms_opt(12, 0, 0).unwrap(), None);
+        for k in 0..5 {
+            db.upsert_item(UpsertItemInput {
+                uid: Some(format!("can_week_{k}")),
+                kind: Some("task".into()),
+                title: format!("Future task {k}"),
+                desc: None,
+                content: None,
+                list_uid: "inbox".into(),
+                section_uid: None,
+                parent_uid: None,
+                priority: Some("high".into()),
+                pinned: Some(false),
+                tags: vec![],
+                start_at: None,
+                due_at: Some(future_due.clone()),
+                all_day: Some(true),
+                timezone: None,
+                repeat_rrule: None,
+                reminders: None,
+            })
+            .unwrap();
+        }
+        let anchor_strict = get_jedi_today_anchor(&db, 10, None).unwrap();
+        assert_eq!(anchor_strict.tasks.len(), 3, "anchor.tasks must contain strictly MustToday items");
+        assert!(anchor_strict.tasks.iter().all(|t| !t.id.starts_with("can_week_")));
+        assert!(anchor_strict.tasks.len() <= anchor_strict.must_today_count as usize);
 
         let metrics = compute_jedi_metrics(&db, None).unwrap();
         assert_eq!(metrics.completed_today_count, 1);

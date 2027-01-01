@@ -10,6 +10,7 @@
   import Icon from "./Icon.svelte";
 
   let toasts = $state<ToastOverlayPayload[]>([]);
+  let shellEl: HTMLDivElement | undefined = $state();
   let hovered = $state(false);
   let busy = $state(false);
   let editingActions = $state(false);
@@ -35,9 +36,12 @@
       timerId = null;
     }
     if (!current || hovered || editingActions) return;
+    // BL-209: Default 0 = manual dismiss via × or action button
+    const secs = Math.max(0, Math.round(Number(store.appPrefs.notifications.toast_auto_hide_secs ?? 0)));
+    if (secs <= 0) return;
     timerId = setTimeout(() => {
       void dismissCurrent();
-    }, 15000);
+    }, secs * 1000);
   }
 
   async function toggleActionsEditor(e: MouseEvent) {
@@ -50,7 +54,7 @@
       }
       await api.resizeToastOverlay(360);
     } else {
-      await api.resizeToastOverlay(current?.desc_preview || (current?.checklist?.length ?? 0) > 0 || (current?.subtasks?.length ?? 0) > 0 ? 240 : 156);
+      await api.resizeToastOverlay(current?.desc_preview || (current?.checklist?.length ?? 0) > 0 || (current?.subtasks?.length ?? 0) > 0 ? 292 : 196);
       scheduleAutoHide();
     }
   }
@@ -167,16 +171,16 @@
     }
   }
 
-  async function handleOpen() {
+  async function handleOpen(spacious = false) {
     const t = current;
     if (!t || busy) return;
     busy = true;
     try {
       // Pomodoro alerts ALWAYS prioritize opening the Pomodoro window even if linked to a task
       if (t.kind === "pomo" || t.kind === "pomo_focus_done" || t.kind === "pomo_break_done" || t.kind.startsWith("pomo")) {
-        await api.openPopoutWindow("pomodoro", "pomodoro", isEn() ? "Pomodoro" : "Помодоро", false);
+        await api.openPopoutWindow("pomodoro", "pomodoro", isEn() ? "Pomodoro" : "Помодоро", false, false);
       } else if (t.item_uid) {
-        await api.openPopoutWindow("item", t.item_uid, t.title || (isEn() ? "Task" : "Задача"), false);
+        await api.openPopoutWindow("item", t.item_uid, t.title || (isEn() ? "Task" : "Задача"), false, spacious);
       } else {
         await api.showMainWindow?.();
       }
@@ -184,13 +188,6 @@
     } finally {
       busy = false;
     }
-  }
-
-  function handleCardClick(e: MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, a, input, select")) return;
-    if (!current) return;
-    void handleOpen();
   }
 
   async function handlePomoAction(action: "skip_break" | "start_focus" | "toggle_pause") {
@@ -217,19 +214,49 @@
   }
 
   function fmtSnoozeLabel(minutes: number): string {
-    if (minutes >= 1440) return isEn() ? `+${Math.round(minutes / 1440)}d` : `+${Math.round(minutes / 1440)}д`;
+    if (minutes % 10080 === 0) return isEn() ? `+${minutes / 10080}w` : `+${minutes / 10080}нед`;
+    if (minutes >= 1440 && minutes % 1440 === 0) return isEn() ? `+${minutes / 1440}d` : `+${minutes / 1440}д`;
     if (minutes >= 60 && minutes % 60 === 0) return isEn() ? `+${minutes / 60}h` : `+${minutes / 60}ч`;
     return isEn() ? `+${minutes}m` : `+${minutes}м`;
   }
 
   let effectiveSnoozes = $derived.by(() => {
     const raw = store.appPrefs.notifications.snooze_presets;
-    return Array.isArray(raw) && raw.length > 0 ? raw.slice(0, 2) : [10, 60];
+    return Array.isArray(raw) && raw.length > 0 ? raw.slice(0, 6) : [5, 15, 60, 180];
   });
 
-  let configuredActions = $derived.by(() => {
-    const raw = store.appPrefs.notifications.quick_actions;
-    return Array.isArray(raw) && raw.length > 0 ? raw.slice(0, 3) : null;
+  $effect(() => {
+    const _cur = current;
+    const _edit = editingActions;
+    const _snz = effectiveSnoozes.length;
+    const _acts = primaryTaskActions.length;
+    const _prefs = store.appPrefs.notifications;
+    void _snz;
+    void _acts;
+    void _prefs;
+    if (!_cur || _edit || !isTauriRuntime()) return;
+    const raf = requestAnimationFrame(() => {
+      const h = shellEl?.scrollHeight ?? 0;
+      if (h > 0) {
+        void api.resizeToastOverlay(Math.max(180, Math.min(520, h + 4)));
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  });
+
+  // BL-198: Non-snooze primary actions for Row 1 (always includes Done + prominent Start Pomodoro)
+  let primaryTaskActions = $derived.by(() => {
+    const raw = Array.isArray(store.appPrefs.notifications.quick_actions)
+      ? store.appPrefs.notifications.quick_actions
+      : ["complete", "start_focus"];
+    const nonSnooze = raw.filter((id) => !id.startsWith("snooze_"));
+    const out: string[] = [];
+    if (!nonSnooze.includes("complete")) out.push("complete");
+    for (const id of nonSnooze) {
+      if (!out.includes(id)) out.push(id);
+    }
+    if (!out.includes("start_focus")) out.push("start_focus");
+    return out;
   });
 
   async function handleActionById(actionId: string) {
@@ -264,7 +291,7 @@
       case "snooze_1h": return en ? "+1h" : "+1ч";
       case "snooze_3h": return en ? "+3h" : "+3ч";
       case "snooze_tomorrow": return en ? "Tomorrow" : "Завтра";
-      case "start_focus": return en ? "Focus" : "Фокус";
+      case "start_focus": return en ? "Start Pomodoro" : "Запустить Помодоро";
       case "wont_do": return en ? "Won't do" : "Не буду";
       default: return actionId;
     }
@@ -320,11 +347,16 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
+  bind:this={shellEl}
   class="toast-shell"
   class:clickable={Boolean(current)}
-  onclick={handleCardClick}
+  ondblclick={(e) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select")) return;
+    if (!current) return;
+    void handleOpen(true);
+  }}
   onmouseenter={() => {
     hovered = true;
     if (timerId) {
@@ -371,7 +403,7 @@
       </div>
     </div>
 
-    <div class="toast-body" title={current.kind.startsWith("pomo") ? (isEn() ? "Click to open Pomodoro" : "Нажмите, чтобы открыть Помодоро") : (isEn() ? "Click to open" : "Нажмите, чтобы открыть")}>
+    <div class="toast-body" title={current.kind.startsWith("pomo") ? (isEn() ? "Double-click to open Pomodoro" : "Двойной клик, чтобы открыть Помодоро") : (isEn() ? "Double-click to open in large window" : "Двойной клик, чтобы открыть крупнее")}>
       <div class="toast-title" title={current.title}>{current.title}</div>
       {#if current.body && current.body !== current.title}
         <div class="toast-text" title={current.body}>{current.body}</div>
@@ -433,29 +465,32 @@
         <button class="t-btn" disabled={busy} onclick={() => void handleOpen()}>{isEn() ? "Focus" : "Фокус"}</button>
         <button class="t-btn" disabled={busy} onclick={() => void dismissCurrent()}>{isEn() ? "OK" : "Ок"}</button>
       {:else if current.item_uid}
-        {#if configuredActions}
-          {#each configuredActions as actId (actId)}
-            {#if !(actId.startsWith("snooze_") && current.reminder_id == null)}
-              <button class="t-btn" class:primary={actId === "complete"} disabled={busy} onclick={() => void handleActionById(actId)}>
-                {#if actId === "complete"}<Icon name="check" size={12} />{/if}
+        <div class="toast-actions-stack">
+          <div class="toast-actions-row">
+            {#each primaryTaskActions as actId (actId)}
+              <button
+                class="t-btn"
+                class:primary={actId === "complete"}
+                class:pomo={actId === "start_focus"}
+                disabled={busy}
+                onclick={() => void handleActionById(actId)}
+              >
+                {#if actId === "complete"}<Icon name="check" size={12} />{:else if actId === "start_focus"}<Icon name="pomodoro" size={12} />{/if}
                 <span>{quickActionLabel(actId)}</span>
               </button>
-            {/if}
-          {/each}
-        {:else}
-          <button class="t-btn primary" disabled={busy} onclick={() => void handleComplete()}>
-            <Icon name="check" size={12} />
-            <span>{isEn() ? "Done" : "Готово"}</span>
-          </button>
-          {#if current.reminder_id != null}
-            {#each effectiveSnoozes as mins (mins)}
-              <button class="t-btn" disabled={busy} onclick={() => void handleSnooze(mins)}>{fmtSnoozeLabel(mins)}</button>
             {/each}
+            <button class="t-btn" disabled={busy} onclick={() => void handleOpen()} title={isEn() ? "Open in separate window" : "Открыть в отдельном окне"}>
+              <Icon name="external-link" size={12} />
+            </button>
+          </div>
+          {#if current.reminder_id != null}
+            <div class="toast-snooze-row">
+              {#each effectiveSnoozes as mins (mins)}
+                <button class="t-snz" disabled={busy} onclick={() => void handleSnooze(mins)}>{fmtSnoozeLabel(mins)}</button>
+              {/each}
+            </div>
           {/if}
-        {/if}
-        <button class="t-btn" disabled={busy} onclick={() => void handleOpen()} title={isEn() ? "Open in separate window" : "Открыть в отдельном окне"}>
-          <Icon name="external-link" size={12} />
-        </button>
+        </div>
       {:else if current.kind === "pomo"}
         <button class="t-btn primary" disabled={busy} onclick={() => void handleOpen()}>
           <Icon name="pomodoro" size={12} />
@@ -677,6 +712,37 @@
     align-items: center;
     gap: 6px;
     margin-top: 2px;
+  }
+  .toast-actions-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+  }
+  .toast-actions-row,
+  .toast-snooze-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  .t-snz {
+    height: 21px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+    background: transparent;
+    color: var(--ink-muted, #9a98a6);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .t-snz:hover:not(:disabled) {
+    color: var(--ink-primary);
+    border-color: var(--accent-border);
+  }
+  .t-btn.pomo {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
   }
 
   .t-btn {

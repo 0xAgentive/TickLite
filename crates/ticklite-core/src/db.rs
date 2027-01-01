@@ -9765,7 +9765,12 @@ impl Database {
     }
 
     fn rebuild_all_pending_reminders_tx(tx: &Connection) -> Result<()> {
-        tx.execute("DELETE FROM reminder_queue WHERE status = 'pending'", [])?;
+        // Delete pending rows ONLY for non-open items so active future snoozed_until rows
+        // on open items survive per-item rebuild (BL-198 / BL-161).
+        tx.execute(
+            "DELETE FROM reminder_queue WHERE status = 'pending' AND item_uid NOT IN (SELECT uid FROM items WHERE status = 'open')",
+            [],
+        )?;
         let mut stmt = tx.prepare("SELECT uid FROM items WHERE status = 'open'")?;
         let open_uids: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
@@ -15263,5 +15268,61 @@ mod batch17_tests {
         b.apply_remote_ops(&ops).unwrap();
         b.apply_remote_ops(&ops).unwrap();
         assert_eq!(b.get_item_detail(&task.uid).unwrap().unwrap().focus_sessions, 1);
+    }
+
+    #[test]
+    fn bl198_rebuild_all_pending_reminders_preserves_future_snooze() {
+        let mut db = test_db();
+        let inbox = db.default_inbox_uid().unwrap();
+        let due_soon = Database::fmt_utc_z(Utc::now() + Duration::minutes(10));
+        let task = db
+            .upsert_item(UpsertItemInput {
+                uid: Some("snz_keep".into()),
+                kind: Some("task".into()),
+                title: "Snooze survival".into(),
+                desc: None,
+                content: None,
+                list_uid: inbox,
+                section_uid: None,
+                parent_uid: None,
+                priority: None,
+                pinned: None,
+                tags: vec![],
+                start_at: None,
+                due_at: Some(due_soon.clone()),
+                all_day: Some(false),
+                timezone: Some("UTC".into()),
+                repeat_rrule: None,
+                reminders: Some(vec!["TRIGGER:PT0S".into()]),
+            })
+            .unwrap();
+        let rem_id: i64 = db
+            .conn
+            .query_row(
+                "SELECT id FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending' LIMIT 1",
+                [&task.uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (_, snoozed_iso) = db.snooze_reminder(rem_id, 45).unwrap().unwrap();
+        // Verify due_at was NOT mutated (BL-161 invariant)
+        assert_eq!(
+            db.get_item_detail(&task.uid).unwrap().unwrap().due_at.as_deref(),
+            Some(due_soon.as_str())
+        );
+
+        let tx = db.conn.transaction().unwrap();
+        Database::rebuild_all_pending_reminders_tx(&tx).unwrap();
+        tx.commit().unwrap();
+
+        let survived: String = db
+            .conn
+            .query_row(
+                "SELECT snoozed_until FROM reminder_queue WHERE item_uid = ?1 AND status = 'pending' LIMIT 1",
+                [&task.uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(survived, snoozed_iso);
     }
 }
